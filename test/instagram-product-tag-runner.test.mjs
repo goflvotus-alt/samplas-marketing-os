@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { mkdir, mkdtemp, readFile, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GraphError, SAMPLAS_META, toTagCafe24View } from "../scripts/instagram-product-tags.mjs";
+import { createGraphClient, GraphError, SAMPLAS_META, toTagCafe24View } from "../scripts/instagram-product-tags.mjs";
 import { captionSha256, createFeedDropbox, createPostStore, createProductTagService, findPublishedMedia, MAX_WRITE_RUNS, newPostRecord, runTagJob } from "../scripts/instagram-product-tag-runner.mjs";
 
 const IG = SAMPLAS_META.igUserId;
@@ -811,4 +811,110 @@ test('mixed-brand schedule proposal (NEW ARRIVALS): per-slide brand passes, miss
  const other=await serviceForProposal({graph});await other.register(scheduledInput(mixed(['TAEGLOBAL',null])));
  const held=await other.run(manifest.folderName);
  assert.deepEqual(held.record.autoMapping.slides[1].tags.map(t=>[t.status,t.reason]),[['TAG_REVIEW_REQUIRED','brand_mismatch']]);
+});
+
+async function retrySafetyFixture() {
+  const { graph, state } = fakeGraph();
+  let listed = false;
+  const get = graph.get;
+  graph.get = (path, params) => path === `${IG}/catalog_product_search` && params.q === "102" && !listed ? { data: [] } : get(path, params);
+  const p = scheduledProposal();
+  p.mappings[1].productNo = 102;
+  const env = { ...ON, INSTAGRAM_PRODUCT_TAG_AUTO_APPROVE: "on" };
+  const store = createPostStore(await mkdtemp(join(tmpdir(), "retry-safety-")));
+  const dropbox = { readFeedFolder: ready(null) };
+  const service = createProductTagService({ graph, dropbox, getCafe24Product: cafe24, env, store, now: () => AFTER });
+  await service.register(scheduledInput(p));
+  assert.equal((await service.run(p.folderName)).ok, true);
+  assert.deepEqual(state.posts.map((post) => post.tags), [["P101"]]);
+  const original = await store.get(p.folderName);
+  listed = true;
+  return { graph, state, p, env, store, dropbox, service, original };
+}
+
+test("retry safety B1: a previously verified tag that vanishes or loses approval before the write stops the retry", async () => {
+  for (const when of ["rebuild", "preflight"]) {
+    const f = await retrySafetyFixture();
+    const read = f.dropbox.readFeedFolder;
+    const get = f.graph.get;
+    let reads = 0;
+    f.dropbox.readFeedFolder = async () => {
+      if (when === "rebuild" && ++reads === 2) f.state.tags.c1 = [];
+      return read();
+    };
+    f.graph.get = (path, params) => {
+      if (when === "preflight" && path === "m1" && params.fields === "id,media_type,username,owner") {
+        f.state.tags.c1[0].review_status = "pending";
+      }
+      return get(path, params);
+    };
+    const out = await f.service.retryExcluded(f.p.folderName);
+    assert.equal(out.error, "retry_excluded_plan_changed");
+    assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
+    // Inspect must not persist a downgraded tag and open a later ordinary run to resending it.
+    assert.equal((await f.service.run(f.p.folderName, { write: false })).error, "retry_excluded_plan_changed");
+    assert.equal((await f.store.get(f.p.folderName)).tags.tags[0].state, "TAG_VERIFIED");
+    assert.equal((await f.service.run(f.p.folderName)).error, "retry_excluded_plan_changed");
+    assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
+  }
+});
+
+test("retry safety B2: reclassifying a formerly uncertain hold as catalog-only does not release it", async () => {
+  const f = await retrySafetyFixture();
+  const held = structuredClone(f.original);
+  held.tags.state = "POST_OUTCOME_UNKNOWN";
+  held.tags.recoveryRequired = true;
+  held.tags.tags[0].state = "POST_OUTCOME_UNKNOWN";
+  held.tags.tags[0].reason = "readback_missing";
+  await f.store.put(held);
+  const out = await f.service.run(f.p.folderName);
+  assert.equal(out.record.tags.state, "POST_OUTCOME_UNKNOWN");
+  assert.equal(out.record.tags.recoveryRequired, true);
+  assert.equal((await f.service.retryExcluded(f.p.folderName)).error, "retry_excluded_not_eligible");
+  assert.equal((await f.service.run(f.p.folderName)).record.tags.recoveryRequired, true);
+  assert.equal((await f.service.retryExcluded(f.p.folderName)).error, "retry_excluded_not_eligible");
+  assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
+});
+
+test("retry safety W1: a zero-POST preflight refusal or exception preserves the record except lastError", async () => {
+  for (const failure of ["refusal", "exception", "missing_token"]) {
+    const f = await retrySafetyFixture();
+    const get = f.graph.get;
+    f.graph.get = async (path, params) => {
+      if (path !== "m1" || params.fields !== "id,media_type,username,owner") return get(path, params);
+      if (failure === "exception") throw new Error("test_media_unavailable");
+      if (failure === "refusal") return { ...(await get(path, params)), owner: { id: "another-account" } };
+      return get(path, params);
+    };
+    let dispatched = 0;
+    if (failure === "missing_token") {
+      f.graph.post = createGraphClient({ getToken: async () => null, fetchImpl: async () => { dispatched++; } }).post;
+    }
+    const out = await f.service.retryExcluded(f.p.folderName);
+    assert.equal(out.ok, false);
+    assert.equal(out.error, { refusal: "media_owner_mismatch", exception: "test_media_unavailable", missing_token: "Meta access token is missing" }[failure]);
+    assert.equal(dispatched, 0);
+    const { lastError, ...saved } = await f.store.get(f.p.folderName);
+    const { lastError: previousError, ...original } = f.original;
+    assert.deepEqual(saved, original);
+    assert.equal(lastError.message, out.error);
+    assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
+  }
+});
+
+test("retry safety: all six existing hold identifiers remain excluded from retry and autorun", async () => {
+  const f = await retrySafetyFixture();
+  const folders = ["FUGUIHUA-26AW", "BONNAE-26AW", "KAMIGIN-PHASE-4-RE-BORN", "AESIR-STUDIOS-26AW", "RICHILL-MELANCHOLY-NEW-COLLECTION", "PAX00100-26AW-27SS"];
+  const holds = folders.map((folderName, index) => ({
+    ...f.original, folderName, publish: { state: "PUBLISHED", mediaId: `held-${index}` },
+    tags: { ...f.original.tags, state: "POST_OUTCOME_UNKNOWN", recoveryRequired: true,
+      tags: [{ order: 1, productNo: 101, productId: "P101", state: "POST_OUTCOME_UNKNOWN", reason: "readback_missing" }] }
+  }));
+  for (const hold of holds) {
+    await f.store.put(hold);
+    assert.equal((await f.service.retryExcluded(hold.folderName)).error, "retry_excluded_not_eligible");
+  }
+  await f.service.tick();
+  for (const hold of holds) assert.deepEqual(await f.store.get(hold.folderName), hold);
+  assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
 });
