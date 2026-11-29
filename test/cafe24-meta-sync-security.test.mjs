@@ -67,7 +67,7 @@ test('Meta catalog probe uses Graph GET and token read only: no refresh, token w
  metaTokenStoreFile:'/FAKE',metaAccessTokenEnvFallback:'FAKE_FALLBACK',metaStoredAccessTokenCache:'',
  readFile:async()=>{calls.push('read');return JSON.stringify({accessToken:'FAKE_META'});},
  fetch:async(url,options)=>{calls.push(options?.method||'GET');assert.equal(new URL(url).hostname,'graph.facebook.com');return{ok:true,json:async()=>({data:[]})};},console:{log:()=>{},error:()=>{}},safeErrorMessage:e=>e.message};
- runInNewContext(['readMetaTokenRecord','resolveMetaAccessToken','graphGet','runMetaCatalogReadProbe'].map(fn).join('\n'),c);
+ runInNewContext(['metaGraphProxyMode','noteMetaTokenResult','readMetaTokenRecord','resolveMetaAccessToken','graphGet','runMetaCatalogReadProbe'].map(fn).join('\n'),c);
  await c.runMetaCatalogReadProbe();assert.deepEqual(calls,['read','GET']);
 });
 test('Meta Sync: missing code consumes valid state; transport/JSON failures never expose raw provider messages',async()=>{
