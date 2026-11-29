@@ -110,6 +110,22 @@ const summarize = (plan, prePlanExclusions = []) => {
     reason: plan.reason ?? plan.stopReason ?? null, counts: { planned, verified, excluded: excluded.length }, excluded, images, tags };
 };
 
+// A record whose only gap is catalog-excluded tags (every other tag verified, no failed image) has nothing uncertain
+// on Instagram: it is not held for recovery and retryExcluded may tag the excluded products once they are listed.
+const isExcludedTag = (tag) => tag.state === "TAG_REVIEW_REQUIRED" && isCatalogExclusion(tag.reason);
+const onlyCatalogExclusions = (tags) => !tags?.catalogRetryBlocked && list(tags?.excluded).length > 0 &&
+  tags.excluded.every((tag) => isCatalogExclusion(tag.reason)) &&
+  list(tags?.tags).every((tag) => tag.state === "TAG_VERIFIED" || isExcludedTag(tag)) &&
+  list(tags?.images).every((image) => {
+    if (image.state !== "FAILED") return true;
+    const slideTags = list(tags.tags).filter((tag) => tag.order === image.order);
+    return !list(image.attempts).length && slideTags.length > 0 && slideTags.every(isExcludedTag);
+  });
+
+const verifiedTagsRemain = (previous, slides) => list(previous?.tags).every((old) =>
+  old.state !== "TAG_VERIFIED" || slides.some((slide) => slide.order === old.order &&
+    slide.tags.some((tag) => tag.productId === old.productId && tag.state === "TAG_VERIFIED")));
+
 export const isTagJobDone = (record) => ["TAG_VERIFIED", "NO_TAGS"].includes(record?.tags?.state);
 const isTagJobHeld = (record) => Boolean(record?.tags?.recoveryRequired) || record?.tags?.state === "POST_OUTCOME_UNKNOWN" ||
   list(record?.tags?.tags).some((t) => ["PRODUCT_TAGGING", "POST_OUTCOME_UNKNOWN"].includes(t.state));
@@ -124,7 +140,7 @@ const sameRecoveryRecord = (record, review) => isTagJobHeld(record) &&
 
 // readFeedFolder(folderName) -> { location, path, manifest, mapping } (null for a missing file).
 // Writes need record.approvals.acceptUnverifiedVariantApproval, write:true and INSTAGRAM_PRODUCT_TAG_WRITES=on.
-export async function runTagJob({ record, graph, readFeedFolder, getCafe24Product, write = false, recover = false, recoveryTargets, assertRecoveryFresh, env = process.env, now = Date.now(), expected = SAMPLAS_META, checkpoint = async () => {}, checkMediaOwner = async () => {} }) {
+export async function runTagJob({ record, graph, readFeedFolder, getCafe24Product, write = false, recover = false, recoveryTargets, assertRecoveryFresh, env = process.env, now = Date.now(), expected = SAMPLAS_META, checkpoint = async () => {}, checkMediaOwner = async () => {}, validateRetryWrite }) {
   const rec = structuredClone(record);
   const held = isTagJobHeld(rec);
   if (isTagJobDone(rec)) return { record: rec, step: "done" };
@@ -193,6 +209,9 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       const previous = rec.tags;
       const writeRuns = previous?.writeRuns || 0;
       let plan = await buildTagPlan({ graph, mapping, manifest, mediaId: rec.publish.mediaId, getCafe24Product, expected });
+      if (!held && onlyCatalogExclusions(previous) && !verifiedTagsRemain(previous, plan.slides)) {
+        throw new Error("retry_excluded_plan_changed");
+      }
       const identity = captionSha256(JSON.stringify([rec.publish.mediaId, mapping, plan.slides.map((slide) => [slide.order, slide.mediaId, slide.savedAsset])]));
       if (held) {
         const legacyTags = list(previous.tags);
@@ -209,8 +228,7 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       // Ordinary runs reconcile from fresh reads. Recovery writes require explicit selection by the caller
       // and a matching pre-POST identity. Legacy records have no such identity.
       const allowRecovery = held && previous.planIdentity === identity &&
-        !list(previous.tags).some((old) => old.state === "TAG_VERIFIED" && !plan.slides.some((slide) =>
-          slide.order === old.order && slide.tags.some((tag) => tag.productId === old.productId && tag.state === "TAG_VERIFIED")));
+        verifiedTagsRemain(previous, plan.slides);
       const pendingTargets = held && plan.state === "PENDING" && allowRecovery && writeRuns < MAX_WRITE_RUNS
         ? plan.slides.flatMap((slide) => slide.tags.filter((tag) => tag.state === "PENDING")
           .map(({ productId, x, y }) => ({ order: slide.order, productId, x, y })))
@@ -237,7 +255,9 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
           }
           if (summary.tags.some((tag) => tag.state === "POST_OUTCOME_UNKNOWN")) summary.state = "POST_OUTCOME_UNKNOWN";
         }
-        rec.tags = { ...summary, applyReason: summary.state === "TAG_VERIFIED" ? null : applyReason, recoveryRequired: (held || wrote) && summary.state !== "TAG_VERIFIED",
+        // A rescan cannot grant a former uncertain hold eligibility for a catalog-only retry.
+        if (held && !onlyCatalogExclusions(previous)) summary.catalogRetryBlocked = true;
+        rec.tags = { ...summary, applyReason: summary.state === "TAG_VERIFIED" ? null : applyReason, recoveryRequired: (held || wrote) && summary.state !== "TAG_VERIFIED" && !onlyCatalogExclusions(summary),
           planIdentity: held ? previous.planIdentity : identity, writeRuns: writeRuns + Number(wrote), checkedAt: at };
         if (inProgress) rec.tags.recoveryRequired = true;
         // Older runners only honor the legacy hold state during a rollback.
@@ -248,6 +268,7 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
         const applied = await applyTagPlan(graph, plan, { write: true, env, acceptUnverifiedVariantApproval: rec.approvals?.acceptUnverifiedVariantApproval === true, expected,
           beforePost: async () => {
             if (held) assertRecoveryFresh();
+            if (validateRetryWrite) await validateRetryWrite(plan);
             wrote = true;
             keepState(true);
             await checkpoint(rec);
@@ -423,6 +444,15 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     queues.set(name, next.catch(() => {}));
     return next;
   };
+  const checkMediaOwnerFor = (folderName) => async (rec) => {
+    for (const name of await store.list()) {
+      if (name === folderName) continue;
+      const other = await store.get(name);
+      if (other?.publish?.mediaId === rec.publish.mediaId && (other.tags?.writeRuns > 0 || isTagJobHeld(other))) {
+        throw new Error("tag_media_owned_by_another_record");
+      }
+    }
+  };
   const run = (folderName, { approve = false, recover = false, write = true, review, approvalId } = {}) => serial(folderName, async () => {
     const record = await store.get(folderName);
     if (!record) return { ok: false, error: "not_registered" };
@@ -463,15 +493,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
         record, graph, readFeedFolder: dropbox.readFeedFolder, getCafe24Product, write: approve ? false : write, recover, recoveryTargets: review?.targets,
         assertRecoveryFresh: recover ? assertRecoveryFresh : undefined,
         env, now: now(), checkpoint: (rec) => store.put(rec),
-        checkMediaOwner: async (rec) => {
-          for (const name of await store.list()) {
-            if (name === folderName) continue;
-            const other = await store.get(name);
-            if (other?.publish?.mediaId === rec.publish.mediaId && (other.tags?.writeRuns > 0 || isTagJobHeld(other))) {
-              throw new Error("tag_media_owned_by_another_record");
-            }
-          }
-        }
+        checkMediaOwner: checkMediaOwnerFor(folderName)
       });
       latestRecord = out.record;
       if (approve) {
@@ -502,7 +524,86 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       return { ok: false, error: failed.lastError.message, record: failed };
     }
   }, true);
+  // Operator retry of catalog-excluded tags of a scheduled-proposal post (a product reached the Meta catalog late).
+  // Only when every sent tag is verified and catalog exclusions are the only gap. The mapping is rebuilt from the
+  // registered proposal; a pass without writes must keep every verified tag and leave only previously excluded
+  // products pending, otherwise nothing is stored. Then the normal path runs once: auto-approval, existing tags
+  // read first and never resent, POST of the pending ones, read-back.
+  const retryExcluded = (folderName) => serial(folderName, async () => {
+    const record = await store.get(folderName);
+    if (!record) return { ok: false, error: "not_registered" };
+    if (env.INSTAGRAM_PRODUCT_TAG_WRITES !== "on") return { ok: false, error: "writes_off" };
+    if (!record.mappingProposal || record.publish?.state !== "PUBLISHED" || !onlyCatalogExclusions(record.tags) || (record.tags.writeRuns || 0) >= MAX_WRITE_RUNS) {
+      return { ok: false, error: "retry_excluded_not_eligible" };
+    }
+    const key = (...v) => JSON.stringify(v);
+    const verified = record.tags.tags.filter((t) => t.state === "TAG_VERIFIED").map((t) => key(t.order, t.productId));
+    const excluded = new Set(record.tags.excluded.map((t) => key(t.order, t.productNo)));
+    const fresh = structuredClone(record);
+    for (const field of ["autoMapping", "autoApproval", "proposalManifestSha256", "recoveryInspection", "recoveryApproval"]) delete fresh[field];
+    fresh.tags = { ...record.tags, state: "TAG_REVIEW_REQUIRED", reason: "retry_excluded", recoveryRequired: false };
+    let posted = false;
+    let dispatchError;
+    const writeGraph = {
+      get: (...args) => graph.get(...args),
+      post: async (...args) => {
+        try {
+          const result = await graph.post(...args);
+          posted = true;
+          return result;
+        } catch (error) {
+          // A transport failure may already have sent the request. Only an explicit local refusal proves it did not.
+          if (error?.requestDispatched === false) dispatchError = error;
+          else posted = true;
+          throw error;
+        }
+      }
+    };
+    const validateRetryWrite = async (plan) => {
+      const toSend = summarize(plan).tags.filter((tag) => ["PENDING", "POST_OUTCOME_UNKNOWN"].includes(tag.state));
+      if (toSend.some((tag) => !excluded.has(key(tag.order, tag.productNo)))) throw new Error("retry_excluded_plan_changed");
+      // The write pass and its preflight make fresh reads. Check the original verified tags again at
+      // the last pre-POST checkpoint, without mutating the plan used for the actual write.
+      const slides = plan.slides.map((slide) => ({
+        ...slide, tags: slide.tags.filter((tag) => verified.includes(key(slide.order, tag.productId)))
+      })).filter((slide) => slide.tags.length);
+      if (slides.length) {
+        const checked = await verifyTagPlan(graph, structuredClone({ ...plan, slides }));
+        if (!verifiedTagsRemain(record.tags, checked.slides)) throw new Error("retry_excluded_plan_changed");
+      }
+    };
+    const job = (rec, write) => runTagJob({ record: rec, graph: write ? writeGraph : graph, readFeedFolder: dropbox.readFeedFolder, getCafe24Product, write, env, now: now(),
+      checkpoint: write ? (r) => store.put(r) : async () => {}, checkMediaOwner: checkMediaOwnerFor(folderName),
+      validateRetryWrite: write ? validateRetryWrite : undefined });
+    const fail = async (error, details = {}, partialRecord) => {
+      const lastError = { message: String(error?.message || error).slice(0, 300), at: new Date(now()).toISOString() };
+      const failed = { ...(posted ? partialRecord : record), lastError };
+      await store.put(failed);
+      return { ok: false, error: lastError.message, ...details, ...(posted ? { record: failed } : {}) };
+    };
+    let writtenRecord;
+    try {
+      const dry = await job(fresh, false);
+      const tags = list(dry.record.tags?.tags);
+      const pending = tags.filter((t) => t.state === "PENDING");
+      if (dry.record.proposalManifestSha256 !== record.proposalManifestSha256) return fail("retry_excluded_plan_changed", { reason: "proposal_manifest_changed" });
+      if (dry.record.autoMapping?.source?.state !== "APPROVED") return fail("retry_excluded_not_approved", { step: dry.step });
+      if (!pending.length) return fail("retry_excluded_nothing_pending", { excluded: list(dry.record.tags?.excluded).map((t) => [t.order, t.productNo, t.reason]) });
+      const same = verified.every((k) => tags.some((t) => t.state === "TAG_VERIFIED" && key(t.order, t.productId) === k)) &&
+        pending.every((t) => excluded.has(key(t.order, t.productNo))) &&
+        tags.every((t) => ["TAG_VERIFIED", "PENDING"].includes(t.state) || isCatalogExclusion(t.reason));
+      if (!same) return fail("retry_excluded_plan_changed", { pending: pending.map((t) => [t.order, t.productNo]) });
+      const out = await job(dry.record, true);
+      if (!posted) return fail(dispatchError || out.record.tags?.applyReason || out.record.tags?.reason || "retry_excluded_no_post");
+      writtenRecord = out.record;
+      await store.put({ ...writtenRecord, lastError: null });
+      return { ok: true, step: out.step, record: out.record };
+    } catch (error) {
+      return fail(error, {}, error.partialRecord ?? writtenRecord);
+    }
+  }, true);
   return {
+    retryExcluded,
     register(input) {
       const made = newPostRecord(input);
       if (!made.ok) return Promise.resolve(made);
