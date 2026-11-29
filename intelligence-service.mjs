@@ -17,6 +17,7 @@ import {
 import { bootstrapProductRegistryFiles } from "./scripts/bootstrap-product-registry.mjs";
 import { bootstrapCommercialPolicyFiles } from "./scripts/bootstrap-commercial-policy.mjs";
 import { loadCanonicalCafe24OrderCache } from "./scripts/cafe24-order-cache.mjs";
+import { analyticsRangeBelowLimit, fetchReportAnalyticsRange } from "./scripts/weekly-data-completeness.mjs";
 import { fromMetaAds, fromNaverAds } from "./scripts/advertising-canonical.mjs";
 import {
   normalizeBrandCode,
@@ -2524,14 +2525,37 @@ async function handleAdvertisingOverviewRoute(url, res) {
   }
 
   let actualCommerce = { available: false, rows: [], reason: "Cafe24 actual orders or Analytics unavailable; no Meta revenue substitution." };
+  // Each failed check is returned with the actual-commerce block, so a missing range is never shown as complete.
+  let unavailable = { code: "ACTUAL_COMMERCE_FAILED", failedRanges: [] };
   try {
     const query = `start_date=${encodeURIComponent(since)}&end_date=${encodeURIComponent(until)}`;
+    // Analytics returns at most 100 rows per call without a next page; a capped range is split by day
+    // ranges with the weekly report's partitioner, and any failed slice keeps the whole period unavailable.
+    const analyticsAttempts = [];
+    const fetchAnalyticsRange = async (start, end) => {
+      const response = await fetchMarketingOsJson(`/api/diagnostics/cafe24-analytics-orderdetails?start_date=${encodeURIComponent(start)}&end_date=${encodeURIComponent(end)}`);
+      const coverage = response.ok ? response.data?.coverage : null;
+      analyticsAttempts.push({ since: start, until: end, completeness: coverage?.completeness || "UNAVAILABLE",
+        reason: response.ok ? (coverage?.reasons || []).join(",") || null : response.message || "ANALYTICS_UNAVAILABLE" });
+      return response.ok ? response.data : { ok: false };
+    };
     const [orders, analytics] = await Promise.all([
       fetchMarketingOsJson(`/api/cafe24/orders?${query}&limit=500`),
-      fetchMarketingOsJson(`/api/diagnostics/cafe24-analytics-orderdetails?${query}`)
+      fetchReportAnalyticsRange(since, until, fetchAnalyticsRange)
     ]);
-    const details = analytics.data?.data?.orderdetails;
-    if (orders.ok && analytics.ok && CAFE24_ORDER_LEDGER_SOURCES.has(orders.data?.source) && Array.isArray(orders.data.orders) && orders.data.orders.length < 500 && analytics.data?.ok === true && Array.isArray(details) && details.length < 100) {
+    const details = analytics?.data?.orderdetails;
+    const failedRanges = analyticsAttempts.filter(part => part.completeness !== "COMPLETE"
+      && !(part.since !== part.until && part.reason === "ANALYTICS_LIMIT_OR_NEXT_PAGE"));
+    const code = !orders.ok ? "CAFE24_ORDERS_UNAVAILABLE"
+      : !CAFE24_ORDER_LEDGER_SOURCES.has(orders.data?.source) ? "CAFE24_ORDERS_NOT_LEDGER_SOURCE"
+      : !Array.isArray(orders.data.orders) || orders.data.orders.length >= 500 ? "CAFE24_ORDERS_LIMIT_OR_INVALID"
+      : analytics?.ok !== true || !Array.isArray(details) ? "CAFE24_ANALYTICS_UNAVAILABLE"
+      : !analyticsRangeBelowLimit(analytics, details, since, until) ? "CAFE24_ANALYTICS_RANGE_INCOMPLETE" : null;
+    unavailable = { code: code || "META_PAID_ORDER_NOT_IN_CAFE24_ORDERS",
+      ...(code === "CAFE24_ORDERS_UNAVAILABLE" ? { message: orders.message } : {}),
+      ...(code === "CAFE24_ORDERS_NOT_LEDGER_SOURCE" ? { source: orders.data?.source || null } : {}),
+      failedRanges: code === "CAFE24_ANALYTICS_UNAVAILABLE" || code === "CAFE24_ANALYTICS_RANGE_INCOMPLETE" ? failedRanges : [] };
+    if (!code) {
       const ids = new Set(orders.data.orders.map(order => String(order.order_id)));
       const paid = details.filter(row => String(row.ad || '').toLowerCase() === 'ig' && String(row.medium || '').toLowerCase() === 'paid');
       if (paid.every(row => row.order_id && ids.has(String(row.order_id)))) {
@@ -2545,11 +2569,15 @@ async function handleAdvertisingOverviewRoute(url, res) {
             metaAds = catalog.data.ads;
           }
         }
-        actualCommerce = buildActualProductsSold({ data: orders.data, analytics: analytics.data, metaAds, naverVerifiedTags: await naverTags, since, until, includeOrderEvidence: true });
-        if (actualCommerce.missingItems || actualCommerce.missingDates || actualCommerce.possibleLimitReached) actualCommerce = { available: false, rows: [], reason: "Cafe24 actual item/date coverage incomplete; no Meta revenue substitution." };
+        actualCommerce = buildActualProductsSold({ data: orders.data, analytics, metaAds, naverVerifiedTags: await naverTags, since, until, includeOrderEvidence: true });
+        if (actualCommerce.missingItems || actualCommerce.missingDates || actualCommerce.possibleLimitReached) {
+          unavailable = { code: "CAFE24_ITEM_OR_DATE_COVERAGE_INCOMPLETE", failedRanges: [] };
+          actualCommerce = { available: false, rows: [], reason: "Cafe24 actual item/date coverage incomplete; no Meta revenue substitution." };
+        }
       }
     }
   } catch { /* Actual-data failures never overwrite either platform's metrics. */ }
+  if (!actualCommerce.available) actualCommerce = { ...actualCommerce, unavailable };
   return json(res, { ok: true, since, until, channels: [metaChannel, naverChannel], actualCommerce, notes: [] });
 }
 
