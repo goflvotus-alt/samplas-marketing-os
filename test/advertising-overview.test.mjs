@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { buildActualProductsSold } from "../scripts/meta-actual-products-sold.mjs";
 import { fromMetaAds, fromNaverAds } from "../scripts/advertising-canonical.mjs";
+import { analyticsRangeBelowLimit, cafe24AnalyticsCoverage, fetchReportAnalyticsRange } from "../scripts/weekly-data-completeness.mjs";
 
 // Execute the real handler source (period validator + the new overview handler)
 // without service startup. fetchMarketingOsJson and handleNaverAdsReadOnlyRoute
@@ -28,7 +29,7 @@ const naverOk = { ok: true, ...period, summary: { spend: 50, impressions: 500, c
 function harness({ meta, naver, readNaver } = {}) {
   const metaCalls = [], naverCalls = [];
   const context = {
-    fromMetaAds, fromNaverAds, buildActualProductsSold, URL, AbortSignal,
+    fromMetaAds, fromNaverAds, buildActualProductsSold, analyticsRangeBelowLimit, fetchReportAnalyticsRange, URL, AbortSignal,
     naverAdsCredentials: () => ({ ok: Boolean(readNaver) }),
     fetchNaverAdsReadOnly: readNaver,
     json: (res, payload, status = 200) => { res.writeHead(status); res.end(JSON.stringify(payload)); },
@@ -303,4 +304,96 @@ test("CSV-required or other non-ledger order sources never produce actual commer
     const { body } = await h.request("?since=2026-10-13&until=2026-10-13");
     assert.equal(body.actualCommerce.available, false, source);
   }
+});
+
+// A month with more Analytics rows than one 100-row call returns, served like the real diagnostics route.
+function monthFixture({ failDay } = {}) {
+  const day = (n) => `2026-11-${String(n).padStart(2, "0")}`;
+  const orders = [], rows = [];
+  for (let i = 0; i < 120; i += 1) {
+    const date = day(1 + (i % 28)), id = `${date.replaceAll("-", "")}-${String(1000 + i).padStart(7, "0")}`;
+    const amount = i === 3 ? 500000 : i === 40 ? 406000 : i === 77 ? 380000 : 10000;
+    const order = { order_id: id, order_date: `${date}T12:00:00+09:00`, payment_date: `${date}T12:00:00+09:00`, paid: "T", canceled: "F",
+      payment_method: ["card"], payment_amount: String(amount), actual_order_amount: { payment_amount: String(amount), shipping_fee: "0" },
+      items: [{ product_name: "Test", quantity: 1, product_price: String(amount) }] };
+    // Partial claim without a remaining payment amount: must stay null, never 0.
+    if (i === 90) { order.canceled = "M"; delete order.actual_order_amount; }
+    orders.push(order);
+    const row = { order_id: id, order_date: date, ad: "", medium: "", campaign: "", content: "", keyword: "", order_amount: amount };
+    if (i === 3 || i === 40) Object.assign(row, { ad: "ig", medium: "paid", campaign: "120249957936250277", content: "120249957936240277" });
+    if (i === 77) Object.assign(row, { ad: "네이버", medium: "cpc", campaign: "powerlink", content: "604service_test" });
+    rows.push(row);
+  }
+  const calls = [];
+  const fetch = (path) => {
+    const url = new URL(path, "http://x");
+    const since = url.searchParams.get("start_date"), until = url.searchParams.get("end_date");
+    if (path.startsWith("/api/cafe24/orders")) {
+      return { ok: true, data: { source: "cafe24_admin_api", orders: orders.filter(o => o.order_date.slice(0, 10) >= since && o.order_date.slice(0, 10) <= until) } };
+    }
+    if (path.startsWith("/api/diagnostics/cafe24-analytics-orderdetails")) {
+      calls.push([since, until]);
+      if (failDay && since <= failDay && failDay <= until && !(since === "2026-11-01" && until === "2026-11-28")) return { ok: false, message: "Marketing OS request timed out" };
+      const body = { orderdetails: rows.filter(r => r.order_date >= since && r.order_date <= until).slice(0, 100) };
+      return { ok: true, data: { ok: true, coverage: cafe24AnalyticsCoverage(body, { since, until }), data: body } };
+    }
+    if (path.startsWith("/api/meta-ads/summary")) return { ok: true, data: { source: "meta_marketing_api", ads: [{ adId: "120249957936240277", campaignId: "120249957936250277", adName: "Ad" }] } };
+    return { ok: true, data: metaOk };
+  };
+  return { fetch, calls, orders };
+}
+
+const pilotKeyword = async (path) => path === "/ncc/keywords/nkw-a001-01-000005351909925" ? { nccKeywordId: "nkw-a001-01-000005351909925",
+  links: { pc: { final: "https://samplas.co.kr/?utm_source=naver&utm_medium=cpc&utm_campaign=powerlink&utm_content=604service_test" } } } : [];
+const commerceTotals = (commerce) => {
+  const e = commerce.orderEvidence;
+  return { orders: e.orders.length, meta: e.summary.meta, naver: e.summary.naver, unverifiedPayments: e.unverifiedPaymentCount,
+    ads: e.verifiedAds.map(a => [a.adId, a.orderCount, a.paidAmount]), tags: e.verifiedNaverTags.map(t => [t.tag, t.orderCount, t.paidAmount]) };
+};
+
+test("11/01-11/28 in one request: capped Analytics is split, totals match the 7-day requests, null payment stays null", async () => {
+  const fixture = monthFixture();
+  const h = harness({ meta: fixture.fetch, naver: naverOk, readNaver: pilotKeyword });
+  const { body } = await h.request("?since=2026-11-01&until=2026-11-28");
+  assert.equal(body.actualCommerce.available, true);
+  assert.ok(fixture.calls.length > 1, "the capped month must be split");
+  const month = commerceTotals(body.actualCommerce);
+  assert.equal(month.orders, 120);
+  assert.equal(new Set(body.actualCommerce.orderEvidence.orders.map(o => o.orderId)).size, 120);
+  assert.deepEqual(month.meta, { orderCount: 2, paidAmount: 906000 });
+  assert.deepEqual(month.ads, [["120249957936240277", 2, 906000]]);
+  assert.deepEqual(month.naver, { orderCount: 1, paidAmount: 380000 });
+  assert.deepEqual(month.tags, [["604service_test", 1, 380000]]);
+  assert.equal(month.unverifiedPayments, 1);
+  assert.equal(body.actualCommerce.orderEvidence.orders.find(o => o.orderId === fixture.orders[90].order_id).paidAmount, null);
+  // Platform values stay separate from actual commerce.
+  assert.deepEqual(body.channels.map(c => c.channel), ["meta", "naver"]);
+
+  const weeks = [["01", "07"], ["08", "14"], ["15", "21"], ["22", "28"]];
+  const parts = [];
+  for (const [a, b] of weeks) {
+    const week = await harness({ meta: monthFixture().fetch, naver: naverOk, readNaver: pilotKeyword }).request(`?since=2026-11-${a}&until=2026-11-${b}`);
+    assert.equal(week.body.actualCommerce.available, true);
+    parts.push(commerceTotals(week.body.actualCommerce));
+  }
+  const sum = (key) => parts.reduce((t, p) => ({ orderCount: t.orderCount + p[key].orderCount, paidAmount: t.paidAmount + p[key].paidAmount }), { orderCount: 0, paidAmount: 0 });
+  assert.equal(parts.reduce((t, p) => t + p.orders, 0), month.orders);
+  assert.deepEqual([sum("meta"), sum("naver")], [month.meta, month.naver]);
+  assert.equal(parts.reduce((t, p) => t + p.unverifiedPayments, 0), month.unverifiedPayments);
+  assert.deepEqual(parts.flatMap(p => p.tags), month.tags);
+  assert.deepEqual(parts.flatMap(p => p.ads).reduce((t, [, n, v]) => [t[0] + n, t[1] + v], [0, 0]), [2, 906000]);
+});
+
+test("one failed Analytics slice keeps the month unavailable and names the missing range", async () => {
+  const fixture = monthFixture({ failDay: "2026-11-09" });
+  const h = harness({ meta: fixture.fetch, naver: naverOk });
+  const { body } = await h.request("?since=2026-11-01&until=2026-11-28");
+  assert.equal(body.actualCommerce.available, false);
+  assert.deepEqual(body.actualCommerce.rows, []);
+  assert.equal(body.actualCommerce.orderEvidence, undefined);
+  assert.equal(body.actualCommerce.unavailable.code, "CAFE24_ANALYTICS_RANGE_INCOMPLETE");
+  const [failed, ...rest] = body.actualCommerce.unavailable.failedRanges;
+  assert.deepEqual(rest, []);
+  assert.ok(failed.since <= "2026-11-09" && "2026-11-09" <= failed.until);
+  assert.deepEqual([failed.completeness, failed.reason], ["UNAVAILABLE", "Marketing OS request timed out"]);
 });
