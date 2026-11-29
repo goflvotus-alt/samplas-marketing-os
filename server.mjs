@@ -50,6 +50,7 @@ import {
 } from "./scripts/dropbox-report-uploader.mjs";
 import { fetchAllMetaLevels, generateWeeklyMetaAdsReport } from "./scripts/meta-ads-weekly-report.mjs";
 import { fetchLandingDiagnostics, CREATIVE_FIELDS as LANDING_CREATIVE_FIELDS } from "./scripts/meta-landing-diagnostics.mjs";
+import * as catalogIntegrity from "./scripts/meta-catalog-integrity.mjs";
 import { runWeeklyReportPreview, handleWeeklyReportPreview } from "./scripts/weekly-report-manual.mjs";
 import { dueMonthlyReport, dueWeeklyPeriod, officialReportPeriod, publishOfficialReport, reportPlatforms } from "./scripts/official-report-publication.mjs";
 import { buildRevenueEvidence, paymentDay } from "./scripts/meta-weekly-revenue.mjs";
@@ -505,6 +506,25 @@ const server = isMainModule ? createServer(async (req, res) => {
         return json(res, await fetchLandingDiagnostics(cleanAdAccountId(), graphGet));
       } catch (error) {
         return json(res, { ok: false, source: "meta_marketing_api", error: safeErrorMessage(error) }, 502);
+      }
+    }
+    if (url.pathname === "/api/diagnostics/meta-catalog-integrity" || url.pathname === "/api/diagnostics/meta-catalog-integrity/run" || url.pathname === "/api/diagnostics/meta-ad-utm-preflight") {
+      // META CATALOG INTEGRITY. Reads only (Meta GET, Cafe24 GET, storefront GET); never deletes catalog items or edits ads.
+      // Same gate as permissions-check: loopback, operator session, or configured internal Basic.
+      if (!(isLocalRequest(req) || hasOperatorSession(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req)))) return json(res, { ok: false, error: "forbidden" }, 403);
+      try {
+        if (url.pathname === "/api/diagnostics/meta-catalog-integrity/run") {
+          // Starts a background run (202) or reports the one in progress (409). A browser session must be same-origin.
+          if (req.method !== "POST") return json(res, { ok: false, error: "Method not allowed; POST only." }, 405);
+          if (!isAuthorizedOperatorAction(req)) return json(res, { ok: false, error: "forbidden" }, 403);
+          const run = await startMetaCatalogIntegrityRun({ landingChecks: url.searchParams.get("landing_checks"), standardSample: url.searchParams.get("standard_sample") });
+          return json(res, { ok: run.started, runId: run.runId, ...(run.started ? {} : { error: "An integrity run is already in progress." }) }, run.started ? 202 : 409);
+        }
+        if (req.method !== "GET") return json(res, { ok: false, error: "Method not allowed; GET only." }, 405);
+        if (url.pathname === "/api/diagnostics/meta-ad-utm-preflight") return json(res, await runMetaAdUtmPreflight({ adIds: url.searchParams.get("ad_ids"), days: url.searchParams.get("days") }));
+        return json(res, await catalogIntegrityStatus());
+      } catch (error) {
+        return json(res, { ok: false, error: safeErrorMessage(error) }, 502);
       }
     }
     if (url.pathname === "/api/meta-ads/full-report") {
@@ -8562,11 +8582,12 @@ function metaGraphReadRules() {
       // Graph adds date_start/date_stop to every insights row and the breakdown column (product_id).
       { path: `${ad}/insights`, fields: META_AD_INSIGHT_FIELDS, params: [...page, "level", "time_range", "time_increment", "filtering", "breakdowns", "action_attribution_windows"], extra: "date_start,date_stop,product_id" },
       { path: `${ad}/campaigns`, fields: "id,name,objective,effective_status,status,bid_strategy", params: page },
-      { path: `${ad}/ads`, fields: `id,name,campaign{id,name},adset{id,name},creative{${LANDING_CREATIVE_FIELDS}}`, params: page },
-      { path: "", adObjects: true, fields: `id,name,objective,effective_status,promoted_object,creative{${LANDING_CREATIVE_FIELDS}}`, params: ["ids"] }
+      { path: `${ad}/ads`, fields: `id,name,effective_status,created_time,campaign{id,name},adset{id,name,end_time},creative{${LANDING_CREATIVE_FIELDS},product_set_id,call_to_action}`, params: page },
+      { path: "", adObjects: true, fields: `id,name,objective,effective_status,created_time,promoted_object,campaign{id,name},adset{id,name,end_time},creative{${LANDING_CREATIVE_FIELDS},product_set_id,call_to_action}`, params: ["ids"] }
     ] : []),
-    { path: catalog, fields: "id,business" },
-    { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability", params: [...page, "filter"] }
+    // META CATALOG INTEGRITY reads product_count and url (read-only; same catalog).
+    { path: catalog, fields: "id,business,product_count" },
+    { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability,url", params: [...page, "filter"] }
   ];
 }
 
@@ -9382,6 +9403,108 @@ async function runMetaCatalogReadProbe() {
   }
 }
 
+
+// META CATALOG INTEGRITY: read-only runner. Starting a run and reading results are separate requests: POST .../run
+// returns 202 at once and the run continues in the background; GET returns the last COMPLETE report plus the run
+// status. State lives under WORK_DIR/meta-catalog-integrity/ (Render: persistent disk), so a restart keeps the last
+// good report. A run that could not read Cafe24 or the Meta catalog in full is stored as status only and never
+// replaces latest.json. One run at a time: an in-process flag plus an exclusive lock file shared by every process
+// on the same WORK_DIR; a lock whose process is gone or that is older than the run budget is taken over.
+const CATALOG_INTEGRITY_RUN_BUDGET_MS = 15 * 60 * 1000;
+const catalogIntegrityDir = () => join(workDir, "meta-catalog-integrity");
+let catalogIntegrityRun = null;
+async function readCatalogIntegrityState(name) {
+  try { return JSON.parse(await readFile(join(catalogIntegrityDir(), name), "utf8")); } catch { return null; }
+}
+async function writeCatalogIntegrityState(name, value) {
+  await mkdir(catalogIntegrityDir(), { recursive: true });
+  const target = join(catalogIntegrityDir(), name), temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temp, JSON.stringify(value));
+  await rename(temp, target);
+}
+function catalogIntegrityLockAlive(lock, now = Date.now()) {
+  if (!lock || !(now - Date.parse(lock.startedAt) < CATALOG_INTEGRITY_RUN_BUDGET_MS)) return false;
+  try { process.kill(Number(lock.pid), 0); return true; } catch (error) { return error?.code === "EPERM"; }
+}
+async function acquireCatalogIntegrityLock(runId) {
+  await mkdir(catalogIntegrityDir(), { recursive: true });
+  const file = join(catalogIntegrityDir(), "run.lock"), body = JSON.stringify({ runId, pid: process.pid, startedAt: new Date().toISOString() });
+  try { await writeFile(file, body, { flag: "wx" }); return true; } catch (error) { if (error?.code !== "EEXIST") throw error; }
+  if (catalogIntegrityLockAlive(await readCatalogIntegrityState("run.lock"))) return false;
+  await rm(file, { force: true });
+  try { await writeFile(file, body, { flag: "wx" }); return true; } catch { return false; }
+}
+async function releaseCatalogIntegrityLock(runId) {
+  const lock = await readCatalogIntegrityState("run.lock");
+  if (lock?.runId === runId) await rm(join(catalogIntegrityDir(), "run.lock"), { force: true });
+}
+// Status for GET: a "running" status left by a process that is gone (restart, crash) reads as INTERRUPTED.
+async function catalogIntegrityStatus() {
+  const [latest, status, lock] = await Promise.all([readCatalogIntegrityState("latest.json"), readCatalogIntegrityState("status.json"), readCatalogIntegrityState("run.lock")]);
+  let run = status;
+  if (status?.state === "RUNNING" && !(catalogIntegrityRun?.runId === status.runId) && !catalogIntegrityLockAlive(lock)) run = { ...status, state: "INTERRUPTED" };
+  return { ok: true, run: run || null, latest: latest ? { ...latest, weeklySection: catalogIntegrity.weeklyReportSection(latest) } : null };
+}
+async function startMetaCatalogIntegrityRun(options = {}) {
+  if (catalogIntegrityRun) return { started: false, runId: catalogIntegrityRun.runId };
+  const runId = `${Date.now().toString(36)}-${process.pid}`;
+  catalogIntegrityRun = { runId };
+  try {
+    if (!(await acquireCatalogIntegrityLock(runId))) { catalogIntegrityRun = null; return { started: false, runId: (await readCatalogIntegrityState("run.lock"))?.runId || null }; }
+    await writeCatalogIntegrityState("status.json", { runId, state: "RUNNING", startedAt: new Date().toISOString() });
+  } catch (error) {
+    catalogIntegrityRun = null;
+    throw error;
+  }
+  catalogIntegrityRun.promise = runMetaCatalogIntegrity(runId, options)
+    .then((report) => writeCatalogIntegrityState("status.json", { runId, state: report.status, startedAt: report.startedAt, finishedAt: new Date().toISOString(), incomplete: report.incomplete, counts: report.counts }))
+    .catch((error) => writeCatalogIntegrityState("status.json", { runId, state: "FAILED", finishedAt: new Date().toISOString(), error: safeErrorMessage(error) }).catch(() => {}))
+    .finally(async () => { await releaseCatalogIntegrityLock(runId).catch(() => {}); catalogIntegrityRun = null; });
+  return { started: true, runId };
+}
+async function runMetaCatalogIntegrity(runId, { landingChecks, standardSample } = {}) {
+  const startedAt = new Date().toISOString();
+  const get = graphGet, cafe24Page = (options) => fetchCafe24FullProductCatalog(options);
+  const brandProducts = (brandCode, productNos) => fetchCafe24BrandProducts(brandCode, { variantsFor: productNos });
+  const catalogId = configuredMetaCatalogId() || String(SAMPLAS_META.catalogId);
+  const until = todayKey(), since = new Date(Date.parse(`${until}T00:00:00+09:00`) - 29 * 864e5).toISOString().slice(0, 10);
+  const guard = { timeoutMs: 60000, tries: 3, backoffMs: 5000 };
+  // Cafe24 is paged sequentially with spacing; the Meta reads go alongside it (different rate budgets).
+  const [meta, cafe24, ads, delivery] = await Promise.all([
+    catalogIntegrity.fetchMetaCatalog(catalogId, get, { guard }),
+    catalogIntegrity.fetchCafe24Catalog(cafe24Page, { delayMs: 300, guard }),
+    catalogIntegrity.fetchLiveAds(cleanAdAccountId(), get, { guard }),
+    catalogIntegrity.fetchProductDelivery(cleanAdAccountId(), get, { since, until, guard })
+  ]);
+  const both = meta.complete && cafe24.complete;
+  const variants = both ? await catalogIntegrity.fetchMissingVariants({ metaItems: meta.items, cafe24Products: cafe24.products }, brandProducts, { guard }) : null;
+  const cache = (await readCatalogIntegrityState("landing-cache.json")) || {};
+  const plan = both ? catalogIntegrity.planLandingChecks(meta.items, { cache, cafe24Products: cafe24.products, standardSample: Math.min(100, Math.max(0, Number(standardSample ?? 20) || 0)) }) : { urls: [], fingerprints: {}, allUrls: null };
+  const landing = await catalogIntegrity.checkLandingUrls(plan.urls, { fetchImpl: fetch, cache, fingerprints: plan.fingerprints, keepUrls: plan.allUrls, maxChecks: Math.min(60, Math.max(0, Number(landingChecks ?? 30) || 0)) });
+  await writeCatalogIntegrityState("landing-cache.json", landing.cache);
+  const previous = await readCatalogIntegrityState("latest.json");
+  const report = { ...catalogIntegrity.buildCatalogIntegrityReport({ meta, cafe24, ads, delivery, landing, variants, previous: previous?.status === "COMPLETE" ? previous : null }), runId, startedAt };
+  if (report.status === "COMPLETE") await writeCatalogIntegrityState("latest.json", report);
+  else await writeCatalogIntegrityState("last-incomplete.json", report);
+  return report;
+}
+// Pre-launch UTM check: the given ad IDs, or live ads created in the last `days` days (default 14).
+async function runMetaAdUtmPreflight({ adIds, days } = {}) {
+  const ids = String(adIds || "").split(",").map((id) => id.trim()).filter(Boolean);
+  if (ids.some((id) => !/^\d+$/.test(id)) || ids.length > 50) return { ok: false, error: "ad_ids must be up to 50 numeric IDs." };
+  let ads;
+  if (ids.length) {
+    const rows = await catalogIntegrity.guardedCall(() => graphGet("", { ids: ids.join(","), fields: catalogIntegrity.AD_TRACKING_FIELDS }));
+    ads = ids.map((id) => rows?.[id]).filter(Boolean);
+  } else {
+    const live = await catalogIntegrity.fetchLiveAds(cleanAdAccountId(), graphGet);
+    if (!live.complete) return { ok: false, status: "INCOMPLETE", error: live.error };
+    const cutoff = Date.now() - Math.min(90, Math.max(1, Number(days) || 14)) * 864e5;
+    ads = live.ads.filter((ad) => Date.parse(ad.created_time || "") >= cutoff || ["PENDING_REVIEW", "IN_PROCESS"].includes(ad.effective_status));
+  }
+  const results = ads.map((ad) => catalogIntegrity.preflightAdUtm(ad));
+  return { ok: true, checked: results.length, failed: results.filter((row) => !row.pass).length, results };
+}
 
 async function graphUploadAdVideoBuffer({ bytes, title }) {
   const accessToken = await resolveMetaAccessToken();
