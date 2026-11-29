@@ -559,7 +559,53 @@ test("automatically approved scheduled mapping records excluded catalog and vari
   assert.deepEqual(result.tags.counts, { planned: 1, verified: 1, excluded: 2 });
   assert.deepEqual(result.tags.excluded.map((tag) => tag.reason), ["no_in_stock_option", "meta_product_not_found"]);
   assert.equal(result.tags.outcome, "PARTIAL");
-  assert.equal(result.tags.state, "POST_OUTCOME_UNKNOWN");
+  // Catalog exclusions alone leave nothing uncertain on Instagram: review, not a recovery hold.
+  assert.deepEqual([result.tags.state, result.tags.recoveryRequired], ["TAG_REVIEW_REQUIRED", false]);
+});
+
+test("retry_excluded: a product listed late is tagged once; verified tags kept and never resent", async () => {
+  const { graph, state } = fakeGraph();
+  let listed = false;
+  const get = graph.get;
+  graph.get = (path, params) => path === `${IG}/catalog_product_search` && params.q === "102" && !listed ? { data: [] } : get(path, params);
+  const p = scheduledProposal();
+  p.mappings[1].productNo = 102;
+  const env = { ...ON, INSTAGRAM_PRODUCT_TAG_AUTO_APPROVE: "on" };
+  const store = createPostStore(await mkdtemp(join(tmpdir(), "retry-excluded-")));
+  const service = createProductTagService({ graph, dropbox: { readFeedFolder: ready(null) }, getCafe24Product: cafe24, env, store });
+  await service.register(scheduledInput(p));
+  await service.run(p.folderName);
+  assert.deepEqual(state.posts.map((item) => item.tags), [["P101"]]);
+  assert.equal((await service.retryExcluded(p.folderName)).error, "retry_excluded_nothing_pending");
+  const off = createProductTagService({ graph, dropbox: { readFeedFolder: ready(null) }, getCafe24Product: cafe24, env: { INSTAGRAM_PRODUCT_TAG_AUTO_APPROVE: "on" }, store });
+  listed = true;
+  assert.equal((await off.retryExcluded(p.folderName)).error, "writes_off");
+  assert.equal(state.posts.length, 1);
+  const out = await service.retryExcluded(p.folderName);
+  assert.equal(out.ok, true);
+  assert.deepEqual(state.posts.map((item) => item.tags), [["P101"], ["P102"]]);
+  assert.deepEqual([out.record.tags.state, out.record.tags.outcome, out.record.tags.counts], ["TAG_VERIFIED", "COMPLETE", { planned: 2, verified: 2, excluded: 0 }]);
+  assert.deepEqual(state.tags.c1.map((t) => t.product_id), ["P101"]);
+  assert.equal((await service.retryExcluded(p.folderName)).error, "retry_excluded_not_eligible");
+});
+
+test("retry_excluded refuses a record with an uncertain tag", async () => {
+  const { graph, state } = fakeGraph();
+  const store = createPostStore(await mkdtemp(join(tmpdir(), "retry-held-")));
+  const service = createProductTagService({ graph, dropbox: { readFeedFolder: ready(null) }, getCafe24Product: cafe24, env: ON, store });
+  const p = scheduledProposal();
+  await service.register(scheduledInput(p));
+  const rec = await store.get(p.folderName);
+  await store.put({ ...rec, publish: { state: "PUBLISHED", mediaId: "m1" }, tags: { state: "POST_OUTCOME_UNKNOWN", recoveryRequired: true, writeRuns: 1,
+    excluded: [{ order: 2, productNo: 102, productId: null, reason: "meta_product_not_found" }], images: [{ order: 1, state: "FAILED" }],
+    tags: [{ order: 1, productNo: 101, productId: "P101", state: "POST_OUTCOME_UNKNOWN", reason: "readback_missing" }] } });
+  assert.equal((await service.retryExcluded(p.folderName)).error, "retry_excluded_not_eligible");
+  // An uncertain tag carrying a catalog reason is still uncertain.
+  await store.put({ ...rec, publish: { state: "PUBLISHED", mediaId: "m1" }, tags: { state: "POST_OUTCOME_UNKNOWN", recoveryRequired: true, writeRuns: 1,
+    excluded: [{ order: 2, productNo: 102, productId: null, reason: "meta_product_not_found" }], images: [{ order: 1, state: "VERIFIED" }, { order: 2, state: "FAILED", attempts: [{}] }],
+    tags: [{ order: 1, productNo: 101, productId: "P101", state: "TAG_VERIFIED" }, { order: 2, productNo: 102, productId: "P102", state: "POST_OUTCOME_UNKNOWN", reason: "meta_product_not_found" }] } });
+  assert.equal((await service.retryExcluded(p.folderName)).error, "retry_excluded_not_eligible");
+  assert.equal(state.posts.length, 0);
 });
 
 test("independent processes preserve the shared lock through an old timestamp and release on owner death", { timeout: 10000 }, async (t) => {
