@@ -15,6 +15,15 @@ export function projectBrandProduct(p = {}) {
   };
 }
 
+// Stock is only a finite number or a plain decimal string ("3", "-1", "0"). Anything else (undefined, null,
+// "", "  ", booleans, NaN, Infinity, "3개", arrays, objects) is unknown = null, never 0: Number("  ") and
+// Number(false) are 0, which would read as "sold out".
+export function stockQuantity(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
 export function projectVariant(v = {}) {
   const raw = v.inventories ?? v.inventory ?? null;
   const inv = (Array.isArray(raw) ? raw[0] : raw) || {};
@@ -23,7 +32,7 @@ export function projectVariant(v = {}) {
   return {
     variant_code: v.variant_code ?? null,
     options: (Array.isArray(v.options) ? v.options : []).map((o) => ({ name: o?.name ?? null, value: o?.value ?? null })),
-    quantity: quantity === undefined || quantity === null || quantity === "" || !Number.isFinite(Number(quantity)) ? null : Number(quantity),
+    quantity: stockQuantity(quantity),
     use_inventory: useInventory ?? null,
     display: v.display ?? null, selling: v.selling ?? null
   };

@@ -1,7 +1,7 @@
 // brand-products row shape for NEW ARRIVALS: dates pass through, variants are raw and opt-in. No network.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { attachVariants, parseVariantRequest, projectBrandProduct, projectVariant } from "../scripts/cafe24-brand-products.mjs";
+import { stockQuantity, attachVariants, parseVariantRequest, projectBrandProduct, projectVariant } from "../scripts/cafe24-brand-products.mjs";
 
 test("product row keeps the five existing fields and adds created_date/updated_date (null when absent)", () => {
   const row = { product_no: 16393, brand_code: "B00000YF", product_name: "[GROSSI] JACKET", display: "T", selling: "T", sold_out: "F",
@@ -43,4 +43,15 @@ test("variants only for listed products, one failure marks only that product", a
   assert.equal(out[0].variants[0].quantity, 1);
   assert.equal("variants" in out[1], false);
   assert.deepEqual([out[2].variants, out[2].variants_error], [null, "Cafe24 429"]);
+});
+
+test("stock quantity: only finite numbers and plain decimal strings; everything else stays null (unknown), real 0 stays 0", () => {
+  const cases = [[0, 0], [5, 5], [-1, -1], ["0", 0], ["7", 7], [" 3 ", 3], ["2.5", 2.5],
+    [undefined, null], [null, null], ["", null], ["   ", null], [true, null], [false, null], [NaN, null],
+    [Infinity, null], [-Infinity, null], ["abc", null], ["3개", null], ["0x10", null], ["1e3", null], [[], null], [[5], null], [{}, null]];
+  for (const [input, want] of cases) assert.equal(stockQuantity(input), want, `stockQuantity(${JSON.stringify(input)})`);
+  // Through the variant projection: inventories and the variant fallback both use it.
+  assert.equal(projectVariant({ variant_code: "A", inventories: [{ quantity: "  ", use_inventory: "T" }] }).quantity, null);
+  assert.equal(projectVariant({ variant_code: "A", inventories: [{ quantity: false, use_inventory: "T" }] }).quantity, null);
+  assert.equal(projectVariant({ variant_code: "A", quantity: 0, use_inventory: "T" }).quantity, 0);
 });

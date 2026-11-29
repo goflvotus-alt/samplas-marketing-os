@@ -462,7 +462,7 @@ test("regression: proposal + AUTO_APPROVE (CARNET/AZVA path) still auto-approves
 });
 
 
-test("partial batch survives restart and explicit recovery sends only missing IDs", async () => {
+test("a partial image stops the batch; restart and explicit recovery send only the missing and unsent IDs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ptag-recovery-"));
   const store = createPostStore(dir);
   const { graph, state } = fakeGraph();
@@ -477,12 +477,14 @@ test("partial batch survives restart and explicit recovery sends only missing ID
   const config = { graph, dropbox: { readFeedFolder: ready(m) }, getCafe24Product: cafe24, store, env: ON, now: () => AFTER };
   await store.put(record());
   const first = await createProductTagService(config).run("TAEGLOBAL-26AW");
-  assert.deepEqual(first.record.tags.counts, { planned: 3, verified: 2, excluded: 0 });
+  // P102 missing on image 1: image 2 is not sent in this run.
+  assert.deepEqual(first.record.tags.counts, { planned: 3, verified: 1, excluded: 0 });
   assert.equal(first.record.tags.outcome, "PARTIAL");
-  assert.deepEqual(first.record.tags.images.map((image) => image.state), ["FAILED", "VERIFIED"]);
+  assert.deepEqual(first.record.tags.images.map((image) => image.state), ["FAILED", "NOT_ATTEMPTED"]);
+  assert.equal(state.posts.length, 1);
   const restarted = createProductTagService({ ...config, store: createPostStore(dir) });
   assert.equal((await restarted.run("TAEGLOBAL-26AW")).record.tags.state, "POST_OUTCOME_UNKNOWN");
-  assert.equal(state.posts.length, 2);
+  assert.equal(state.posts.length, 1);
   const drifted = structuredClone(m);
   drifted.slides[0].tags[1].x = 0.7;
   const prepare = async () => {
@@ -500,10 +502,11 @@ test("partial batch survives restart and explicit recovery sends only missing ID
   }
   const wrong = createProductTagService({ ...config, dropbox: { readFeedFolder: ready(drifted) } });
   assert.equal((await wrong.run("TAEGLOBAL-26AW", approved)).step, "recovery_plan_mismatch");
-  assert.equal(state.posts.length, 2);
+  assert.equal(state.posts.length, 1);
   assert.equal((await restarted.run("TAEGLOBAL-26AW", approved)).error, "recovery_approval_invalid");
   const recovered = await restarted.run("TAEGLOBAL-26AW", await prepare());
-  assert.deepEqual(state.posts.map((item) => item.tags), [["P101", "P102"], ["P103"], ["P102"]]);
+  // Recovery sends P102 (missing) and P103 (unsent) once each; P101 is never re-sent.
+  assert.deepEqual(state.posts.map((item) => item.tags), [["P101", "P102"], ["P102"], ["P103"]]);
   assert.deepEqual(recovered.record.tags.counts, { planned: 3, verified: 3, excluded: 0 });
   assert.equal(recovered.record.tags.outcome, "COMPLETE");
   assert.deepEqual(recovered.record.tags.images.map((image) => image.attempts.length), [2, 1]);

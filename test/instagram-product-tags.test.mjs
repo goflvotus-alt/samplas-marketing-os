@@ -417,8 +417,8 @@ test("read-only verification can resolve an uncertain outcome without a second P
   assert.equal(state.posts.length, 1);
 });
 
-test("readback_missing or a rejected acknowledgement on the middle image allows the final image", async () => {
-  for (const success of [true, false]) {
+test("rejected acknowledgement, missing tag or misplaced tag on the middle image stops the batch: no further POST", async () => {
+  for (const failure of ["rejected", "missing", "misplaced"]) {
     const f = fakeGraph({ products: PRODUCTS, children: ["c1", "c2", "c3"], tags: { c3: [] } });
     const three = { items: [...manifest.items, { order: 3, savedAsset: "03.jpg" }] };
     const p = await plan(f.graph, [[1, [tag(101, 0.5, 0.5)]], [2, [tag(102, 0.6, 0.6)]], [3, [tag(101, 0.7, 0.7)]]], { manifest: three });
@@ -426,29 +426,32 @@ test("readback_missing or a rejected acknowledgement on the middle image allows 
     f.graph.post = async (path, params) => {
       const ack = await post(path, params);
       if (path !== "c2/product_tags") return ack;
+      if (failure === "misplaced") { f.state.tags.c2 = f.state.tags.c2.map((t) => ({ ...t, x: 0.1 })); return ack; }
       f.state.tags.c2 = [];
-      return { success, httpStatus: 200 };
+      return failure === "rejected" ? { success: false, httpStatus: 200 } : ack;
     };
+    assert.equal((await applyTagPlan(f.graph, p, GO)).reason, "write_safety_stop");
+    assert.deepEqual(f.state.posts.map((x) => x.child), ["c1", "c2"]);
+    // Sent tags keep their outcome in the record; the unsent image stays PENDING for approval-based recovery.
+    assert.deepEqual(p.slides.map((slide) => slide.tags[0].state), ["TAG_VERIFIED", "POST_OUTCOME_UNKNOWN", "PENDING"]);
+    assert.equal(p.slides[1].tags[0].reason, { rejected: "post_rejected", missing: "readback_missing", misplaced: "readback_mismatch" }[failure]);
+    assert.equal(p.slides[1].attempts[0].accepted, failure !== "rejected");
+    assert.equal(p.state, "POST_OUTCOME_UNKNOWN");
+    // A second run of the same plan sends nothing: no automatic retry, no duplicate.
     await applyTagPlan(f.graph, p, GO);
-    assert.deepEqual(f.state.posts.map((x) => x.child), ["c1", "c2", "c3"]);
-    assert.deepEqual(p.slides.map((slide) => slide.tags[0].state), ["TAG_VERIFIED", "POST_OUTCOME_UNKNOWN", "TAG_VERIFIED"]);
-    assert.equal(p.slides[1].tags[0].reason, success ? "readback_missing" : "post_rejected");
-    assert.equal(p.slides[1].attempts[0].accepted, success);
-    assert.deepEqual(p.slides[1].attempts[0].response, { success, httpStatus: 200, code: null, subcode: null });
-    assert.equal((await verifyTagPlan(f.graph, p)).state, "POST_OUTCOME_UNKNOWN");
-    await applyTagPlan(f.graph, p, GO);
-    assert.equal(f.state.posts.length, 3);
+    assert.equal(f.state.posts.length, 2);
   }
 });
 
-test("auth, rate limit, uncertain transport and failed readback stop further images", async () => {
+test("auth, rate limit, uncertain transport, response timeout and failed readback stop further images", async () => {
   const cases = [
     new GraphError(200, { error: { code: 190 } }), new GraphError(429, {}), new GraphError(200, { error: { code: 4 } }),
     new GraphError(400, { error: { code: 80002 } }),
-    new GraphError(503, {}), null
+    new GraphError(503, {}), null,
+    Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
   ];
   for (const error of cases) {
-    const f = fakeGraph({ products: PRODUCTS, postFailures: error ? [{ applyFirst: error.status === 503, error }] : [] });
+    const f = fakeGraph({ products: PRODUCTS, postFailures: error ? [{ applyFirst: error.status === 503 || error.name === "TimeoutError", error }] : [] });
     const p = await plan(f.graph, [[1, [tag(101, 0.5, 0.5)]], [2, [tag(102, 0.6, 0.6)]]]);
     const post = f.graph.post;
     f.graph.post = async (...args) => {

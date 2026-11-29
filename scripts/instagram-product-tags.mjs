@@ -387,7 +387,11 @@ export async function applyTagPlan(graph, plan, { write = false, env = process.e
       await verifyTagPlan(graph, { ...plan, slides: [slide] });
       attempt.readback = pending.map((tag) => ({ productId: tag.productId, state: tag.state, reason: tag.reason ?? null }));
     }
-    if (blocked || uncertainTransport || slide.unreadable || slide.lostExisting?.length || slide.unexpectedExisting?.length) {
+    // Any image whose outcome is not fully verified stops the batch: rejected (success false or 4xx), unconfirmed,
+    // timed out, unreadable, missing or misplaced tags, or a changed slide. No further POST in this run; unsent
+    // slides keep their PENDING tags for the approval-based recovery (never an automatic retry).
+    if (error || blocked || uncertainTransport || slide.unreadable || slide.lostExisting?.length || slide.unexpectedExisting?.length
+      || pending.some((t) => t.state !== "TAG_VERIFIED")) {
       plan.stopReason = "write_safety_stop";
     }
     await afterPost(plan);
