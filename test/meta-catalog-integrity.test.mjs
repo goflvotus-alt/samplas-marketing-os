@@ -224,3 +224,38 @@ test("missing in Meta: private payment pages, price 0 and no sellable option are
   assert.deepEqual(calls, [["B0000BBM", [8]], ["B0000BFA", [4, 1]]], "private payment pages cost no call");
   assert.equal(read.requested, 3); assert.equal(read.read, 2); assert.equal(read.complete, false); assert.match(read.errors[0], /B0000BBM/);
 });
+
+// The Render graph-read proxy must accept exactly the reads this module sends (same extraction as meta-graph-proxy.test.mjs).
+test("graph-read allowlist accepts every Graph read the integrity audit and preflight send", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { join } = await import("node:path");
+  const { CREATIVE_FIELDS } = await import("../scripts/meta-landing-diagnostics.mjs");
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const section = (start, end) => { const i = source.indexOf(start); assert.ok(i >= 0, start); return source.slice(i, source.indexOf(end, i)); };
+  const ctx = {
+    env: { META_AD_ACCOUNT_ID: "act_111", META_CATALOG_ID: "593883097881439", INSTAGRAM_BUSINESS_ACCOUNT_ID: "1", FACEBOOK_PAGE_ID: "p", META_ACCESS_TOKEN: "LOCAL" },
+    join, URL, process, metaAccessTokenEnvFallback: "LOCAL", metaStoredAccessTokenCache: "", metaTokenStoreFile: "/nonexistent/store.json",
+    readFile, SAMPLAS_META: { catalogId: "593883097881439" }, LANDING_CREATIVE_FIELDS: CREATIVE_FIELDS,
+    resolveMetaAccessToken: async () => "LOCAL", metaTokenGenerationOf: () => "g1"
+  };
+  runInNewContext([
+    section("function cleanAdAccountId() {", "function missingEnv(keys) {"),
+    section("function metaGraphProxyMode() {", "function configuredMetaCatalogId() {")
+  ].join("\n"), ctx);
+  const owned = async (path, params) => Object.fromEntries(String(params.ids).split(",").map((id) => [id, { account_id: "111" }]));
+  const sent = [];
+  const record = async (path, params) => { sent.push([path, { ...params }]); return path.endsWith("/products") || path.endsWith("/ads") || path.endsWith("/insights") ? { data: [] } : { product_count: 0 }; };
+  await I.fetchMetaCatalog("593883097881439", record);
+  await I.fetchLiveAds("act_111", record);
+  await I.fetchProductDelivery("act_111", record, { since: "2026-11-01", until: "2026-11-29" });
+  sent.push(["", { ids: "120247122344870277", fields: I.AD_TRACKING_FIELDS }]); // runMetaAdUtmPreflight
+  sent.push(["593883097881439/products", { fields: I.CATALOG_ITEM_FIELDS, limit: 500, after: "c1" }]); // next page
+  assert.equal(sent.length, 6);
+  for (const [path, params] of sent) {
+    const match = await ctx.metaGraphReadMatch(path, Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])), owned);
+    assert.equal(match.refusal, undefined, `${path} ${params.fields}: ${match.refusal}`);
+  }
+  // The matcher is live in this harness: a field outside the list is still refused.
+  assert.equal((await ctx.metaGraphReadMatch("act_111/ads", { fields: `${I.AD_TRACKING_FIELDS},bid_amount`, limit: "100" }, owned)).refusal, "fields not allowed");
+  assert.equal((await ctx.metaGraphReadMatch("593883097881439/products", { fields: `${I.CATALOG_ITEM_FIELDS},price` }, owned)).refusal, "fields not allowed");
+});

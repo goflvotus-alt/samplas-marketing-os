@@ -51,6 +51,7 @@ import {
 import { fetchAllMetaLevels, generateWeeklyMetaAdsReport } from "./scripts/meta-ads-weekly-report.mjs";
 import { fetchLandingDiagnostics, CREATIVE_FIELDS as LANDING_CREATIVE_FIELDS } from "./scripts/meta-landing-diagnostics.mjs";
 import * as catalogIntegrity from "./scripts/meta-catalog-integrity.mjs";
+import { inspectIssuedStorage } from "./scripts/meta-issued-report.mjs";
 import { runWeeklyReportPreview, handleWeeklyReportPreview } from "./scripts/weekly-report-manual.mjs";
 import { dueMonthlyReport, dueWeeklyPeriod, officialReportPeriod, publishOfficialReport, reportPlatforms } from "./scripts/official-report-publication.mjs";
 import { buildRevenueEvidence, paymentDay } from "./scripts/meta-weekly-revenue.mjs";
@@ -9413,6 +9414,8 @@ async function runMetaCatalogReadProbe() {
 const CATALOG_INTEGRITY_RUN_BUDGET_MS = 15 * 60 * 1000;
 const catalogIntegrityDir = () => join(workDir, "meta-catalog-integrity");
 let catalogIntegrityRun = null;
+// A container restart can hand the new process the same PID, so a lock is this process's only with this boot id.
+const catalogIntegrityBootId = randomUUID();
 async function readCatalogIntegrityState(name) {
   try { return JSON.parse(await readFile(join(catalogIntegrityDir(), name), "utf8")); } catch { return null; }
 }
@@ -9424,11 +9427,12 @@ async function writeCatalogIntegrityState(name, value) {
 }
 function catalogIntegrityLockAlive(lock, now = Date.now()) {
   if (!lock || !(now - Date.parse(lock.startedAt) < CATALOG_INTEGRITY_RUN_BUDGET_MS)) return false;
+  if (Number(lock.pid) === process.pid) return lock.bootId === catalogIntegrityBootId;
   try { process.kill(Number(lock.pid), 0); return true; } catch (error) { return error?.code === "EPERM"; }
 }
 async function acquireCatalogIntegrityLock(runId) {
   await mkdir(catalogIntegrityDir(), { recursive: true });
-  const file = join(catalogIntegrityDir(), "run.lock"), body = JSON.stringify({ runId, pid: process.pid, startedAt: new Date().toISOString() });
+  const file = join(catalogIntegrityDir(), "run.lock"), body = JSON.stringify({ runId, pid: process.pid, bootId: catalogIntegrityBootId, startedAt: new Date().toISOString() });
   try { await writeFile(file, body, { flag: "wx" }); return true; } catch (error) { if (error?.code !== "EEXIST") throw error; }
   if (catalogIntegrityLockAlive(await readCatalogIntegrityState("run.lock"))) return false;
   await rm(file, { force: true });
@@ -9443,7 +9447,9 @@ async function catalogIntegrityStatus() {
   const [latest, status, lock] = await Promise.all([readCatalogIntegrityState("latest.json"), readCatalogIntegrityState("status.json"), readCatalogIntegrityState("run.lock")]);
   let run = status;
   if (status?.state === "RUNNING" && !(catalogIntegrityRun?.runId === status.runId) && !catalogIntegrityLockAlive(lock)) run = { ...status, state: "INTERRUPTED" };
-  return { ok: true, run: run || null, latest: latest ? { ...latest, weeklySection: catalogIntegrity.weeklyReportSection(latest) } : null };
+  // On Render, storage.kind must be render_persistent_disk (WORK_DIR on /var/data), or results do not survive a restart.
+  const { kind, mount } = await inspectIssuedStorage({ outputDir: catalogIntegrityDir(), env });
+  return { ok: true, storage: { kind, mount: mount ?? null }, run: run || null, latest: latest ? { ...latest, weeklySection: catalogIntegrity.weeklyReportSection(latest) } : null };
 }
 async function startMetaCatalogIntegrityRun(options = {}) {
   if (catalogIntegrityRun) return { started: false, runId: catalogIntegrityRun.runId };

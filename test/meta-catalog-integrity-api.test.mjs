@@ -90,7 +90,7 @@ async function startServer(dir, proxyPort) {
     child.stdout.on("data", (c) => { if (String(c).includes("running at")) { clearTimeout(timer); resolve(); } });
     child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`server exit ${code}`)); });
   });
-  return { port, stop: async () => { if (child.exitCode === null) { child.kill("SIGKILL"); await once(child, "exit"); } } };
+  return { port, pid: child.pid, stop: async () => { if (child.exitCode === null) { child.kill("SIGKILL"); await once(child, "exit"); } } };
 }
 
 const AUTH = { authorization: basic(PROXY_AUTH) };
@@ -128,6 +128,7 @@ test("META CATALOG INTEGRITY API: auth, run/result split, single run, partial fa
     // No run yet.
     const empty = await call(port, "/api/diagnostics/meta-catalog-integrity", { headers: AUTH });
     assert.equal(empty.status, 200); assert.equal(empty.body.latest, null); assert.equal(empty.body.run, null);
+    assert.equal(empty.body.storage.kind, "local", "not on Render: no persistent-disk claim");
 
     // Start returns at once; a second start while running is refused; the result route reports RUNNING.
     fake.delayMs = 1500;
@@ -167,8 +168,9 @@ test("META CATALOG INTEGRITY API: auth, run/result split, single run, partial fa
     // its stale lock does not block a new run.
     await srv.stop();
     await writeFile(join(dir, "meta-catalog-integrity", "status.json"), JSON.stringify({ runId: "dead", state: "RUNNING", startedAt: new Date().toISOString() }));
-    await writeFile(join(dir, "meta-catalog-integrity", "run.lock"), JSON.stringify({ runId: "dead", pid: 2147483646, startedAt: new Date().toISOString() }));
     srv = await startServer(dir, proxy.address().port);
+    // Worst case on Render: the restarted process got the same PID as the one that wrote the lock.
+    await writeFile(join(dir, "meta-catalog-integrity", "run.lock"), JSON.stringify({ runId: "dead", pid: srv.pid, bootId: "previous-boot", startedAt: new Date().toISOString() }));
     const after = await call(srv.port, "/api/diagnostics/meta-catalog-integrity", { headers: AUTH });
     assert.equal(after.body.latest.runId, started.body.runId);
     assert.equal(after.body.run.state, "INTERRUPTED");
