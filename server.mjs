@@ -15,7 +15,7 @@ import { readFile, writeFile, mkdir, readdir as fsReaddir, rename, link, unlink,
 import { existsSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { URL, fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { KNOWN_STORE_CODES, readEcountOfflineSalesSnapshot } from "./scripts/read-ecount-offline-sales-snapshot.mjs";
 import { RENDER_SNAPSHOT_MONTHLY_PATTERN, isAllowedRenderSnapshotPath } from "./scripts/render-snapshot-manifest.mjs";
 import { PRODUCT_MASTER_FILE, productMasterProblem } from "./scripts/ecount-product-master.mjs";
@@ -56,7 +56,7 @@ import { buildRevenueEvidence, paymentDay } from "./scripts/meta-weekly-revenue.
 import { createMetaWeeklyCafe24SourceHandler } from "./scripts/meta-weekly-cafe24-source.mjs";
 import {attachWeeklyOrderMatch,buildWeeklySalesTrace,fetchWeeklyItemPayments} from './scripts/meta-weekly-sales-trace.mjs';
 import { generateWeeklyInstagramReport } from "./scripts/instagram-weekly-report.mjs";
-import { createGraphClient, toTagCafe24View } from "./scripts/instagram-product-tags.mjs";
+import { createGraphClient, toTagCafe24View, SAMPLAS_META } from "./scripts/instagram-product-tags.mjs";
 import { createFeedDropbox, createPostStore, createProductTagService } from "./scripts/instagram-product-tag-runner.mjs";
 import { publishStatus } from "./scripts/instagram-publish-status.mjs";
 import { getDropboxAccessToken } from "./scripts/dropbox-report-uploader.mjs";
@@ -183,7 +183,7 @@ const veilControl=createVeilControl({env,workDir,soldOutAudit:({number})=>{
 // Records live in WORK_DIR. Feed folders are only read, in READY or UPLOADED: the upload automation alone
 // moves them. Tag POSTs need INSTAGRAM_PRODUCT_TAG_WRITES=on plus the record's approval.
 // The 10-minute autorun is off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on.
-const productTagGraph = createGraphClient({ getToken: () => resolveMetaAccessToken() });
+const productTagGraph = createGraphClient({ getToken: () => resolveMetaAccessToken(), onResult: (error, token) => noteMetaTokenResult(error, token) });
 const productTagDropbox = createFeedDropbox({ getToken: () => getDropboxAccessToken({ env }) });
 const productTags = createProductTagService({
   graph: productTagGraph,
@@ -1596,6 +1596,30 @@ const server = isMainModule ? createServer(async (req, res) => {
         await logApiError("meta_oauth_callback", error, {});
         return redirect(res, "/?meta_oauth=error#master-data");
       }
+    }
+    if (url.pathname === "/api/meta/graph-read") {
+      // Graph GET with this server's token for a local server in META_GRAPH_PROXY mode. Internal Basic only,
+      // GET only, rule-listed reads of SAMPLAS assets; credentials are never accepted nor returned.
+      if (req.method !== "GET" || !env.CAFE24_PROXY_BASIC_AUTH || !isAuthorizedInternalRequest(req)) return json(res, { ok: false, error: "forbidden" }, 403);
+      if (metaGraphProxyMode()) return json(res, { ok: false, error: "this server is itself in META_GRAPH_PROXY mode" }, 409);
+      const path = url.searchParams.get("path") || "";
+      const params = Object.fromEntries([...url.searchParams].filter(([key]) => key !== "path"));
+      try {
+        const { rule, refusal } = await metaGraphReadMatch(path, params);
+        if (refusal) return json(res, { ok: false, error: refusal }, 403);
+        if (rule.catalogAvailability && !configuredMetaCatalogId()) return json(res, { availableToInstagram: null });
+        return json(res, projectGraphResponse(rule, params, await graphGet(path, params)));
+      } catch (error) {
+        return json(res, { error: { message: safeErrorMessage(error), code: error.code ?? null, error_subcode: error.body?.error?.error_subcode ?? null, type: error.type ?? null } }, error.status >= 400 && error.status < 600 ? error.status : 502);
+      }
+    }
+    if (url.pathname === "/api/meta/permissions-check") {
+      // Read-only: granted scopes, Page link, IG account, tag eligibility, catalog, publishing quota. Never posts.
+      // Its own gate, even when API_READ_AUTH=off: a real loopback request, an operator session, or the configured
+      // internal Basic credential (isAuthorizedInternalRequest alone trusts a loopback HOST when Basic is unset).
+      if (!(isLocalRequest(req) || hasOperatorSession(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req)))) return json(res, { ok: false, error: "forbidden" }, 403);
+      if (req.method !== "GET") return json(res, { ok: false, error: "Method not allowed; GET only." }, 405);
+      return json(res, await metaPermissionsCheck());
     }
     if (url.pathname === "/api/diagnostics/meta-token-store") {
       // client_secret/access_token 원문은 절대 포함하지 않는다(safeMetaTokenRecord 참고).
@@ -8340,7 +8364,12 @@ const META_OAUTH_SCOPES = [
   "ads_read",
   "business_management",
   "instagram_basic",
-  "instagram_manage_insights"
+  "instagram_manage_insights",
+  // Publishing and product tags (Meta docs 2026-11-29): instagram_content_publish depends on
+  // instagram_basic, pages_read_engagement, pages_show_list; catalog_management on business_management.
+  "instagram_content_publish",
+  "instagram_shopping_tag_products",
+  "catalog_management"
 ];
 
 const metaOAuthStates = new Map();
@@ -8499,6 +8528,228 @@ async function handleMetaOAuthCallback(callbackUrl) {
   return { ok: true, token: safeMetaTokenRecord(saved) };
 }
 
+// META_GRAPH_PROXY=on (local 8787): Graph reads go through Production /api/meta/graph-read with the
+// internal Basic credential, so Production's stored OAuth token is the only Meta token in use and is
+// never copied. Writes (tags, uploads) get no token locally and fail; they run on Production only.
+function metaGraphProxyMode() {
+  return env.META_GRAPH_PROXY === "on" && Boolean(env.CAFE24_PROXY_BASE_URL);
+}
+
+// graph-read accepts only the reads this app makes, on SAMPLAS assets: exact path, query keys and fields
+// (2026-11-29 review P0/P1). Media ids must be owned by the IG account; ids lookups must belong to the ad account.
+const META_MEDIA_FIELDS = "id,caption,media_type,media_product_type,media_url,thumbnail_url,timestamp,permalink,like_count,comments_count,children{id,media_type,media_url,thumbnail_url}";
+const META_INSIGHT_RESPONSE = "name,period,values,title,description,total_value";
+const META_AD_INSIGHT_FIELDS = "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,spend,reach,impressions,clicks,frequency,actions,action_values,video_avg_time_watched_actions,video_p100_watched_actions,video_thruplay_watched_actions";
+function metaGraphReadRules() {
+  const ig = String(env.INSTAGRAM_BUSINESS_ACCOUNT_ID || ""), ad = cleanAdAccountId(), catalog = String(env.META_CATALOG_ID || SAMPLAS_META.catalogId);
+  const page = ["limit", "after"];
+  return [
+    { path: "me/permissions", response: "permission,status" },
+    // Only the configured SAMPLAS Page is returned (projectGraphResponse); other Pages of the token never leave.
+    { path: "me/accounts", fields: "id,name,tasks,instagram_business_account", params: page, onlyConfiguredPage: true },
+    { path: "app", fields: "id" },
+    ...(ig ? [
+      { path: ig, fields: "id,username,name,followers_count,media_count,shopping_product_tag_eligibility" },
+      { path: `${ig}/media`, fields: META_MEDIA_FIELDS, params: page },
+      { path: `${ig}/stories`, fields: META_MEDIA_FIELDS, params: page },
+      { path: `${ig}/tags`, fields: "id,username,permalink,timestamp,media_type", params: page },
+      { path: `${ig}/insights`, params: ["metric", "metric_type", "period", "since", "until", "breakdown", "timeframe"], response: META_INSIGHT_RESPONSE },
+      { path: `${ig}/available_catalogs`, fields: "catalog_id", catalogAvailability: true },
+      { path: `${ig}/content_publishing_limit`, fields: "quota_usage,config", params: ["since"] },
+      { media: true, params: ["metric", "metric_type", "period", "breakdown"], response: META_INSIGHT_RESPONSE }
+    ] : []),
+    ...(ad ? [
+      // Graph adds date_start/date_stop to every insights row and the breakdown column (product_id).
+      { path: `${ad}/insights`, fields: META_AD_INSIGHT_FIELDS, params: [...page, "level", "time_range", "time_increment", "filtering", "breakdowns", "action_attribution_windows"], extra: "date_start,date_stop,product_id" },
+      { path: `${ad}/campaigns`, fields: "id,name,objective,effective_status,status,bid_strategy", params: page },
+      { path: `${ad}/ads`, fields: `id,name,campaign{id,name},adset{id,name},creative{${LANDING_CREATIVE_FIELDS}}`, params: page },
+      { path: "", adObjects: true, fields: `id,name,objective,effective_status,promoted_object,creative{${LANDING_CREATIVE_FIELDS}}`, params: ["ids"] }
+    ] : []),
+    { path: catalog, fields: "id,business" },
+    { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability", params: [...page, "filter"] }
+  ];
+}
+
+// "a,b{c,d}" -> {"a","b","b.c","b.d"}; null when malformed. Modifiers like .limit(5) never match an allowed name.
+function graphFieldPaths(fields) {
+  const out = new Set(), stack = [];
+  let token = "";
+  const add = () => { if (token) out.add([...stack, token].join(".")); };
+  for (const ch of String(fields)) {
+    if (ch === ",") { add(); token = ""; }
+    else if (ch === "{") { if (!token) return null; add(); stack.push(token); token = ""; }
+    else if (ch === "}") { add(); token = ""; if (!stack.pop()) return null; }
+    else token += ch;
+  }
+  add();
+  return stack.length ? null : out;
+}
+
+// Ownership answers are valid for one token generation and OWNERSHIP_TTL_MS: a new token (re-auth) or an asset
+// moved to another account is looked up again. Failed lookups are not cached.
+// ponytail: in-memory cache per process, capped by clearing; a shared store if several instances ever serve it.
+const META_OWNERSHIP_TTL_MS = 10 * 60 * 1000;
+const metaOwnedCache = new Map();
+async function metaGraphOwned(kind, ids, get = graphGet, now = Date.now()) {
+  if (metaOwnedCache.size > 5000) metaOwnedCache.clear();
+  const generation = metaTokenGenerationOf(await resolveMetaAccessToken());
+  const key = (id) => `${generation}:${kind}:${id}`;
+  const fresh = (id) => { const hit = metaOwnedCache.get(key(id)); return hit && now - hit.at < META_OWNERSHIP_TTL_MS ? hit : null; };
+  const unknown = ids.filter((id) => !fresh(id));
+  try {
+    if (kind === "media") {
+      for (const id of unknown) metaOwnedCache.set(key(id), { at: now, owned: String((await get(id, { fields: "owner" }))?.owner?.id || "") === String(env.INSTAGRAM_BUSINESS_ACCOUNT_ID) });
+    } else if (unknown.length) {
+      const rows = await get("", { ids: unknown.join(","), fields: "account_id" });
+      for (const id of unknown) metaOwnedCache.set(key(id), { at: now, owned: String(rows?.[id]?.account_id || "") === cleanAdAccountId().replace(/^act_/, "") });
+    }
+  } catch {
+    return false; // not cached: a failed lookup is not proof of anything
+  }
+  return ids.every((id) => fresh(id)?.owned === true);
+}
+
+// { rule } when allowed, otherwise { refusal }.
+async function metaGraphReadMatch(path, params, get = graphGet) {
+  for (const rule of metaGraphReadRules()) {
+    const mediaId = rule.media ? (/^(\d+)\/insights$/.exec(path) || [])[1] : null;
+    if (rule.media ? !mediaId : rule.path !== path) continue;
+    const allowedKeys = new Set([...(rule.params || []), ...(rule.fields ? ["fields"] : [])]);
+    if (Object.keys(params).some((key) => !allowedKeys.has(key))) return { refusal: "query not allowed" };
+    if (rule.fields) {
+      const want = graphFieldPaths(params.fields || ""), allowed = graphFieldPaths(rule.fields);
+      if (!params.fields || !want || [...want].some((field) => !allowed.has(field))) return { refusal: "fields not allowed" };
+    }
+    if (rule.onlyConfiguredPage && !env.FACEBOOK_PAGE_ID) return { refusal: "FACEBOOK_PAGE_ID not configured" };
+    if (mediaId && !(await metaGraphOwned("media", [mediaId], get))) return { refusal: "asset not owned" };
+    if (rule.adObjects) {
+      const ids = String(params.ids || "").split(",");
+      if (!ids.length || ids.length > 100 || ids.some((id) => !/^\d+$/.test(id))) return { refusal: "ids not allowed" };
+      if (!(await metaGraphOwned("ad", ids, get))) return { refusal: "asset not owned" };
+    }
+    return { rule };
+  }
+  return { refusal: "path not allowed" };
+}
+async function metaGraphReadRefusal(path, params, get = graphGet) {
+  return (await metaGraphReadMatch(path, params, get)).refusal || null;
+}
+
+function configuredMetaCatalogId() {
+  const id = String(env.META_CATALOG_ID || "").trim();
+  return /^\d+$/.test(id) ? id : null;
+}
+
+function graphCatalogAvailability(body, catalogId) {
+  if (!catalogId || !Array.isArray(body?.data)) return null;
+  if (body.data.some((row) => String(row?.catalog_id ?? "") === catalogId)) return true;
+  return body.paging?.next ? null : false;
+}
+
+// The response holds only what the rule allows: the requested (already allowed) field paths, or the rule's
+// fixed shape for edges without fields, plus id, Graph's per-row extras and paging cursors/next/previous.
+// Nested edges ({data:[...]}) are read through. me/accounts keeps only the configured Page. Credential-named
+// keys are dropped afterwards as well (sanitizeGraphResponse).
+function projectGraphResponse(rule, params, body) {
+  if (rule.catalogAvailability) return { availableToInstagram: graphCatalogAvailability(body, configuredMetaCatalogId()) };
+  const allowed = graphFieldPaths(rule.fields ? params.fields : rule.response || "") || new Set();
+  for (const extra of ["id", ...String(rule.extra || "").split(",").filter(Boolean)]) allowed.add(extra);
+  const isLeaf = (path) => ![...allowed].some((field) => field.startsWith(`${path}.`));
+  const pick = (value, prefix) => {
+    if (Array.isArray(value)) return value.map((item) => pick(item, prefix));
+    if (!value || typeof value !== "object") return value;
+    const out = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (prefix && key === "data" && Array.isArray(child)) { out.data = pick(child, prefix); continue; }
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (key === "id" || allowed.has(path)) out[key] = isLeaf(path) ? child : pick(child, path); // ids at every level
+    }
+    return out;
+  };
+  const paging = (p) => ({ ...(p.cursors ? { cursors: { before: p.cursors.before, after: p.cursors.after } } : {}), ...(p.next ? { next: p.next } : {}), ...(p.previous ? { previous: p.previous } : {}) });
+  let out;
+  if (rule.adObjects) out = Object.fromEntries(Object.entries(body || {}).map(([id, node]) => [id, pick(node, "")]));
+  else if (Array.isArray(body?.data)) out = { data: body.data.map((row) => pick(row, "")), ...(body.paging ? { paging: paging(body.paging) } : {}) };
+  else out = pick(body, "");
+  if (rule.onlyConfiguredPage) out.data = (out.data || []).filter((pageRow) => String(pageRow.id) === String(env.FACEBOOK_PAGE_ID));
+  return sanitizeGraphResponse(out);
+}
+
+// Paging URLs (direct and proxied) must be https://graph.facebook.com/v<version>/<path>; they are replayed as
+// path + params through graphGet, so the proxy rules and the token handling apply to every page.
+function parseGraphPagingUrl(fullUrl) {
+  let next;
+  try { next = new URL(fullUrl); } catch { throw new Error("Unexpected Graph paging URL"); }
+  const match = /^\/v\d+(?:\.\d+)?\/(.*)$/.exec(next.pathname);
+  if (next.protocol !== "https:" || next.hostname !== "graph.facebook.com" || next.port || next.username || !match) throw new Error("Unexpected Graph paging URL");
+  const params = Object.fromEntries([...next.searchParams].filter(([key]) => key !== "access_token" && key !== "pretty" && !key.startsWith("__")));
+  return { path: decodeURIComponent(match[1]), params };
+}
+
+// Drops credential-named keys at any depth (e.g. a Page access_token) and tokens inside paging URLs.
+function sanitizeGraphResponse(value) {
+  if (Array.isArray(value)) return value.map(sanitizeGraphResponse);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !/token|secret|password/i.test(key)).map(([key, v]) => [key, sanitizeGraphResponse(v)]));
+  }
+  return typeof value === "string" ? value.replace(/([?&])access_token=[^&#\s]*&?/g, "$1") : value;
+}
+
+// Token health (2026-11-29 reviews): unverified until a Graph call answers; ok once Graph answers (a permission
+// or parameter error still proves the token works); reauth_required on 190 until a call succeeds; unavailable when
+// the transport, JSON or proxy fails. Every result belongs to the token generation that made the request, so a
+// new token starts unverified instead of inheriting the old token's state.
+let metaTokenHealth = null;
+function metaTokenSourceInUse() {
+  return metaGraphProxyMode() ? "render_proxy" : metaStoredAccessTokenCache ? "persistent_store" : "env_fallback";
+}
+function metaTokenGenerationOf(token) {
+  if (metaGraphProxyMode()) return "render_proxy";
+  return token ? createHash("sha256").update(String(token)).digest("hex").slice(0, 16) : "none";
+}
+function noteMetaTokenResult(error, token) {
+  const source = metaTokenSourceInUse(), generation = metaTokenGenerationOf(token), at = new Date().toISOString();
+  const previous = metaTokenHealth?.generation === generation ? metaTokenHealth : null;
+  if (!error || (error.code && Number(error.code) !== 190)) {
+    metaTokenHealth = { source, generation, state: "ok", at, lastOkAt: at };
+  } else if (Number(error.code) === 190) {
+    metaTokenHealth = { source, generation, state: "reauth_required", at, lastOkAt: previous?.lastOkAt ?? null, code: 190, subcode: error.body?.error?.error_subcode ?? error.subcode ?? null };
+  } else if (previous?.state !== "reauth_required") {
+    metaTokenHealth = { source, generation, state: "unavailable", at, lastOkAt: previous?.lastOkAt ?? null, status: error.status ?? null };
+  }
+}
+function metaTokenHealthFor(source, generation) {
+  const { generation: _generation, ...health } = metaTokenHealth?.generation === generation ? metaTokenHealth : { source, state: "unverified", at: null, lastOkAt: null };
+  return health;
+}
+
+async function graphGetViaProxy(path, params = {}) {
+  const url = new URL(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/meta/graph-read`);
+  url.searchParams.set("path", path.replace(/^\//, ""));
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) url.searchParams.set(key, value);
+  }
+  let response, body;
+  try {
+    response = await fetch(url, { headers: cafe24ProxyHeaders() });
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  if (!response?.ok || !body || typeof body !== "object" || Array.isArray(body) || body.error) {
+    const graphError = body?.error && typeof body.error === "object" ? body.error : null;
+    const error = new Error(graphError?.message || (typeof body?.error === "string" ? body.error : `Graph proxy error ${response?.status ?? "network"}`));
+    error.status = response?.status ?? 0;
+    error.body = { error: graphError || { message: error.message } };
+    error.code = graphError?.code ?? undefined;
+    error.type = graphError?.type ?? undefined;
+    noteMetaTokenResult(error);
+    throw error;
+  }
+  noteMetaTokenResult(null);
+  return body;
+}
+
 async function readMetaTokenRecord() {
   try {
     const text = await readFile(metaTokenStoreFile, "utf8");
@@ -8543,6 +8794,7 @@ async function writeMetaTokenRecord(record) {
 // graphGet() 하나만 이 resolver를 거치면 Instagram/Meta Ads 전체가 자동으로 같은
 // 유효 토큰을 쓰게 된다 — 둘 다 graphGet()/graphGetAllPages()를 통해서만 Graph API를 부른다.
 async function resolveMetaAccessToken() {
+  if (metaGraphProxyMode()) return "";
   const record = await readMetaTokenRecord();
   if (record?.accessToken) return record.accessToken;
   return metaAccessTokenEnvFallback;
@@ -8594,6 +8846,20 @@ async function metaTokenDiagnostics() {
 // Master Data 화면과 /api/status가 함께 쓰는 3단계 상태: 기존 API 계약(integrationStatus의
 // instagram.ok/metaAds.ok)은 건드리지 않고, 이 필드는 새로 추가만 한다.
 async function metaConnectionStatus() {
+  const base = metaGraphProxyMode()
+    ? { status: "connected", source: "render_proxy", hasStoredConnection: false, metaUserId: null, instagramBusinessAccountId: null, adAccountId: null, expiresAt: null, validatedAt: null }
+    : await metaConnectionStatusFromToken();
+  if (base.source === "none") return base;
+  const health = metaTokenHealthFor(base.source, metaTokenGenerationOf(await resolveMetaAccessToken()));
+  // A 190 for the token in use beats "connected" (the UI offers reconnect on reconnect_required). No Graph answer
+  // for this token yet is "unverified"; a failing transport is "unavailable"; neither says anything about the token.
+  const status = health.state === "reauth_required" ? "reconnect_required"
+    : base.status === "connected" && health.state === "unverified" ? "unverified"
+    : base.status === "connected" && health.state === "unavailable" ? "unavailable" : base.status;
+  return { ...base, status, health };
+}
+
+async function metaConnectionStatusFromToken() {
   const record = await readMetaTokenRecord();
   if (record?.accessToken) {
     return {
@@ -9129,17 +9395,28 @@ async function graphUploadAdVideoBuffer({ bytes, title }) {
   form.append("title", title);
   form.append("source", new Blob([bytes], { type: "video/mp4" }), `${title.replace(/[^a-z0-9_-]+/gi, "_")}.mp4`);
 
-  const response = await fetch(`https://graph.facebook.com/${graphVersion}/act_${rawAccountId}/advideos`, {
-    method: "POST",
-    body: form
-  });
-  const body = await response.json();
-  if (!response.ok || body.error || !body.id) {
-    const error = new Error(body.error?.message || `Meta video upload failed ${response.status}`);
-    error.status = response.status;
-    error.body = body;
+  let response, body;
+  try {
+    response = await fetch(`https://graph.facebook.com/${graphVersion}/act_${rawAccountId}/advideos`, {
+      method: "POST",
+      body: form
+    });
+    body = await response.json();
+  } catch {
+    const error = new Error(`Meta video upload request failed${response ? ` ${response.status}` : ""}`);
+    error.status = response?.status ?? 0;
+    noteMetaTokenResult(error, accessToken);
     throw error;
   }
+  if (!response.ok || !body || body.error || !body.id) {
+    const error = new Error(body?.error?.message || `Meta video upload failed ${response.status}`);
+    error.status = response.status;
+    error.body = body;
+    error.code = body?.error?.code;
+    noteMetaTokenResult(error, accessToken);
+    throw error;
+  }
+  noteMetaTokenResult(null, accessToken);
   return { id: String(body.id), size: bytes.length };
 }
 
@@ -9159,17 +9436,28 @@ async function graphUploadAdVideoFromUrl({ sourceUrl, title }) {
   form.append("title", title);
   form.append("source", new Blob([bytes], { type: "video/mp4" }), `${title.replace(/[^a-z0-9_-]+/gi, "_")}.mp4`);
 
-  const response = await fetch(`https://graph.facebook.com/${graphVersion}/act_${rawAccountId}/advideos`, {
-    method: "POST",
-    body: form
-  });
-  const body = await response.json();
-  if (!response.ok || body.error || !body.id) {
-    const error = new Error(body.error?.message || `Meta video upload failed ${response.status}`);
-    error.status = response.status;
-    error.body = body;
+  let response, body;
+  try {
+    response = await fetch(`https://graph.facebook.com/${graphVersion}/act_${rawAccountId}/advideos`, {
+      method: "POST",
+      body: form
+    });
+    body = await response.json();
+  } catch {
+    const error = new Error(`Meta video upload request failed${response ? ` ${response.status}` : ""}`);
+    error.status = response?.status ?? 0;
+    noteMetaTokenResult(error, accessToken);
     throw error;
   }
+  if (!response.ok || !body || body.error || !body.id) {
+    const error = new Error(body?.error?.message || `Meta video upload failed ${response.status}`);
+    error.status = response.status;
+    error.body = body;
+    error.code = body?.error?.code;
+    noteMetaTokenResult(error, accessToken);
+    throw error;
+  }
+  noteMetaTokenResult(null, accessToken);
   return { id: String(body.id), size: bytes.length };
 }
 
@@ -9215,7 +9503,117 @@ async function runMeantimeCreativeVideoUploadProbe() {
   }
 }
 
+// What each automation needs (Meta permissions reference, 2026-11-29). instagram_content_publish and
+// instagram_shopping_tag_products both depend on instagram_basic, pages_read_engagement, pages_show_list;
+// catalog_management on business_management. Read-only check: no POST anywhere.
+const META_PERMISSION_GROUPS = {
+  read: ["pages_show_list", "pages_read_engagement", "ads_read", "business_management", "instagram_basic", "instagram_manage_insights"],
+  publish: ["instagram_basic", "instagram_content_publish", "pages_read_engagement", "pages_show_list"],
+  productTags: ["instagram_basic", "instagram_shopping_tag_products", "catalog_management", "business_management", "pages_read_engagement", "pages_show_list"]
+};
+// Page tasks that let the app user publish for the linked Page (Meta Page tasks).
+const META_PUBLISH_PAGE_TASKS = ["MANAGE", "CREATE_CONTENT"];
+
+// The Page token publishing would use: obtained and tried on the token owner (Production), never returned.
+// Through the proxy it cannot be seen, so it stays unchecked there (publish readiness false).
+async function checkMetaPageToken(expected = SAMPLAS_META) {
+  if (metaGraphProxyMode()) return { checked: false, usable: false, reason: "Production only (direct token owner)" };
+  try {
+    const token = ((await graphGet("me/accounts", { fields: "id,access_token", limit: 100 })).data || []).find((p) => String(p.id) === String(env.FACEBOOK_PAGE_ID))?.access_token;
+    if (!token) return { checked: true, usable: false, reason: "no Page token for FACEBOOK_PAGE_ID" };
+    const ig = await graphGetWithToken(expected.igUserId, { fields: "id" }, token);
+    return { checked: true, usable: String(ig?.id) === expected.igUserId };
+  } catch (error) {
+    // The provider may echo a Page credential that the general token redactor does not know.
+    return {
+      ok: false,
+      status: Number.isInteger(error?.status) ? error.status : null,
+      code: Number.isInteger(error?.code) ? error.code : null,
+      error: "Page token verification failed"
+    };
+  }
+}
+
+async function metaPermissionsCheck(get = graphGet, expected = SAMPLAS_META, checkPageToken = checkMetaPageToken) {
+  const step = async (fn) => { try { return { ok: true, ...(await fn()) }; } catch (error) { return { ok: false, error: safeErrorMessage(error), code: error.code ?? null, subcode: error.body?.error?.error_subcode ?? null }; } };
+  const app = await step(async () => ({ matches: String((await get("app", { fields: "id" })).id) === expected.appId }));
+  const permissions = await step(async () => {
+    const rows = (await get("me/permissions")).data || [];
+    return { granted: rows.filter((p) => p.status === "granted").map((p) => p.permission).sort(), declined: rows.filter((p) => p.status !== "granted").map((p) => `${p.permission}:${p.status}`).sort() };
+  });
+  const granted = new Set(permissions.granted || []);
+  const groups = Object.fromEntries(Object.entries(META_PERMISSION_GROUPS).map(([name, list]) => [name, { missing: permissions.ok ? list.filter((p) => !granted.has(p)) : null }]));
+  const account = await step(async () => {
+    const ig = await get(expected.igUserId, { fields: "id,username,shopping_product_tag_eligibility" });
+    return { matches: String(ig.id) === expected.igUserId && ig.username === expected.username, username: ig.username ?? null, productTagEligible: ig.shopping_product_tag_eligibility ?? null };
+  });
+  // The configured SAMPLAS Page (FACEBOOK_PAGE_ID, required), linked to the IG account, with the user's tasks.
+  const page = await step(async () => {
+    if (!env.FACEBOOK_PAGE_ID) throw new Error("FACEBOOK_PAGE_ID not configured");
+    const pages = (await get("me/accounts", { fields: "id,name,tasks,instagram_business_account", limit: 100 })).data || [];
+    const configured = pages.find((p) => String(p.id) === String(env.FACEBOOK_PAGE_ID));
+    const tasks = Array.isArray(configured?.tasks) ? configured.tasks : [];
+    return {
+      pageId: configured?.id ?? null, matchesConfiguredPage: Boolean(configured),
+      linked: String(configured?.instagram_business_account?.id || "") === expected.igUserId,
+      tasks, canPublish: META_PUBLISH_PAGE_TASKS.some((t) => tasks.includes(t))
+    };
+  });
+  const pageToken = env.FACEBOOK_PAGE_ID ? await step(() => checkPageToken(expected)) : { ok: false, checked: false, usable: false, reason: "FACEBOOK_PAGE_ID not configured" };
+  const catalog = await step(async () => {
+    const catalogId = configuredMetaCatalogId();
+    if (!catalogId || catalogId !== expected.catalogId) return { matches: null, availableToInstagram: null };
+    const node = await get(catalogId, { fields: "id,business" });
+    const availability = await get(`${expected.igUserId}/available_catalogs`, { fields: "catalog_id" });
+    const availableToInstagram = metaGraphProxyMode()
+      ? (typeof availability?.availableToInstagram === "boolean" ? availability.availableToInstagram : null)
+      : graphCatalogAvailability(availability, catalogId);
+    return { matches: String(node.id) === catalogId && String(node.business?.id) === expected.businessId, availableToInstagram };
+  });
+  const publishingLimit = await step(async () => {
+    const row = ((await get(`${expected.igUserId}/content_publishing_limit`, { fields: "quota_usage,config" })).data || [])[0] || null;
+    const quotaUsage = Number.isFinite(row?.quota_usage) ? row.quota_usage : null, quotaTotal = Number.isFinite(row?.config?.quota_total) ? row.config.quota_total : null;
+    return { quotaUsage, quotaTotal, available: quotaUsage !== null && quotaTotal !== null && quotaUsage < quotaTotal };
+  });
+  const base = (name) => app.ok && app.matches && permissions.ok && groups[name].missing.length === 0 && account.ok && account.matches;
+  const samplasPage = page.ok && page.matchesConfiguredPage && page.linked;
+  return {
+    ok: app.ok && permissions.ok && account.ok,
+    tokenSource: (await metaConnectionStatus()).source,
+    app, permissions, groups, account, page, pageToken, catalog, publishingLimit,
+    // Read-only preconditions. Whether a publish or tag write succeeds is not provable without writing.
+    readiness: {
+      read: base("read"),
+      publish: base("publish") && samplasPage && page.canPublish && pageToken.ok === true && pageToken.usable === true && publishingLimit.ok && publishingLimit.available,
+      productTags: base("productTags") && samplasPage && account.productTagEligible === true && catalog.ok && catalog.matches === true && catalog.availableToInstagram === true
+    },
+    // Never an approval: writes stay behind their own switches and the per-record approval ID (tag runner).
+    writeApproval: {
+      grantedByThisCheck: false,
+      productTagWrites: env.INSTAGRAM_PRODUCT_TAG_WRITES === "on" ? "on" : "off",
+      productTagAutorun: env.INSTAGRAM_PRODUCT_TAG_AUTORUN === "on" ? "on" : "off"
+    }
+  };
+}
+
+// One GET with a token other than the stored one (the Page token check). No health record, no logging of the token.
+async function graphGetWithToken(path, params, token) {
+  const url = new URL(`https://graph.facebook.com/${graphVersion}/${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  url.searchParams.set("access_token", token);
+  const response = await fetch(url);
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body || body.error) {
+    const error = new Error("Page token verification failed");
+    error.status = response.status;
+    error.code = body?.error?.code ?? null;
+    throw error;
+  }
+  return body;
+}
+
 async function graphGet(path, params = {}) {
+  if (metaGraphProxyMode()) return graphGetViaProxy(path, params);
   const accessToken = await resolveMetaAccessToken();
   if (!accessToken) {
     throw new Error(".env에 META_ACCESS_TOKEN이 없습니다.");
@@ -9225,30 +9623,34 @@ async function graphGet(path, params = {}) {
     if (value !== undefined && value !== null) url.searchParams.set(key, value);
   }
   url.searchParams.set("access_token", accessToken);
-  const response = await fetch(url);
-  const body = await response.json();
-  if (!response.ok || body.error) {
-    const error = new Error(body.error?.message || `Graph API error ${response.status}`);
-    error.status = response.status;
-    error.body = body;
-    error.code = body.error?.code;
-    error.type = body.error?.type;
+  let response, body;
+  try {
+    response = await fetch(url);
+    body = await response.json();
+  } catch (cause) {
+    // Network or JSON failure: recorded as unavailable for this token, like every other Graph path.
+    const error = new Error(`Graph API request failed${response ? ` ${response.status}` : ""}`);
+    error.status = response?.status ?? 0;
+    noteMetaTokenResult(error, accessToken);
     throw error;
   }
+  if (!response.ok || !body || body.error) {
+    const error = new Error(body?.error?.message || `Graph API error ${response.status}`);
+    error.status = response.status;
+    error.body = body;
+    error.code = body?.error?.code;
+    error.type = body?.error?.type;
+    noteMetaTokenResult(error, accessToken);
+    throw error;
+  }
+  noteMetaTokenResult(null, accessToken);
   return body;
 }
 
-// Meta의 paging.next는 access_token까지 포함된 완전한 URL이라 그대로 fetch합니다.
+// Meta의 paging.next: 검증한 뒤 path + params로 graphGet에 다시 보낸다(직접·Proxy 동일). URL에 든 토큰은 쓰지 않는다.
 async function graphGetRawUrl(fullUrl) {
-  const response = await fetch(fullUrl);
-  const body = await response.json();
-  if (!response.ok || body.error) {
-    const error = new Error(body.error?.message || `Graph API error ${response.status}`);
-    error.status = response.status;
-    error.body = body;
-    throw error;
-  }
-  return body;
+  const { path, params } = parseGraphPagingUrl(fullUrl);
+  return graphGet(path, params);
 }
 
 // 캠페인 목록/Insights처럼 계정 규모에 따라 여러 페이지로 나뉠 수 있는 응답을 모두 모읍니다.

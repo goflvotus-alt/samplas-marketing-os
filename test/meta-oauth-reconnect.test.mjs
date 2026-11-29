@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { mkdir, writeFile, rename } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runInNewContext } from "node:vm";
@@ -93,6 +93,7 @@ function freshContext({ env = {}, fetchImpl } = {}) {
     writeFile,
     rename,
     randomUUID,
+    createHash,
     fetch: fetchImpl,
     URL,
     process,
@@ -128,7 +129,7 @@ test("3. OAuth start creates a state and a correct authorize URL (minimal scope,
   assert.equal(url.searchParams.get("response_type"), "code");
   assert.equal(url.searchParams.has("client_secret"), false);
   const scopes = url.searchParams.get("scope").split(",");
-  for (const required of ["pages_show_list", "pages_read_engagement", "ads_read", "business_management", "instagram_basic", "instagram_manage_insights"]) {
+  for (const required of ["pages_show_list", "pages_read_engagement", "ads_read", "business_management", "instagram_basic", "instagram_manage_insights", "instagram_content_publish", "instagram_shopping_tag_products", "catalog_management"]) {
     assert.ok(scopes.includes(required), `missing scope: ${required}`);
   }
   const state = url.searchParams.get("state");
@@ -275,7 +276,8 @@ test("14. malformed token-store JSON doesn't break metaConnectionStatus()/diagno
   await writeFile(ctx.metaTokenStoreFile, "{broken-json", "utf8");
 
   const status = await ctx.metaConnectionStatus();
-  assert.equal(status.status, "connected");
+  // No Graph call has answered yet, so the fallback token is configured but not proven (2026-11-29 review P2).
+  assert.equal(status.status, "unverified");
   assert.equal(status.source, "env_fallback");
   assert.equal(status.hasStoredConnection, false);
 

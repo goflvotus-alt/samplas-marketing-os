@@ -44,6 +44,6 @@ test('endpoint is GET-only and helper cannot issue Meta mutations',async()=>{
 });
 test('real Graph transport only reads the ads edge and never exposes credential paging URLs',async()=>{
  const server=await readFile(new URL('../server.mjs',import.meta.url),'utf8');const start=server.indexOf('async function graphGet(path, params = {})');const end=server.indexOf('// Meta의 paging.next',start);const requests=[];
- const get=runInNewContext(`(${server.slice(start,end).trim()})`,{URL,graphVersion:'v25.0',resolveMetaAccessToken:async()=> 'fake-test-token',fetch:async(url,options)=>{requests.push({url:String(url),method:options?.method||'GET'});return {ok:true,json:async()=>({data:[{id:'1',creative:{id:'c',object_story_spec:{link_data:{link}}}}]})};}});
+ const get=runInNewContext(`(${server.slice(start,end).trim()})`,{URL,graphVersion:'v25.0',metaGraphProxyMode:()=>false,noteMetaTokenResult:()=>{},resolveMetaAccessToken:async()=> 'fake-test-token',fetch:async(url,options)=>{requests.push({url:String(url),method:options?.method||'GET'});return {ok:true,json:async()=>({data:[{id:'1',creative:{id:'c',object_story_spec:{link_data:{link}}}}]})};}});
  const result=await fetchLandingDiagnostics('act_123',get);assert.equal(result.ads[0].trackingStatus,'TRACKED');assert(requests.every(r=>r.method==='GET'));assert(requests.every(r=>new URL(r.url).pathname==='/v25.0/act_123/ads'));assert(!JSON.stringify(result).includes('fake-test-token'));
 });

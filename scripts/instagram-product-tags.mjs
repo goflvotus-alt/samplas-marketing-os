@@ -49,7 +49,8 @@ export class GraphError extends Error {
 }
 
 // getToken: async () => token (server: resolveMetaAccessToken). The token never leaves this closure.
-export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch }) {
+// onResult(error | null, token) sees every answered or failed request (token health in server.mjs).
+export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch, onResult = () => {} }) {
   const call = async (method, path, params = {}) => {
     let token;
     try { token = await getToken(); } catch { throw new GraphError(401, {}); }
@@ -62,7 +63,9 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
     try {
       response = await fetchImpl(url, method === "GET" ? { method } : { method, body });
     } catch {
-      throw new GraphError(0, { error: { message: "Graph request failed (network)" } });
+      const e = new GraphError(0, { error: { message: "Graph request failed (network)" } });
+      onResult(e, token);
+      throw e;
     }
     const json = await response.json().catch(() => null);
     const tagPost = method === "POST" && path.endsWith("/product_tags");
@@ -73,8 +76,10 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
         message: `Graph request rejected [${method} ${path} ${response.status}/${result.code ?? "-"}]`
       } });
       if (tagPost) e.response = result;
+      onResult(e, token);
       throw e;
     }
+    onResult(null, token);
     return tagPost ? postResponse(json, response.status) : json;
   };
   return { get: (path, params) => call("GET", path, params), post: (path, params) => call("POST", path, params) };
