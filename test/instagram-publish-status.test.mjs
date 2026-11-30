@@ -94,4 +94,8 @@ test("NEW ARRIVALS episodes with one caption: each record answers with its own p
   assert.deepEqual([b.state, b.mediaId, b.tags.state], ["PUBLISHED", "302", "POST_OUTCOME_UNKNOWN"]);
   const moved = await publishStatus({ record: na("NEW-ARRIVALS-20261129", "2026-11-29T11:45:00.000Z", "999", "TAG_VERIFIED"), graph: graph(feed), now });
   assert.deepEqual([moved.state, moved.reason, moved.mediaId], ["MISMATCH", "published_media_changed", null]);
+  // 11/29 never went live and was never pinned: the 12/02 post (same caption and slide count) is not its post.
+  const unpinned = { ...na("NEW-ARRIVALS-20261129", "2026-11-29T11:45:00.000Z", null, "PENDING"), publish: { state: "SCHEDULED" } };
+  const lone = await publishStatus({ record: unpinned, graph: graph([feed[0]]), now });
+  assert.deepEqual([lone.state, lone.reason, lone.mediaId], ["MISMATCH", "published_after_window", null]);
 });
