@@ -74,7 +74,7 @@ export function revenueMetrics(model){
  return [
   {key:'metaRevenue',label:'Meta 귀속 구매매출',english:'META ATTRIBUTED REVENUE',current:model.summary?.purchaseValue,previous:model.previousSummary?.purchaseValue,unit:'원'},
   {key:'onlineRevenue',label:'Cafe24 실제 온라인 결제매출',english:'CAFE24 ONLINE SALES',current:value(cur,'onlineRevenue'),previous:value(prev,'onlineRevenue'),unit:'원'},
-  {key:'verifiedRevenue',label:'Meta 광고 연결 검증 매출',english:'META VERIFIED SALES',current:value(cur,'verifiedRevenue'),previous:value(prev,'verifiedRevenue'),unit:'원'},
+  {key:'verifiedRevenue',label:'Meta 광고 ID 확정 매출 (G1)',english:'META VERIFIED SALES',current:value(cur,'verifiedRevenue'),previous:value(prev,'verifiedRevenue'),unit:'원'},
   {key:'metaOrders',label:'Meta 구매 건수',current:model.summary?.purchases,previous:model.previousSummary?.purchases,unit:'건'},
   {key:'onlineOrders',label:'Cafe24 실제 결제 주문 건수',current:value(cur,'onlineOrders'),previous:value(prev,'onlineOrders'),unit:'건'},
   {key:'verifiedOrders',label:'Meta 연결 검증 주문 건수',current:value(cur,'verifiedOrders'),previous:value(prev,'verifiedOrders'),unit:'건'}

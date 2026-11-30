@@ -48,7 +48,7 @@ function comparison(s,metrics,maxRows=10) {
 export function orderMatchLine(m){
  const n=(v,u)=>v===null||v===undefined?'미검증':number(v,u);
  const meta=m.metaPurchases===null||m.metaPurchases===undefined?'미검증':`${m.metaPurchases}건${m.metaClick!==null&&m.metaView!==null?`(클릭 ${m.metaClick}·노출 ${m.metaView})`:''}`;
- return `Cafe24 결제 ${n(m.paidOrders,'건')} · Meta 광고 매칭 ${n(m.matched,'건')} (결제 ${n(m.matchedPayment,'원')} · 순매출 ${n(m.matchedNet,'원')}) · 미매칭 ${n(m.unmatched,'건')}${m.unknown?` · 검증불가 ${m.unknown}건`:''}${m.g2Candidates?` · G2 후보 ${m.g2Candidates}건(미포함)`:''} · Meta 보고 구매 ${meta} 별도 기준`;
+ return `Cafe24 결제 ${n(m.paidOrders,'건')} · 광고 ID 확정(G1) ${n(m.matched,'건')} (결제 ${n(m.matchedPayment,'원')} · 순매출 ${n(m.matchedNet,'원')} · 전체 광고 매출 아님) · 광고 ID 미확정 ${n(m.unmatched,'건')}${m.unknown?` · 검증불가 ${m.unknown}건`:''}${m.g2Candidates?` · G2 후보 ${m.g2Candidates}건(미포함)`:''} · Meta 보고 구매 ${meta} 별도 기준`;
 }
 function judgments(s,rows) {
  section(s,26,'02  핵심 판단');
@@ -72,11 +72,11 @@ function orderMatchSection(s,trace,start=43){
  const m=trace.match,orders=trace.orders.filter(o=>!o.excluded);
  const sorted=orders.filter(o=>o.matchStatus==='MATCHED');
  section(s,start,'04  주문 매칭 현황  |  Cafe24 결제일 기준 · Meta 보고 구매와 별도');
- [['전체 결제 주문',m.paidOrders],['확정 매칭',m.matched],['미매칭',m.unmatched]].forEach(([label,v],i)=>{
+ [['전체 결제 주문',m.paidOrders],['광고 ID 확정 (G1)',m.matched],['광고 ID 미확정',m.unmatched]].forEach(([label,v],i)=>{
   box(s,start+1,1+i*4,4+i*4,label,{size:10,bold:true,color:C.green,bg:C.pale});
   const c=box(s,start+2,1+i*4,4+i*4,metricPresent(v)?v:'미검증',{size:metricPresent(v)?21:12,bold:true,color:metricPresent(v)?C.ink:C.muted,height:34,bg:C.pale});c.numFmt=unitFormat('건');
  });
- box(s,start+3,1,12,`확정 매칭 = 광고 ID(G1) + Analytics paid + Admin 주문번호 일치 · 광고명 후보(G2) ${m.g2Candidates??0}건 미포함 · 취소·반품 완료 ${trace.orders.length-orders.length}건 제외${m.unknown?` · 검증 불가 ${m.unknown}건`:''}`,{size:9,color:C.muted,height:24});
+ box(s,start+3,1,12,`광고 ID 확정 = 광고 ID(G1) + Analytics paid + Admin 주문번호 일치 · 0건이어도 전체 광고 매출 0원 아님 · 광고명 후보(G2) ${m.g2Candidates??0}건${metricPresent(m.candidateNet)?` ${number(m.candidateNet,'원')}`:''} 미포함 · Meta 채널만 ${m.g3Unmatched??0}건 · 추적 불가 ${m.noInflow??0}건 · 취소·반품 완료 ${trace.orders.length-orders.length}건 제외${m.unknown?` · 검증 불가 ${m.unknown}건`:''}`,{size:9,color:C.muted,height:24});
  const head=start+4,spans=[[1,3],[4,9],[10,11],[12,12]];
  ['주문번호','제품명','옵션 / 사이즈','결제금액'].forEach((h,i)=>box(s,head,...spans[i],h,{bold:true,size:9,color:C.white,bg:C.green,height:26}));
  let row=head+1;const first=row;

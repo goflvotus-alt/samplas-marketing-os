@@ -84,17 +84,26 @@ export function createNaverAttributionService({
 
     const orders = [];
     const ordersCoverage = [];
+    const seenOrders = new Set();
     let ordersObservedAt = null;
     for (const span of windows(from, until, 28)) {
       try {
         const result = await fetchOrders(span.since, span.until);
         if (!Array.isArray(result.orders) || result.error) continue;
-        orders.push(...result.orders);
+        // One order may arrive from two spans or pages; keep the first copy so totals count it once.
+        for (const order of result.orders) {
+          const id = String(order?.order_id || '');
+          if (id && seenOrders.has(id)) continue;
+          if (id) seenOrders.add(id);
+          orders.push(order);
+        }
         const end = result.endDate || result.requestedEndDate;
         const begin = result.startDate || result.requestedStartDate;
-        const sourceConfirmed = ['cafe24_admin_api', 'cafe24_proxy'].includes(result.source);
+        // Publication evidence is a live Admin API read whose paging reached the last page for this exact span.
+        // Caches (including month-end caches missing the last day) and unverified proxy copies never count.
+        const sourceConfirmed = result.source === 'cafe24_admin_api' && result.coverage?.completeness === 'COMPLETE';
         ordersObservedAt = result.syncedAt || result.cacheSyncedAt || new Date(now()).toISOString();
-        if (sourceConfirmed && end === span.until && begin === span.since && result.orders.length < 500 && span.until < today) {
+        if (sourceConfirmed && end === span.until && begin === span.since && span.until < today) {
           ordersCoverage.push({ ...span, ok: true, completeness: 'COMPLETE' });
         }
       } catch { /* Keep observed periods and expose missing coverage. */ }

@@ -116,3 +116,11 @@ export function analyticsRangeBelowLimit(data, rows, since, until) {
   }
   return next === Date.parse(until) + 86400000 && count === rows.length;
 }
+// Meta keeps attributing purchases to a period for its 7-day click window after the period closes, and insights can be
+// corrected after month end. A report may reuse cached insights only when they were captured after that window
+// (period end 24:00 KST + settleDays). Earlier captures, including month-end snapshots, are re-read before use.
+export const META_REPORT_SETTLE_DAYS=7;
+export function metaReportCacheSettled(syncedAt,until,settleDays=META_REPORT_SETTLE_DAYS){
+ const captured=Date.parse(syncedAt||''),closed=Date.parse(`${until}T00:00:00+09:00`);
+ return Number.isFinite(captured)&&Number.isFinite(closed)&&captured>=closed+(1+settleDays)*86400000;
+}

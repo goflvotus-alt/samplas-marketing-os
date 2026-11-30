@@ -58,6 +58,7 @@ export function addNaverAttributionSheets(book, report, { scheduled = false, mon
       summary.addRow(['확인된 주문 순매출 합계', report.totals.known.net, '추적 범위 내에서 확인한 부분 합계']);
     }
     summary.addRow(['미확인 지표', '공란은 미확인 또는 산출 불가입니다. 상태 열을 확인하세요.']);
+    summary.addRow(['실매출 범위', '네이버 광고 ID(content)가 매핑된 주문만 합산합니다. 채널만 확인된 주문과 추적 불가 주문은 포함하지 않으므로 0원은 전체 NAVER 광고 매출 0원을 뜻하지 않습니다.']);
   }
   for (const [name, rows] of [['기간별', report.rows], ['직전 기간별', report.comparisonRows], ['브랜드별', report.brandRows]]) {
     sheet(name, ['기간 또는 브랜드', '시작', '종료', ...columns.map(([, title]) => title)],

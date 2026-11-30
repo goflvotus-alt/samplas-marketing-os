@@ -8,7 +8,7 @@ const validPaidOrder = order => order?.paid === 'T' && !isCafe24CanceledOrRefund
 // url_tags replace/append to clicked URLs (Meta ad-creative reference), so they win over UTM in each landing/CTA link.
 // Every visible link is judged; a catalog's product-feed links are not visible, so a catalog is never judged ALL.
 const AD_ID_UTM_LABEL={ALL:'예(전체 링크)',PARTIAL:'일부만',NONE:'아니오',UNVERIFIED:'판정 불가'};
-function effectiveUtm(ad){
+export function effectiveUtm(ad){
  const creative=ad?.creative||{},tags=new URLSearchParams(String(creative.url_tags||ad?.url_tags||'').replace(/^\?/,'')),adId=String(ad?.id||ad?.adId||'');
  const links=diagnoseAdLanding({...ad,creative:{...creative,url_tags:undefined}}).destinationUrls.map(u=>new URL(u).searchParams);
  const effective=(links.length?links:[new URLSearchParams()]).map(l=>{const p=new URLSearchParams(l);for(const [k,v] of tags)p.set(k,v);return p;});
@@ -172,6 +172,8 @@ export function attachWeeklyOrderMatch(trace,evidence,{attribution}={}){
  trace.match=m;
  trace.attributionCoverage=known?'COMPLETE':'PARTIAL';
  trace.attribution=summarizeTraceAttribution(trace.orders,{complete:known});
+ // Separate evidence tiers so a zero G1 total is never read as zero Meta ad revenue.
+ m.candidateNet=trace.attribution?.MATCHED?.net??null;m.otherInflow=counted.filter(o=>o.matchGrade==='OTHER_INFLOW').length;m.noInflow=counted.filter(o=>!o.matchGrade||o.matchGrade==='NO_INFLOW').length;
  const delivering=new Map(trace.tracking.deliveringAds.map(ad=>[ad.adId,ad]));
  const groups=new Map();
  for(const order of trace.orders) {
@@ -200,7 +202,8 @@ export function summarizeTraceAttribution(orders,{complete=true}={}) {
  }));
 }
 
-export function addWeeklySalesTraceSheets(wb,trace){
+export function addWeeklySalesTraceSheets(wb,trace,{monthly=false}={}){
+ const period=monthly?'월간 합계':'주간 합계';
  const detail=sheet(wb,'ORDER_DETAIL',[['orderTime','주문일시 (KST)',28],['orderId','주문번호'],['attributionStatus','귀속 상태',20],['attributionAdId','근거 광고 ID'],['customerType','고객 유형'],['matchStatus','Meta 광고 매칭',20],['matchGrade','유입 등급 (G1/G2 후보/G3)',20],['orderCash','주문 결제액 (주문 첫 행만)'],['orderRefund','주문 환불·취소액 (주문 첫 행만)'],['itemId','주문품목 코드',28],['brand','브랜드 (상품명 표기)',34],['productName','상품명',80],['option','옵션 / 사이즈 / 컬러',36],['quantity','주문 수량'],['retainedQuantity','유지 수량'],['paidAmount','품목 유지 결제액'],['salesAmount','품목 V2 운영 매출'],['status','주문 상태'],['claim','취소·반품 상태'],['privatePayment','개인결제창'],['refundDate','실제 환불일',28],['claimDate','클레임일',28],['amountBasis','금액 근거',42]]);add(detail,trace.details);
  if(trace.attribution) {
   const statuses=sheet(wb,'CAFE24 ATTRIBUTION',[['grade','귀속 상태'],['orders','결제 주문'],['revenue','Cafe24 유지 매출'],['newCustomers','신규 주문'],['repeatCustomers','재구매 주문'],['unknownCustomers','고객 미확인']]);
@@ -219,8 +222,8 @@ export function addWeeklySalesTraceSheets(wb,trace){
  const day=trace.basis==='PAY_DATE'?'결제일 (KST)':'주문일 (KST)';
  const daily=sheet(wb,'DAILY SALES',[['date',day],['orders','주문 수'],['quantity','유지 수량'],['revenue','V2 운영 매출'],['cash','취소·반품완료 제외 결제액'],['unallocated','품목 미배분 매출']]);add(daily,trace.daily);
  const orders=sheet(wb,'ORDER_TOTALS',[['orderId','주문번호'],['date',day],['quantity','유지 수량'],['revenue','V2 운영 매출'],['cash','유지 결제액'],['initialCash','최초 결제액 원본'],['refundAmount','환불·취소액 (최초-유지)'],['attributionStatus','귀속 상태',20],['attributionAdId','근거 광고 ID'],['customerType','고객 유형'],['matchStatus','Meta 광고 매칭',20],['matchReason','매칭 근거 / 실패 사유',60],['shipping','배송비'],['unallocated','품목 미배분 매출'],['excluded','완료 취소·반품 제외']]);add(orders,trace.orders);
- totals(detail,'확인 소계',['quantity','retainedQuantity','paidAmount','salesAmount']);totals(products,'주간 합계 (미확인 제외 불가)',['quantity','amount','knownAmount','unknownAmountLines']);totals(daily,'주간 합계',['orders','quantity','revenue','cash','unallocated']);totals(orders,'주간 합계',['quantity','revenue','cash','initialCash','refundAmount','shipping','unallocated']);
- const summary=wb.getWorksheet('SUMMARY');if(summary){summary.addRow([]);for(const [label,value]of [['전체 Cafe24 주문 수',trace.summary.orders],['전체 유지 판매 수량',trace.summary.quantity],['전체 Cafe24 V2 운영 매출',trace.summary.revenue],['전체 Cafe24 유지 결제액',trace.summary.cash],['품목 금액 미배분',trace.summary.unallocated],['판매 추적 검증',trace.completeness],['환불일 기준 실지급 환불액',U],...(trace.match?[['Cafe24 전체 결제 주문 (결제일 기준)',trace.match.paidOrders],['Meta 광고 연결 매칭 성공 주문',trace.match.matched],['미매칭 주문',trace.match.unmatched],['매칭 검증 불가 주문',trace.match.unknown],['G2 광고명 후보 (매칭 미포함)',trace.match.g2Candidates],['G3 Meta paid 불일치 (매칭 미포함)',trace.match.g3Unmatched],['매칭 주문 실제 결제금액',trace.match.matchedPayment],['매칭 주문 순매출',trace.match.matchedNet],['Meta 보고 구매 (Meta 귀속 · 별도 기준)',trace.match.metaPurchases]]:[])]){const row=summary.addRow({label,current:value??U});if(/매출|결제액|결제금액|미배분|환불액/.test(label))row.getCell('current').numFmt='#,##0"원"';}
+ totals(detail,'확인 소계',['quantity','retainedQuantity','paidAmount','salesAmount']);totals(products,`${period} (미확인 제외 불가)`,['quantity','amount','knownAmount','unknownAmountLines']);totals(daily,period,['orders','quantity','revenue','cash','unallocated']);totals(orders,period,['quantity','revenue','cash','initialCash','refundAmount','shipping','unallocated']);
+ const summary=wb.getWorksheet('SUMMARY');if(summary){summary.addRow([]);for(const [label,value]of [['전체 Cafe24 주문 수',trace.summary.orders],['전체 유지 판매 수량',trace.summary.quantity],['전체 Cafe24 V2 운영 매출',trace.summary.revenue],['전체 Cafe24 유지 결제액',trace.summary.cash],['품목 금액 미배분',trace.summary.unallocated],['판매 추적 검증',trace.completeness],['환불일 기준 실지급 환불액',U],...(trace.match?[['Cafe24 전체 결제 주문 (결제일 기준)',trace.match.paidOrders],['Meta 광고 ID 확정 주문 (G1)',trace.match.matched],['광고 ID 미확정 주문',trace.match.unmatched],['매칭 검증 불가 주문',trace.match.unknown],['G2 광고명 후보 (확정 미포함)',trace.match.g2Candidates],['G2 광고명 후보 순매출 (확정 미포함)',trace.match.candidateNet],['G3 Meta 채널만 확인 (광고 ID·광고명 불일치)',trace.match.g3Unmatched],['Meta 외 채널 유입 주문',trace.match.otherInflow],['추적 불가 주문 (Analytics 유입 기록 없음)',trace.match.noInflow],['광고 ID 확정 주문 실제 결제금액 (G1만 · 전체 광고 매출 아님)',trace.match.matchedPayment],['광고 ID 확정 주문 순매출 (G1만 · 전체 광고 매출 아님)',trace.match.matchedNet],['Meta 보고 구매 (Meta 귀속 · 별도 기준)',trace.match.metaPurchases]]:[])]){const row=summary.addRow({label,current:value??U});if(/매출|결제액|결제금액|미배분|환불액/.test(label))row.getCell('current').numFmt='#,##0"원"';}
  const note=summary.addRow({label:'집계 기준',current:`${trace.basis==='PAY_DATE'?'Cafe24 결제일 기준 (REPORT·ISSUE_EVIDENCE와 동일)':'원거래 주문일 기준'} / 매칭은 G1 광고 ID + Analytics paid + Admin 주문번호 일치만 인정 / Meta 보고 구매는 Meta 귀속 기준으로 실제 주문 수와 별도 / Cafe24 조회 시점 상태 (source snapshot time). 유지 매출에 취소·반품 감소분을 이중 차감하지 않음. 선불금 V2 복원은 현금 결제와 구분.`});summary.mergeCells(`B${note.number}:D${note.number}`);note.getCell(2).alignment={wrapText:true,vertical:'middle'};note.height=48;
  summary.getColumn('A').width=46;summary.getColumn('B').width=27;summary.getColumn('C').width=27;summary.getCell('B2').alignment={wrapText:true};summary.getCell('C2').alignment={wrapText:true};summary.mergeCells('B3:D3');summary.getCell('B3').alignment={wrapText:true,vertical:'middle'};summary.getRow(3).height=48;}
  return wb;

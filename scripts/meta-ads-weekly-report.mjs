@@ -299,7 +299,7 @@ export async function buildWeeklyMetaReportWorkbook(model, { onePage = false } =
     audit.addRows(model.levelReconciliation);
     audit.addRow({metric:"Reach and frequency are excluded because they are non-additive."});
   }
-  if(model.salesTrace)addWeeklySalesTraceSheets(workbook,model.salesTrace);
+  if(model.salesTrace)addWeeklySalesTraceSheets(workbook,model.salesTrace,{monthly:model.cadence==='monthly'});
   return workbook;
 }
 
