@@ -82,6 +82,43 @@ test("publish check: scheduled, not found, wrong account, duplicate, early, slid
   assert.deepEqual(await check([post()]), { state: "PUBLISHED", mediaId: "m1", permalink: undefined, timestamp: "2026-10-28T11:01:00+0000" });
 });
 
+test("same caption on several episodes: earlier posts are ignored and a pinned media id is required", async () => {
+  const post = (id, timestamp) => ({ id, caption: CAPTION, timestamp, media_type: "CAROUSEL_ALBUM", children: { data: [{ id: "c1" }, { id: "c2" }] } });
+  const earlier = post("m0", "2026-10-25T11:00:05+0000"), own = post("m1", "2026-10-28T11:00:05+0000"), later = post("m2", "2026-10-31T11:00:05+0000");
+  const check = (feed, r = record()) => findPublishedMedia(fakeGraph({ feed }).graph, r, { now: Date.parse("2026-11-01T00:00:00Z") });
+  assert.equal((await check([own, earlier])).mediaId, "m1");
+  // A later episode (outside slot + 24 h) is not a duplicate of this one; two posts inside the window are.
+  assert.equal((await check([later, own, earlier])).mediaId, "m1");
+  assert.equal((await check([post("m4", "2026-10-28T12:00:00+0000"), own])).reason, "duplicate_caption");
+  const pinned = record(); pinned.publish = { state: "PUBLISHED", mediaId: "m1" };
+  assert.equal((await check([later, own, earlier], pinned)).mediaId, "m1");
+  assert.equal((await check([later, earlier], pinned)).reason, "published_media_changed");
+  assert.equal((await check([earlier])).reason, "published_before_slot");
+});
+
+test("before a media id is pinned the slot window fails closed: next episode, delayed post, brand post, pinned post", async () => {
+  const post = (id, timestamp, o = {}) => ({ id, caption: CAPTION, timestamp, permalink: `https://www.instagram.com/p/${id}/`, media_type: "CAROUSEL_ALBUM", children: { data: [{ id: "c1" }, { id: "c2" }] }, ...o });
+  const check = (feed, r = record(), now = Date.parse("2026-11-05T00:00:00Z")) => findPublishedMedia(fakeGraph({ feed }).graph, r, { now });
+  // This episode never went live; the next one (same caption, same slide count, 3 days later) must not be taken for it.
+  const next = post("m2", "2026-10-31T11:00:05+0000");
+  assert.deepEqual([(await check([next])).state, (await check([next])).reason], ["MISMATCH", "published_after_window"]);
+  assert.equal((await check([next])).mediaId, undefined);
+  assert.equal((await check([post("m3", "2026-10-29T11:00:01+0000")])).reason, "published_after_window");
+  // A normally delayed post inside slot + 24 h is this episode's, also with the next episode present.
+  for (const ts of ["2026-10-28T14:00:00+0000", "2026-10-29T10:59:00+0000"]) {
+    const r = await check([next, post("m1", ts)]);
+    assert.deepEqual([r.state, r.mediaId], ["PUBLISHED", "m1"]);
+  }
+  // A brand post with its own caption is found as before.
+  assert.deepEqual([(await check([post("b1", "2026-10-28T11:00:30+0000")])).state], ["PUBLISHED"]);
+  assert.equal((await check([post("b1", "2026-10-28T11:00:30+0000", { caption: "other brand" })])).state, "NOT_FOUND");
+  // A pinned media id is kept days later and with later episodes present; nothing else can replace it.
+  const pinned = record(); pinned.publish = { state: "PUBLISHED", mediaId: "m1" };
+  const own = post("m1", "2026-10-28T11:00:05+0000");
+  assert.equal((await check([next, own], pinned, Date.parse("2026-12-30T00:00:00Z"))).mediaId, "m1");
+  assert.equal((await check([next], pinned)).reason, "published_media_changed");
+});
+
 test("not published yet: no feed folder read, no tag request", async () => {
   const { graph, state } = fakeGraph({ feed: [] });
   let reads = 0;

@@ -31,6 +31,9 @@ export const AUTO_APPROVER = "auto-policy-v1";
 // The feed read covers the newest posts only; a post this old is no longer looked for.
 const RECENT_MEDIA_LIMIT = "25";
 const SLOT_EARLY_MS = 5 * 60 * 1000;
+// Until a post is pinned, only a post that went live within this time after the slot can belong to the record (the
+// Mac archive runner uses the same 24 h). A later same-caption post is another episode's, never this one's.
+const SLOT_LATE_MS = 24 * 60 * 60 * 1000;
 const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 
 const list = (v) => (Array.isArray(v) ? v : []);
@@ -59,6 +62,9 @@ export function newPostRecord({ folderName, slotIso, caption, captionSha256: sha
 // Publish check, ported from the verify-feed-post prototype used for the 10/27-28 scheduled posts:
 // account is @samplaskr, exactly one recent post has the caption hash, it went live at or after the
 // slot, and its slide count matches. Before the slot a miss is SCHEDULED, after it NOT_FOUND.
+// A fixed caption can repeat across episodes (NEW ARRIVALS). Until the tag runner pins this record's media id, only a
+// post from slot - 5 min to slot + 24 h can match; posts outside that window belong to other episodes, and finding
+// only those is a MISMATCH, never a match (fail closed). Once pinned, only that exact post can match.
 export async function findPublishedMedia(graph, record, { now = Date.now(), expected = SAMPLAS_META } = {}) {
   const account = await graph.get(expected.igUserId, { fields: "id,username" });
   if (String(account.id) !== expected.igUserId || account.username !== expected.username) return { state: "MISMATCH", reason: "wrong_account" };
@@ -66,8 +72,16 @@ export async function findPublishedMedia(graph, record, { now = Date.now(), expe
   const hits = media.filter((m) => captionSha256(m.caption) === record.captionSha256);
   const slot = Date.parse(record.slotIso);
   if (!hits.length) return { state: now < slot ? "SCHEDULED" : "NOT_FOUND" };
-  if (hits.length > 1) return { state: "MISMATCH", reason: "duplicate_caption", permalinks: hits.map((h) => h.permalink) };
-  const m = hits[0];
+  const at = (m) => Date.parse(m.timestamp);
+  const pinned = record.publish?.state === "PUBLISHED" && record.publish.mediaId ? String(record.publish.mediaId) : null;
+  const pool = pinned ? hits.filter((m) => String(m.id) === pinned && at(m) >= slot - SLOT_EARLY_MS)
+    : hits.filter((m) => at(m) >= slot - SLOT_EARLY_MS && at(m) <= slot + SLOT_LATE_MS);
+  if (pinned && !pool.length) return { state: "MISMATCH", reason: "published_media_changed" };
+  if (pool.length > 1) return { state: "MISMATCH", reason: "duplicate_caption", permalinks: pool.map((h) => h.permalink) };
+  if (!pool.length && hits.some((m) => at(m) > slot + SLOT_LATE_MS)) {
+    return { state: "MISMATCH", reason: "published_after_window", permalinks: hits.map((h) => h.permalink) };
+  }
+  const m = pool[0] ?? hits[0];
   const slides = m.media_type === "CAROUSEL_ALBUM" ? list(m.children?.data).length : m.media_type === "IMAGE" ? 1 : 0;
   const found = { mediaId: String(m.id), permalink: m.permalink, timestamp: m.timestamp };
   if (!(Date.parse(m.timestamp) >= slot - SLOT_EARLY_MS)) return { state: "MISMATCH", reason: "published_before_slot", ...found };
