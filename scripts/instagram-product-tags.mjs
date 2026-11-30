@@ -53,8 +53,8 @@ export class GraphError extends Error {
 export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch, onResult = () => {} }) {
   const call = async (method, path, params = {}) => {
     let token;
-    try { token = await getToken(); } catch { throw new GraphError(401, {}); }
-    if (!token) throw new GraphError(401, { error: { message: "Meta access token is missing" } });
+    try { token = await getToken(); } catch { throw Object.assign(new GraphError(401, {}), { requestDispatched: false }); }
+    if (!token) throw Object.assign(new GraphError(401, { error: { message: "Meta access token is missing" } }), { requestDispatched: false });
     const url = new URL(`https://graph.facebook.com/${version}/${path}`);
     const body = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) (method === "GET" ? url.searchParams : body).set(k, typeof v === "string" ? v : JSON.stringify(v));

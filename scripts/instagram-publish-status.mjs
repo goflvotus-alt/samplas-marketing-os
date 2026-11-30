@@ -20,6 +20,14 @@ export async function publishStatus({ record, graph, now = Date.now(), expected 
     mediaId: published ? found.mediaId : null,
     permalink: published ? found.permalink : null,
     timestamp: published ? found.timestamp : null,
-    checkedAt: new Date(now).toISOString()
+    checkedAt: new Date(now).toISOString(),
+    // Read-only tag evidence for the archive runner's NEW ARRIVALS gate: the registered proposal's product slides
+    // (required) and each tag's state from the record. Brand folders ignore it.
+    tags: {
+      state: record.tags?.state ?? null,
+      outcome: record.tags?.outcome ?? null,
+      required: (record.mappingProposal?.mappings ?? []).filter((m) => Number.isInteger(m.productNo)).map((m) => ({ order: m.slideIndex, productNo: m.productNo })),
+      items: (record.tags?.tags ?? []).map((t) => ({ order: t.order, productNo: t.productNo ?? null, state: t.state }))
+    }
   };
 }

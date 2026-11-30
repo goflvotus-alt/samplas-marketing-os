@@ -729,6 +729,10 @@ const server = isMainModule ? createServer(async (req, res) => {
           if (req.method !== "POST") return json(res, { error: "Method not allowed" }, 405);
           const body = await readJsonBody(req);
           const { mode, planIdentity, writeRuns, targets, approvalId } = body ?? {};
+          if (mode === "retry_excluded") {
+            const out = await productTags.retryExcluded(String(body?.folderName || ""));
+            return json(res, out, out.ok ? 200 : out.error === "not_registered" ? 404 : out.error === "tag_lock_unavailable" ? 503 : out.error === "tag_lock_busy" ? 409 : out.record ? 500 : 409);
+          }
           if (mode !== undefined && mode !== "inspect" && mode !== "approve_recovery" && mode !== "recover_missing") {
             return json(res, { ok: false, error: "invalid_tag_run_mode" }, 400);
           }

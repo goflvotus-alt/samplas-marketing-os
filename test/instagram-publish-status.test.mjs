@@ -18,7 +18,7 @@ test("published: only the fields the archive runner needs; record untouched; Gra
   const g = graph([post()]);
   const before = structuredClone(record);
   const s = await publishStatus({ record, graph: g, now: AFTER });
-  assert.deepEqual(s, { account: "samplaskr", folderName: "BRAND-26AW", state: "PUBLISHED", reason: null, slotIso: record.slotIso, captionSha256: record.captionSha256, slideCount: 2, mediaId: "181", permalink: "https://www.instagram.com/p/X/", timestamp: "2026-10-30T11:00:04+0000", checkedAt: "2026-10-30T12:00:00.000Z" });
+  assert.deepEqual(s, { account: "samplaskr", folderName: "BRAND-26AW", state: "PUBLISHED", reason: null, slotIso: record.slotIso, captionSha256: record.captionSha256, slideCount: 2, mediaId: "181", permalink: "https://www.instagram.com/p/X/", timestamp: "2026-10-30T11:00:04+0000", checkedAt: "2026-10-30T12:00:00.000Z", tags: { state: "TAG_VERIFIED", outcome: null, required: [], items: [] } });
   assert.deepEqual(record, before);
   assert.deepEqual(g.calls, [SAMPLAS_META.igUserId, `${SAMPLAS_META.igUserId}/media`]);
   assert.equal(typeof g.post, "undefined");
@@ -74,4 +74,28 @@ test("route is read-only: record from productTags.get, answer from publishStatus
   assert.match(block, /req\.method !== "GET"/);
   assert.doesNotMatch(block, /\.put\(|\.run\(|register\(|autoMap|approveAutoMap|store\./);
   assert.equal(src.match(/isPublishStatusRequest\(/g).length, 3, "declared once, used by the /api gate and this route only");
+});
+
+test("tag evidence for the NEW ARRIVALS gate: required product slides from the proposal, states from the record", async () => {
+  const rec = { ...record, folderName: "NEW-ARRIVALS-20261202", mappingProposal: { mappings: [{ slideIndex: 2, productNo: 11 }, { slideIndex: 2, reviewRequired: true }] },
+    tags: { state: "TAG_REVIEW_REQUIRED", outcome: "PARTIAL", tags: [{ order: 2, productNo: 11, productId: "9", state: "FAILED", reason: "x" }] } };
+  const s = await publishStatus({ record: rec, graph: graph([post()]), now: AFTER });
+  assert.deepEqual(s.tags, { state: "TAG_REVIEW_REQUIRED", outcome: "PARTIAL", required: [{ order: 2, productNo: 11 }], items: [{ order: 2, productNo: 11, state: "FAILED" }] });
+});
+
+test("NEW ARRIVALS episodes with one caption: each record answers with its own pinned post and tags", async () => {
+  const na = (folderName, slotIso, mediaId, state) => ({ ...record, folderName, slotIso, publish: { state: "PUBLISHED", mediaId },
+    mappingProposal: { mappings: [{ slideIndex: 2, productNo: 11 }] }, tags: { state, outcome: state === "TAG_VERIFIED" ? "COMPLETE" : "PARTIAL", tags: [{ order: 2, productNo: 11, state }] } });
+  const feed = [post({ id: "302", timestamp: "2026-12-02T11:00:03+0000", permalink: "https://www.instagram.com/p/B/" }), post({ id: "129", timestamp: "2026-11-29T11:45:01+0000", permalink: "https://www.instagram.com/p/A/" })];
+  const now = Date.parse("2026-12-02T12:00:00Z");
+  const a = await publishStatus({ record: na("NEW-ARRIVALS-20261129", "2026-11-29T11:45:00.000Z", "129", "TAG_VERIFIED"), graph: graph(feed), now });
+  assert.deepEqual([a.state, a.mediaId, a.tags.state], ["PUBLISHED", "129", "TAG_VERIFIED"]);
+  const b = await publishStatus({ record: na("NEW-ARRIVALS-20261202", "2026-12-02T11:00:00.000Z", "302", "POST_OUTCOME_UNKNOWN"), graph: graph(feed), now });
+  assert.deepEqual([b.state, b.mediaId, b.tags.state], ["PUBLISHED", "302", "POST_OUTCOME_UNKNOWN"]);
+  const moved = await publishStatus({ record: na("NEW-ARRIVALS-20261129", "2026-11-29T11:45:00.000Z", "999", "TAG_VERIFIED"), graph: graph(feed), now });
+  assert.deepEqual([moved.state, moved.reason, moved.mediaId], ["MISMATCH", "published_media_changed", null]);
+  // 11/29 never went live and was never pinned: the 12/02 post (same caption and slide count) is not its post.
+  const unpinned = { ...na("NEW-ARRIVALS-20261129", "2026-11-29T11:45:00.000Z", null, "PENDING"), publish: { state: "SCHEDULED" } };
+  const lone = await publishStatus({ record: unpinned, graph: graph([feed[0]]), now });
+  assert.deepEqual([lone.state, lone.reason, lone.mediaId], ["MISMATCH", "published_after_window", null]);
 });
