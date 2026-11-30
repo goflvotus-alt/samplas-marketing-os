@@ -32,7 +32,7 @@ test('pay-date orders all appear; only the existing G1 evidence counts as matche
  assert.equal(trace.orders.find(o=>o.orderId==='G2').matchGrade,'G2_AD_NAME');assert.equal(trace.orders[0].matchGrade,'G1_AD_ID');
  // Valid trace orders reconcile to the same pay-date revenue as REPORT/ISSUE_EVIDENCE.
  assert.equal(trace.orders.filter(o=>!o.excluded).reduce((s,o)=>s+o.revenue,0),evidence.onlineRevenue);
- assert.equal(orderMatchLine(m),'Cafe24 결제 4건 · Meta 광고 매칭 1건 (결제 198,000원 · 순매출 150,000원) · 미매칭 3건 · G2 후보 1건(미포함) · Meta 보고 구매 9건(클릭 3·노출 6) 별도 기준');
+ assert.equal(orderMatchLine(m),'Cafe24 결제 4건 · 광고 ID 확정(G1) 1건 (결제 198,000원 · 순매출 150,000원 · 전체 광고 매출 아님) · 광고 ID 미확정 3건 · G2 후보 1건(미포함) · Meta 보고 구매 9건(클릭 3·노출 6) 별도 기준');
  const wb=new ExcelJS.Workbook();wb.addWorksheet('SUMMARY').columns=[{key:'label'},{key:'current'},{key:'previous'},{key:'change'}];
  addWeeklySalesTraceSheets(wb,trace);
  const back=new ExcelJS.Workbook();await back.xlsx.load(await wb.xlsx.writeBuffer());
@@ -45,7 +45,7 @@ test('pay-date orders all appear; only the existing G1 evidence counts as matche
  assert.equal(diag.length,5);
  const gcol=col('유입 등급 (G1/G2 후보/G3)');let g2Row=false;detail.eachRow((r,n)=>{if(n>1&&r.getCell(col('주문번호')).value==='G2')g2Row=r.getCell(gcol).value==='G2_AD_NAME'&&r.getCell(col('Meta 광고 매칭')).value==='UNMATCHED';});assert(g2Row);assert(diag.some(d=>/G2\|.*UNMATCHED.*G2_AD_NAME/.test(d)));
  const summary=[];back.getWorksheet('SUMMARY').eachRow(r=>summary.push(`${r.getCell(1).value}=${r.getCell(2).value}`));
- for(const s of ['G2 광고명 후보 (매칭 미포함)=1','Cafe24 전체 결제 주문 (결제일 기준)=4','Meta 광고 연결 매칭 성공 주문=1','미매칭 주문=3','매칭 주문 실제 결제금액=198000','매칭 주문 순매출=150000','Meta 보고 구매 (Meta 귀속 · 별도 기준)=9'])assert(summary.includes(s),s);
+ for(const s of ['G2 광고명 후보 (확정 미포함)=1','Cafe24 전체 결제 주문 (결제일 기준)=4','Meta 광고 ID 확정 주문 (G1)=1','광고 ID 미확정 주문=3','광고 ID 확정 주문 실제 결제금액 (G1만 · 전체 광고 매출 아님)=198000','광고 ID 확정 주문 순매출 (G1만 · 전체 광고 매출 아님)=150000','Meta 보고 구매 (Meta 귀속 · 별도 기준)=9'])assert(summary.includes(s),s);
 });
 
 test('unverified link evidence never reports zero matches',()=>{
@@ -53,7 +53,7 @@ test('unverified link evidence never reports zero matches',()=>{
  const trace=attachWeeklyOrderMatch(buildWeeklySalesTrace({since,until,actualOrders:{paymentOrders},analytics,ads}),evidence);
  assert.equal(trace.match.matched,null);assert.equal(trace.match.unmatched,null);assert.equal(trace.match.unknown,4);
  assert(trace.orders.filter(o=>!o.excluded).every(o=>o.matchStatus==='UNKNOWN'));
- assert.match(orderMatchLine(trace.match),/Meta 광고 매칭 미검증 .* 검증불가 4건/);
+ assert.match(orderMatchLine(trace.match),/광고 ID 확정\(G1\) 미검증 .* 검증불가 4건/);
 });
 
 test('stored-value orders keep a zero refund on the restored V2 basis',()=>{

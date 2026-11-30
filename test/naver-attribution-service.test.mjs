@@ -24,7 +24,7 @@ test('report reuses scheduled snapshots and coalesces refreshes, provides compar
         { order_id: orderId, order_date: day, ad:'네이버', medium:'cpc', campaign:'powerlink', content:'604service_test' }
       ] }
     ] }],
-    fetchOrders: async (startDate, endDate) => ({ source:'cafe24_admin_api', startDate, endDate, orders: [
+    fetchOrders: async (startDate, endDate) => ({ source:'cafe24_admin_api', coverage:{completeness:'COMPLETE'}, startDate, endDate, orders: [
       { order_id:orderId, order_date:day, paid:'T', canceled:'F', actual_order_amount:{payment_amount:'380000'}, items:[{product_no:1,product_name:'상품',quantity:1}] }
     ] }),
     fetchAnalytics: async () => assert.fail('existing complete snapshot should be used'),

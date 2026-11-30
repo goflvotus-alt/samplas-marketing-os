@@ -1,6 +1,6 @@
 import { isReportDate } from "./scripts/report-period.mjs";
 import { collectMetaInsightPages, isExactMetaInsightScope, reconcileMetaLevels } from "./scripts/meta-attribution-integrity.mjs";
-import {metaInsightsCoverage,metaWeeklyCoverage,metaAccountTotalsCoverage,cafe24OrdersCoverage,cafe24AnalyticsCoverage,combineWeeklyCoverage,fetchReportAnalyticsRange} from './scripts/weekly-data-completeness.mjs';
+import {metaInsightsCoverage,metaWeeklyCoverage,metaAccountTotalsCoverage,cafe24OrdersCoverage,cafe24AnalyticsCoverage,combineWeeklyCoverage,fetchReportAnalyticsRange,metaReportCacheSettled} from './scripts/weekly-data-completeness.mjs';
 import {createVeilControl,serveVeilRpc} from './scripts/veil-found-control.mjs';
 import { SEEDING_MCP_PATH, serveSeedingMcp, createSeedingRestClient } from './scripts/seeding-mcp.mjs';
 import { SESSION_API_PREFIX, handleSessionDirectorRequest } from "./scripts/session-director-api.mjs";
@@ -3188,6 +3188,26 @@ async function fetchCafe24WeeklyTrackingOrders(startDate, endDate, options) {
   }
   if (!body || body.error || !Array.isArray(body.orders)) throw new Error('Incomplete Cafe24 inflow query response.');
   return { source: 'cafe24_admin_api_inflow', orders: body.orders, coverage:body.coverage };
+}
+
+// Attribution reports read the order ledger live for the exact span: strict paging up to 1,000 orders, no cache read
+// or write. After a month closes, fetchCafe24Orders serves that month from the canonical cache, which can miss the
+// last day's orders (2026-11-30 case), so a cache is never publication evidence. Proxy mode keeps the old reader;
+// its result carries no paging proof and is therefore not accepted for publication.
+async function fetchCafe24ReportOrders(startDate, endDate, { limit = 1000 } = {}) {
+  if (env.CAFE24_PROXY_BASE_URL) return fetchCafe24Orders(startDate, endDate, { limit: 500 });
+  if (!env.CAFE24_MALL_ID) throw new Error('Cafe24 direct API mall configuration required for report orders.');
+  await ensureCafe24AccessToken();
+  const read = () => cafe24GetOrders(startDate, endDate, { limit, strictOrders: true });
+  let body;
+  try { body = await read(); }
+  catch (error) {
+    if (!isCafe24InvalidToken(error)) throw error;
+    await refreshCafe24TokenSingleFlight();
+    body = await read();
+  }
+  if (!body || body.error || !Array.isArray(body.orders)) throw new Error('Incomplete Cafe24 report order response.');
+  return { source: 'cafe24_admin_api', startDate, endDate, syncedAt: new Date().toISOString(), orders: body.orders, coverage: body.coverage };
 }
 
 async function fallbackCafe24OrdersAfterError(startDate, endDate, error) {
@@ -7494,7 +7514,7 @@ export async function readNaverAttributionReport(query) {
       return createNaverAttributionService({
         mapping,
         fetchAds: (since, until) => fetchNaverAttributionDailyStats(since, until, mapping),
-        fetchOrders: (since, until) => fetchCafe24Orders(since, until, { limit: 500 }),
+        fetchOrders: (since, until) => fetchCafe24ReportOrders(since, until),
         fetchAnalytics: fetchNaverReportAnalytics,
         loadSnapshots: () => crm.loadTrackingSnapshots(snapshotDirs),
         enrichOrders: async (rows, [since, until]) => {
@@ -10687,11 +10707,29 @@ const META_WEEKLY_RETRY_SLOTS = 3;
 // /api/meta-ads/summary route) as-is, only reshaping exceptions into {ok:false, error}
 // so the weekly report model can treat a failed level fetch the same as Naver treats an
 // unavailable Naver fetch. No new ad-metric math.
+// Copy a cache file aside before a report refresh overwrites it, so the replaced snapshot stays auditable.
+async function backupMetaAdsCacheFile(level, since, until) {
+  const file = join(workDir, metaAdsCacheFileName(metaAdsLevel(level), since, until));
+  if (!existsSync(file)) return null;
+  const dir = join(workDir, "cache-backups", "meta-ads", new Date().toISOString().replace(/[:.]/g, "-"));
+  await mkdir(dir, { recursive: true });
+  const target = join(dir, metaAdsCacheFileName(metaAdsLevel(level), since, until));
+  await writeFile(target, await readFile(file));
+  return target;
+}
+
 export async function buildMetaAdsSummaryForWeeklyReport(since, until, level) {
   try {
-    const data = await buildMetaAdsSummaryWithCache(since, until, { level });
+    let data = await buildMetaAdsSummaryWithCache(since, until, { level });
+    // Every level is re-read live unless its cache was captured after the period settled, so campaign, ad set and
+    // ad totals share one query time. A refresh that falls back to the old cache stays non-COMPLETE below.
+    let refreshedFrom = null;
+    if (data?.cacheMode && !metaReportCacheSettled(data.syncedAt, until)) {
+      refreshedFrom = { syncedAt: data.syncedAt || null, backup: await backupMetaAdsCacheFile(level, since, until) };
+      data = await buildMetaAdsSummaryWithCache(since, until, { level, refresh: true });
+    }
     const coverage = metaWeeklyCoverage(data, {since,until,level});
-    return { source:data.source, syncedAt:data.syncedAt, since:data.since, until:data.until, level:data.level, cacheMode:data.cacheMode, cacheAgeMs:data.cacheAgeMs, ttlMs:data.ttlMs, coverage, completeness: coverage.completeness, rows: data.rows || data.campaigns || data.adsets || data.ads || [], totals: data.totals || summarizeMetaAdsRows(data.rows || []) };
+    return { source:data.source, syncedAt:data.syncedAt, refreshedFrom, since:data.since, until:data.until, level:data.level, cacheMode:data.cacheMode, cacheAgeMs:data.cacheAgeMs, ttlMs:data.ttlMs, coverage, completeness: coverage.completeness, rows: data.rows || data.campaigns || data.adsets || data.ads || [], totals: data.totals || summarizeMetaAdsRows(data.rows || []) };
   } catch (error) {
     return { ok: false, error: safeErrorMessage(error), completeness:'UNAVAILABLE', coverage:{kind:'meta_insights',scope:{since,until,level},completeness:'UNAVAILABLE',reasons:['INSIGHTS_REQUEST_FAILED']} };
   }
@@ -10781,10 +10819,12 @@ export async function fetchMetaProductsForWeeklyReport(since, until) {
   return {rows:rows.filter(row=>actionValue(row.actions,'purchase')>0),observedRows:rows.length,completeness:'COMPLETE'};
 }
 
+// call_to_action carries the link (and its UTM) for ads built on an existing Instagram post with a CTA button;
+// without it such ads read as UTM-less (2026-11-27 REELS POST | PAPARAZZI case). Same fields as the integrity reader.
 export async function fetchMetaAdTrackingForWeeklyReport(since, until, {ads=[]} = {}) {
   const ids=[...new Set(ads.map(ad=>ad.adId).filter(Boolean))],rows=[];
   for(let i=0;i<ids.length;i+=100){
-    const body=await graphGet('',{ids:ids.slice(i,i+100).join(','),fields:`id,name,creative{${LANDING_CREATIVE_FIELDS}}`});
+    const body=await graphGet('',{ids:ids.slice(i,i+100).join(','),fields:`id,name,creative{${LANDING_CREATIVE_FIELDS},call_to_action}`});
     for(const id of ids.slice(i,i+100)){if(!body[id]?.id)throw new Error('META_WEEKLY_AD_TRACKING_INCOMPLETE');rows.push(body[id]);}
   }
   return {rows,completeness:'COMPLETE'};
