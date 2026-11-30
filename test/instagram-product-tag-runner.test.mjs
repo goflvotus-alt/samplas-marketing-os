@@ -82,6 +82,18 @@ test("publish check: scheduled, not found, wrong account, duplicate, early, slid
   assert.deepEqual(await check([post()]), { state: "PUBLISHED", mediaId: "m1", permalink: undefined, timestamp: "2026-10-28T11:01:00+0000" });
 });
 
+test("same caption on several episodes: earlier posts are ignored and a pinned media id is required", async () => {
+  const post = (id, timestamp) => ({ id, caption: CAPTION, timestamp, media_type: "CAROUSEL_ALBUM", children: { data: [{ id: "c1" }, { id: "c2" }] } });
+  const earlier = post("m0", "2026-10-25T11:00:05+0000"), own = post("m1", "2026-10-28T11:00:05+0000"), later = post("m2", "2026-10-31T11:00:05+0000");
+  const check = (feed, r = record()) => findPublishedMedia(fakeGraph({ feed }).graph, r, { now: Date.parse("2026-11-01T00:00:00Z") });
+  assert.equal((await check([own, earlier])).mediaId, "m1");
+  assert.equal((await check([later, own, earlier])).reason, "duplicate_caption");
+  const pinned = record(); pinned.publish = { state: "PUBLISHED", mediaId: "m1" };
+  assert.equal((await check([later, own, earlier], pinned)).mediaId, "m1");
+  assert.equal((await check([later, earlier], pinned)).reason, "published_media_changed");
+  assert.equal((await check([earlier])).reason, "published_before_slot");
+});
+
 test("not published yet: no feed folder read, no tag request", async () => {
   const { graph, state } = fakeGraph({ feed: [] });
   let reads = 0;
