@@ -77,3 +77,32 @@ test("plan registration config drives the existing f3 -> nt6 hook: one /posts ca
   assert.deepEqual([body.folderName, body.slotIso, body.slideCount, body.acceptUnverifiedVariantApproval], ["AZVA-26AW", "2026-11-02T11:00:00.000Z", 3, false]);
   assert.deepEqual(body.mappingProposal, proposal);
 });
+
+test("NEW ARRIVALS schedule gate checks live attestation for the exact prepared plan", async () => {
+  const { verifyNewArrivalsSchedule, isNewArrivalsSchedule } = await import("../scripts/instagram-web-schedule/new-arrivals-gate.mjs");
+  const folderName = "NEW-ARRIVALS-20261202";
+  const manifest = { folderName, items: [{ order: 1, savedAsset: "assets/01.jpg" }] };
+  const registration = { folderName, slotIso: "2026-12-02T11:00:00.000Z", captionSha256: "a".repeat(64), slideCount: 1,
+    mappingProposal: { folderName, mappings: [{ slideIndex: 1, productNo: 1 }] } };
+  const plan = { folderName, registration, manifest, folderDir: "/fixture" };
+  let currentRegistration = registration, currentManifest = manifest, calls = 0, attested = true;
+  const opts = { configPath: "/registration", read: async (p) => (p === "/registration" ? currentRegistration : currentManifest),
+    check: async (input) => {
+      calls++;
+      assert.deepEqual(input, { proposal: registration.mappingProposal, manifest, schedule: { slotIso: registration.slotIso, captionSha256: registration.captionSha256 }, attest: true });
+      return { ok: true, attested, required: 1, ready: 1 };
+    } };
+  assert.equal(isNewArrivalsSchedule("CARDVIDEO-20261202"), false);
+  assert.equal(isNewArrivalsSchedule("AZVA-26AW"), false);
+  await verifyNewArrivalsSchedule(plan, opts);
+  currentRegistration = { ...registration, captionSha256: "b".repeat(64) };
+  await assert.rejects(verifyNewArrivalsSchedule(plan, opts), /registration_mismatch/);
+  currentRegistration = registration;
+  currentManifest = { ...manifest, revision: 2 };
+  await assert.rejects(verifyNewArrivalsSchedule(plan, opts), /manifest_changed/);
+  assert.equal(calls, 1);
+  currentManifest = manifest;
+  attested = false;
+  await assert.rejects(verifyNewArrivalsSchedule(plan, opts), /preflight_failed/);
+  assert.equal(calls, 2);
+});

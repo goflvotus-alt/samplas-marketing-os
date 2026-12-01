@@ -4,11 +4,18 @@
 import { createHash } from "node:crypto";
 import { findTab, orderCheck, verify } from "./composer.mjs";
 import { planFromEnv } from "./plan.mjs";
+import { isNewArrivalsSchedule, requireNewArrivalsRegistration, verifyNewArrivalsSchedule } from "./new-arrivals-gate.mjs";
 
 export default async (page, ctx) => {
   const plan = await planFromEnv();
   const fail = (why) => { console.log("ABORT", why); return { kind: "schedule-success", ok: false }; };
   if (process.env.SAMPLAS_IG_SCHEDULE_APPROVED !== `${plan.folderName}@${plan.slot.iso}`) return fail(`approval required: SAMPLAS_IG_SCHEDULE_APPROVED=${plan.folderName}@${plan.slot.iso}`);
+  const isNewArrivals = isNewArrivalsSchedule(plan.folderName);
+  const checkedAt = Date.now();
+  if (isNewArrivals) {
+    try { await verifyNewArrivalsSchedule(plan); }
+    catch { return fail("NEW ARRIVALS live preflight failed"); }
+  }
   const tab = await findTab(ctx, plan);
   if (!tab) return fail("draft tab not found");
   const v = await verify(tab, plan);
@@ -18,6 +25,11 @@ export default async (page, ctx) => {
   const order = await orderCheck(tab, plan);
   console.log("ORDER", JSON.stringify(order));
   if (!order.every((x, i) => x && x[0] === i + 1 && x[1] <= 25)) return fail("slide order");
+  if (isNewArrivals) {
+    if (Date.now() - checkedAt >= 60 * 60e3 || Date.now() >= Date.parse(plan.slot.iso)) return fail("NEW ARRIVALS preflight expired");
+    try { await requireNewArrivalsRegistration(plan); }
+    catch { return fail("NEW ARRIVALS registration changed"); }
+  }
   await tab.locator('[role="dialog"]').last().locator('div[role="button"]', { hasText: /^예약$/ }).click();
   const clickedAt = new Date().toISOString();
   let confirmed = false;
