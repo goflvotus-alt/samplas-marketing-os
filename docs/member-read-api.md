@@ -42,7 +42,7 @@ All five are read only. They also need the member credential on the MCP side (`m
 | --- | --- | --- | --- |
 | `get_member_profile` | `member:read` | `memberId` | `status` (FOUND / NOT_FOUND_OR_WITHDRAWN / UNVERIFIED), `grade` {state, groupNo, name, configuredBenefits}, `joinedAt`, `smsConsent` (OPTED_IN / OPTED_OUT / UNVERIFIED), `blacklisted`, `fieldsMissing` |
 | `list_member_grades` | `member:read` | none | `grades[]` with raw benefit settings, `fieldsMissing` |
-| `get_member_coupons` | `member:read` | `memberId` | `coupons[]` {couponNo, issueNo, name, issuedDate, expirationDate, used, usedDate}, `count`, `noDuplicateConfirmed` |
+| `get_member_coupons` | `member:read` | `memberId`, optional `couponNo` | `coupons[]` {couponNo, issueNo, name, issuedDate, expirationDate, used, usedDate}, `count`, `couponListComplete`, `targetCoupon` {state: HELD_IN_LIST / NOT_IN_HELD_LIST / UNVERIFIED, reason} |
 | `get_member_orders` | `member:read` + `member:read_orders` | `memberId`, `since`, `until` (at most 92 days) | `orders[]` {orderId, orderDate, paid, canceled, paymentAmount, gradeAtOrder, firstOrder}, `paidOrderCount`, `paidAmount` |
 | `preview_member_segment` | `member:read` + `member:read_orders` | `since`, `until`, `minOrders`, `minPaidAmount`, `lastOrderBefore`, `gradeNo` | `scope: BUYERS_IN_WINDOW_ONLY`, `buyersInWindow`, `matchedCount`, at most 20 `sampleMemberIds`, `saved: false` |
 
@@ -54,7 +54,11 @@ Rules:
 - A withdrawn member and an unknown ID look the same in `/customers`. Both are reported as `NOT_FOUND_OR_WITHDRAWN`; the cause is UNVERIFIED.
 - **Pagination.** A page that fills the 100-item limit triggers the next page. When the page cap is reached (orders and coupons: 5 pages; segment: 10 pages; grades: 1 page), the result is PARTIAL and every total (`count`, `paidOrderCount`, `paidAmount`) becomes null.
 - **Segment counts are not member totals.** `buyersInWindow` counts members with a paid order in the window only. The preview is never COMPLETE. If the order read is capped, every count is null and no IDs are returned (UNAVAILABLE).
-- **Duplicate guard.** `noDuplicateConfirmed` is true only for a complete coupon list. A 404, a gateway error or a capped list leaves it false: a duplicate issue is NOT ruled out.
+- **Held list is not a duplicate guard.** `couponListComplete` only says the held-coupon list was read to the end. `targetCoupon` (when `couponNo` is given) is:
+  - `HELD_IN_LIST` when the coupon appears in the held list. Whether a used or expired coupon may be reissued is not inferred.
+  - `NOT_IN_HELD_LIST` only for a complete list where every row has an identifiable `coupon_no`. Even then, prior issuance is NOT ruled out: that the held list holds the full issue history is unverified until a live check.
+  - `UNVERIFIED` for a failed, 404 or partial list, or when any held row has no identifiable `coupon_no`.
+- **Segment order rule.** An order counts only with `paid = T` and `canceled = F` exactly, a member ID and an order ID. A repeated order ID counts once. Unpaid, canceled, unknown cancel state, guest, missing-ID and duplicate orders are reported in `excludedOrders`. A missing amount keeps the order but makes that member's paid total null; such a member never passes an amount filter and is counted in `membersWithUnknownAmount`. This rule is local to `preview_member_segment`; `rosterFromOrders` is unchanged.
 - **Grade settings and real discounts are separate.** `configuredBenefits` are the grade's raw Cafe24 settings. The discount actually applied to a payment is per order (`initial_order_amount.membership_discount_amount`) and is not reported by these tools.
 - **Payment totals.** Only orders with `paid = T` and `canceled = F` count, at `actual_order_amount.payment_amount`. Unpaid and fully canceled orders are excluded. Partly canceled or refunded orders keep the amount Cafe24 sends; whether it is net of the partial refund is UNVERIFIED. A missing amount makes the total null, never 0.
 
@@ -102,7 +106,7 @@ Storage proposal: monthly aggregate tables only (no per-member rows in reports),
 ## 8. Reuse for STEP 07 (coupon issue)
 
 - Audience: `preview_member_segment`, then a per-member `get_member_profile` check (exists, not blacklisted, grade, SMS consent).
-- Duplicate guard: `get_member_coupons` before issuing.
+- Duplicate guard: `get_member_coupons` is input only, never the guard. STEP 07 must implement both: (1) a check of the Cafe24 coupon issue history for the member (`/coupons/{coupon_no}/issues`), and (2) a server-side idempotency record (one issue per member and coupon per campaign, reserved before the POST, with lost-response recovery) so that a retry or a parallel run cannot issue twice.
 - Gateway: the same handler pattern with a separate write credential and a separate permission (`coupon:issue`), not added to the read gateway.
 - Flow: the existing backend preview, approve, reserve, issue and verify flow (`backend/scripts/coupon-issuance.mjs`), with the mock holdings replaced by the Cafe24 POST. Start with one internal test account.
 

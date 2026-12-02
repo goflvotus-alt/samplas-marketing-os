@@ -3,7 +3,7 @@
 // UNVERIFIED until the first live read (docs tables unreadable 2026-12-02): an absent field is reported in
 // fieldsMissing and its value stays null/UNVERIFIED, never guessed.
 import { ToolError, envelope } from "./upstream.mjs";
-import { orderGroupLabel, rosterFromOrders } from "../coupon-cafe24-read.mjs";
+import { orderGroupLabel } from "../coupon-cafe24-read.mjs";
 
 const read = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const strict = (properties, required = []) => ({ type: "object", additionalProperties: false, properties, required });
@@ -57,6 +57,33 @@ const groupView = g => ({ groupNo: String(g.group_no), name: g.group_name ?? nul
     productAvailability: g.product_availability ?? null, discount: g.discount_information ?? null,
     mobileDiscount: g.mobile_discount_information ?? null, points: g.points_information ?? null } });
 
+// Segment-only order rule (rosterFromOrders is left unchanged for its other callers): an order counts only with
+// paid = T and canceled = F exactly, a member_id and an order_id; repeated order IDs count once. A missing amount keeps
+// the order but makes the member's paid total null. Partial cancel/refund netting stays UNVERIFIED.
+function segmentRoster(rows) {
+  const excluded = { unpaidOrPaidUnknown: 0, canceled: 0, cancelStateUnknown: 0, guestOrNoMemberId: 0, missingOrderId: 0, duplicateOrderId: 0 };
+  const seen = new Set();
+  const members = new Map();
+  for (const o of rows) {
+    const orderId = o.order_id === undefined || o.order_id === null || o.order_id === "" ? null : String(o.order_id);
+    if (!orderId) { excluded.missingOrderId++; continue; }
+    if (seen.has(orderId)) { excluded.duplicateOrderId++; continue; }
+    seen.add(orderId);
+    if (o.paid !== "T") { excluded.unpaidOrPaidUnknown++; continue; }
+    if (o.canceled === "T") { excluded.canceled++; continue; }
+    if (o.canceled !== "F") { excluded.cancelStateUnknown++; continue; }
+    if (typeof o.member_id !== "string" || !o.member_id) { excluded.guestOrNoMemberId++; continue; }
+    const m = members.get(o.member_id) || { memberId: o.member_id, orders: 0, paid: 0, last: null, grade: "UNVERIFIED" };
+    const amount = money(o.actual_order_amount?.payment_amount);
+    m.orders++;
+    m.paid = m.paid === null || amount === null ? null : m.paid + amount;
+    const d = day(o.order_date);
+    if (d && (!m.last || d >= m.last)) { m.last = d; m.grade = orderGroupLabel(o); }
+    members.set(o.member_id, m);
+  }
+  return { roster: [...members.values()], excluded };
+}
+
 // Pages /orders inside one window. Every row must belong to the requested member when one is given:
 // if Cafe24 ignored the member_id filter the read is refused rather than mixing other customers in.
 async function ordersIn(up, { since, until, member, maxPages }) {
@@ -76,6 +103,18 @@ const BENEFIT_NOTE = "configuredBenefits are the grade's raw Cafe24 SETTINGS (me
 // Payment totals: paid = T and canceled = F only. Unpaid and fully canceled orders are excluded. Partial claims keep
 // actual_order_amount.payment_amount as Cafe24 sends it; whether that is net of a partial refund is UNVERIFIED.
 const AMOUNT_NOTE = "paidAmount counts paid, not-canceled orders at actual_order_amount.payment_amount. Unpaid and fully canceled orders are excluded; partial cancel/refund netting is UNVERIFIED.";
+// Held-list lookup for one coupon_no. It answers "is it in this list", never "is a new issue safe": whether the list
+// holds the full issue history, and whether used/expired coupons may be reissued, are UNVERIFIED (STEP 07 must check
+// the Cafe24 issue history and keep its own server-side idempotency record).
+const DUPLICATE_NOTE = "couponListComplete only says the held-coupon list was read to the end. It is not a duplicate-issue guard: STEP 07 must check the Cafe24 coupon issue history and its own server-side issue record.";
+function targetState(couponNo, rows, complete) {
+  if (!rows || !complete) return { couponNo, state: "UNVERIFIED", reason: "held-coupon list failed or is partial" };
+  const held = rows.filter(c => String(c.coupon_no ?? "") === couponNo);
+  if (held.length) return { couponNo, state: "HELD_IN_LIST", heldCount: held.length,
+    reason: "already in the held list; reissue policy for used or expired coupons is not inferred" };
+  if (rows.some(c => !/^\d{1,30}$/.test(String(c.coupon_no ?? "")))) return { couponNo, state: "UNVERIFIED", reason: "some held rows have no identifiable coupon_no" };
+  return { couponNo, state: "NOT_IN_HELD_LIST", reason: "not in the held list; prior issuance is NOT ruled out until the list is live-verified to include full issue history" };
+}
 const notFoundNote = "Not found: the ID does not exist OR the member has withdrawn. Cafe24 /customers does not tell the two apart (UNVERIFIED); never report as an active member.";
 
 export const MEMBER_TOOLS = [
@@ -149,9 +188,10 @@ export const MEMBER_TOOLS = [
   },
   {
     name: "get_member_coupons", title: "Coupons held by one member",
-    description: "List coupons issued to one member (used/unused, validity). Read only; never issues or edits coupons.",
-    input: strict({ memberId }, ["memberId"]), requiredScopes: MEMBER, annotations: read,
-    async run({ memberId: id }, up) {
+    description: "List coupons held by one member (used/unused, validity). With couponNo, also reports whether that coupon is in the held list. This is NOT a duplicate-issue guard. Read only; never issues or edits coupons.",
+    input: strict({ memberId, couponNo: { type: "string", pattern: "^\\d{1,30}$", description: "Optional: exact coupon_no to look for in the held list" } }, ["memberId"]),
+    requiredScopes: MEMBER, annotations: read,
+    async run({ memberId: id, couponNo }, up) {
       const rows = [];
       let complete = false;
       for (let page = 0; page < 5 && !complete; page++) {
@@ -160,8 +200,9 @@ export const MEMBER_TOOLS = [
           body = await up.getMemberJson(`/api/member-director/customers/${id}/coupons`, { shop_no: 1, limit: PAGE, offset: page * PAGE });
         } catch (error) {
           if (error.code !== "NOT_FOUND") throw error;
-          return envelope("get_member_coupons", { memberId: id, coupons: null, count: null, noDuplicateConfirmed: false }, { source, completeness: "UNAVAILABLE",
-            notes: ["Cafe24 returned 404: member unknown/withdrawn or the customer-coupon endpoint is unavailable (UNVERIFIED). Not 'no coupons'."] });
+          return envelope("get_member_coupons", { memberId: id, coupons: null, count: null, couponListComplete: false,
+            ...(couponNo ? { targetCoupon: targetState(couponNo, null, false) } : {}) }, { source, completeness: "UNAVAILABLE",
+            notes: ["Cafe24 returned 404: member unknown/withdrawn or the customer-coupon endpoint is unavailable (UNVERIFIED). Not 'no coupons'.", DUPLICATE_NOTE] });
         }
         const batch = rowsOf(body, "coupons");
         rows.push(...batch);
@@ -170,10 +211,9 @@ export const MEMBER_TOOLS = [
       return envelope("get_member_coupons", { memberId: id, coupons: rows.map(c => ({ couponNo: String(c.coupon_no ?? ""), issueNo: c.issue_no == null ? null : String(c.issue_no),
         name: c.coupon_name ?? null, issuedDate: c.issued_date ?? null, expirationDate: c.expiration_date ?? c.available_end_datetime ?? null,
         used: yn(c.used_coupon), usedDate: c.used_date ?? null })), count: complete ? rows.length : null,
-        // Only a complete list can prove a member does not already hold a coupon (STEP 07 duplicate guard).
-        noDuplicateConfirmed: complete },
+        couponListComplete: complete, ...(couponNo ? { targetCoupon: targetState(couponNo, rows, complete) } : {}) },
         { source, completeness: complete ? "COMPLETE" : "PARTIAL",
-          notes: ["A failed or partial list never means 'no coupon held': treat duplicate issue as NOT ruled out.", ...(complete ? [] : ["More than 500 coupons; list capped."])] });
+          notes: [DUPLICATE_NOTE, ...(complete ? [] : ["More than 500 coupons; list capped."])] });
     }
   },
   {
@@ -187,14 +227,15 @@ export const MEMBER_TOOLS = [
     async run({ since, until, minOrders, minPaidAmount, lastOrderBefore, gradeNo }, up) {
       checkWindow(since, until);
       const { rows, complete } = await ordersIn(up, { since, until, maxPages: 10 });
-      const roster = rosterFromOrders(rows).map(m => ({ ...m, orders: m.purchases.length, paid: m.purchases.reduce((a, p) => a + p.amountKrw, 0),
-        last: m.purchases.map(p => p.date).sort().at(-1) ?? null }));
-      const matched = roster.filter(m => m.orders >= minOrders && m.paid >= minPaidAmount &&
+      const { roster, excluded } = segmentRoster(rows);
+      // A member whose paid total is unknown never passes an amount filter, and never counts as 0.
+      const matched = roster.filter(m => m.orders >= minOrders && (minPaidAmount === 0 || (m.paid !== null && m.paid >= minPaidAmount)) &&
         (!lastOrderBefore || (m.last && m.last < lastOrderBefore)) && (!gradeNo || m.grade === `group:${gradeNo}`));
       // Counts are buyers in this window only, never the member total; withheld entirely when the order read was capped.
       return envelope("preview_member_segment", { window: { since, until }, scope: "BUYERS_IN_WINDOW_ONLY",
         buyersInWindow: complete ? roster.length : null, matchedCount: complete ? matched.length : null,
-        sampleMemberIds: complete ? matched.slice(0, 20).map(m => m.memberId) : [], saved: false },
+        sampleMemberIds: complete ? matched.slice(0, 20).map(m => m.memberId) : [], saved: false,
+        excludedOrders: complete ? excluded : null, membersWithUnknownAmount: complete ? roster.filter(m => m.paid === null).length : null },
         { source, completeness: complete ? "PARTIAL" : "UNAVAILABLE",
           notes: ["buyersInWindow is NOT the total member count: members with no paid order in the window, and long-term non-buyers, are not visible.", AMOUNT_NOTE,
             "Grade is the group at the member's latest order in the window, not the current grade.",

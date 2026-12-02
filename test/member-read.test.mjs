@@ -144,11 +144,11 @@ test("orders: member filter enforced, no-purchase window is zero only for that w
 
 test("coupons and segment preview: 404 is UNAVAILABLE not zero; preview caps IDs and saves nothing", async () => {
   const held = await runReadTool("get_member_coupons", { memberId: "alice" }, fakeUp());
-  assert.deepEqual([held.data.count, held.data.coupons[0].used, held.data.noDuplicateConfirmed], [1, false, true]);
+  assert.deepEqual([held.data.count, held.data.coupons[0].used, held.data.couponListComplete], [1, false, true]);
   const missing = await runReadTool("get_member_coupons", { memberId: "alice" }, fakeUp({ "/api/member-director/customers/alice/coupons": () => { throw new ToolError("NOT_FOUND", "x"); } }));
-  assert.deepEqual([missing.data.coupons, missing.data.noDuplicateConfirmed, missing.meta.completeness], [null, false, "UNAVAILABLE"]);
+  assert.deepEqual([missing.data.coupons, missing.data.couponListComplete, missing.meta.completeness], [null, false, "UNAVAILABLE"]);
   const capped = await runReadTool("get_member_coupons", { memberId: "alice" }, fakeUp({ "/api/member-director/customers/alice/coupons": () => ({ ok: true, coupons: Array.from({ length: 100 }, (_, i) => ({ coupon_no: String(i) })) }) }));
-  assert.deepEqual([capped.data.count, capped.data.noDuplicateConfirmed, capped.meta.completeness], [null, false, "PARTIAL"]);
+  assert.deepEqual([capped.data.count, capped.data.couponListComplete, capped.meta.completeness], [null, false, "PARTIAL"]);
   const failed = await runReadTool("get_member_coupons", { memberId: "alice" }, fakeUp({ "/api/member-director/customers/alice/coupons": () => { throw new ToolError("UPSTREAM_UNAVAILABLE", "x"); } }));
   assert.equal(failed.ok, false);
   const many = Array.from({ length: 60 }, (_, i) => ({ order_id: String(i), member_id: `m${i}`, paid: "T", canceled: "F", order_date: "2026-11-02", actual_order_amount: { payment_amount: "10000" }, group_no_when_ordering: "1" }));
@@ -232,4 +232,47 @@ test("payment totals exclude unpaid and canceled orders; a null amount withholds
   assert.ok(value.meta.notes.some(n => n.includes("partial cancel/refund netting is UNVERIFIED")));
   const noAmount = fakeUp({ "/api/member-director/orders": () => ({ ok: true, orders: [{ order_id: "1", member_id: "alice", paid: "T", canceled: "F" }] }) });
   assert.equal((await runReadTool("get_member_orders", { memberId: "alice", since: "2026-11-01", until: "2026-12-01" }, noAmount)).data.paidAmount, null);
+});
+
+test("target coupon: held, absent, unidentifiable rows, partial and failed lists; never a 'safe to issue' answer", async () => {
+  const list = rows => fakeUp({ "/api/member-director/customers/alice/coupons": () => ({ ok: true, coupons: rows }) });
+  const ask = (up, couponNo = "123") => runReadTool("get_member_coupons", { memberId: "alice", couponNo }, up);
+  const held = await ask(list([{ coupon_no: "123", used_coupon: "T" }, { coupon_no: "456" }]));
+  assert.deepEqual([held.data.targetCoupon.state, held.data.targetCoupon.heldCount], ["HELD_IN_LIST", 1]);
+  assert.match(held.data.targetCoupon.reason, /reissue policy .* not inferred/);
+  const none = await ask(list([]));
+  assert.deepEqual([none.data.couponListComplete, none.data.targetCoupon.state], [true, "NOT_IN_HELD_LIST"]);
+  assert.match(none.data.targetCoupon.reason, /NOT ruled out/);
+  const blank = await ask(list([{ coupon_no: "" }, { issue_no: "9" }]));
+  assert.equal(blank.data.targetCoupon.state, "UNVERIFIED");
+  const partial = await ask(list(Array.from({ length: 100 }, (_, i) => ({ coupon_no: String(1000 + i) }))));
+  assert.deepEqual([partial.data.couponListComplete, partial.data.targetCoupon.state], [false, "UNVERIFIED"]);
+  const gone = await ask(fakeUp({ "/api/member-director/customers/alice/coupons": () => { throw new ToolError("NOT_FOUND", "x"); } }));
+  assert.equal(gone.data.targetCoupon.state, "UNVERIFIED");
+  const failed = await ask(fakeUp({ "/api/member-director/customers/alice/coupons": () => { throw new ToolError("UPSTREAM_UNAVAILABLE", "x"); } }));
+  assert.equal(failed.ok, false);
+  for (const value of [held, none, blank, partial, gone]) {
+    const text = JSON.stringify(value.data);
+    assert.ok(!/noDuplicateConfirmed|safeToIssue/.test(text));
+    assert.ok(value.meta.notes.some(n => n.includes("not a duplicate-issue guard")));
+  }
+  assert.equal((await runReadTool("get_member_coupons", { memberId: "alice", couponNo: "12a" }, list([]))).error.code, "VALIDATION_FAILED");
+});
+
+test("segment: only paid=T and canceled=F; unknown cancel state, missing amount and duplicate order IDs never inflate counts", async () => {
+  const o = (id, member, extra = {}) => ({ order_id: id, member_id: member, paid: "T", canceled: "F", order_date: "2026-11-02", actual_order_amount: { payment_amount: "10000" }, ...extra });
+  const rows = [
+    o("1", "a"), o("1", "a"),                                  // duplicate order ID counts once
+    o("2", "b", { canceled: undefined }), o("3", "b", { canceled: "" }),  // cancel state unknown
+    o("4", "c", { actual_order_amount: {} }),                  // amount missing
+    o("5", "d", { paid: "F" }), o("6", "d", { paid: undefined }), o("7", "d", { canceled: "T" }),
+    o(undefined, "e"), o("8", null)];
+  const up = fakeUp({ "/api/member-director/orders": () => ({ ok: true, orders: rows }) });
+  const all = await runReadTool("preview_member_segment", { since: "2026-11-01", until: "2026-11-30" }, up);
+  assert.deepEqual(all.data.excludedOrders, { unpaidOrPaidUnknown: 2, canceled: 1, cancelStateUnknown: 2, guestOrNoMemberId: 1, missingOrderId: 1, duplicateOrderId: 1 });
+  assert.deepEqual([all.data.buyersInWindow, all.data.matchedCount, all.data.membersWithUnknownAmount], [2, 2, 1]);
+  const twice = await runReadTool("preview_member_segment", { since: "2026-11-01", until: "2026-11-30", minOrders: 2 }, up);
+  assert.equal(twice.data.matchedCount, 0, "a duplicated order ID is not a second order");
+  const amount = await runReadTool("preview_member_segment", { since: "2026-11-01", until: "2026-11-30", minPaidAmount: 5000 }, up);
+  assert.deepEqual(amount.data.sampleMemberIds, ["a"], "unknown amount never passes an amount filter and is not 0");
 });
