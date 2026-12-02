@@ -193,6 +193,7 @@ const productTags = createProductTagService({
   dropbox: productTagDropbox,
   getCafe24Product: (productNo) => fetchTagCafe24View(productNo),
   store: createPostStore(join(workDir, "instagram-product-tags", "posts")),
+  preflightStore: createPostStore(join(workDir, "instagram-product-tags", "preflight")),
   env
 });
 const veilFoundPublisherScheduler = {
@@ -732,6 +733,10 @@ const server = isMainModule ? createServer(async (req, res) => {
           if (req.method !== "POST") return json(res, { error: "Method not allowed" }, 405);
           const body = await readJsonBody(req);
           const { mode, planIdentity, writeRuns, targets, approvalId } = body ?? {};
+          if (mode === "preflight") {
+            const out = await productTags.preflight({ proposal: body?.proposal, manifest: body?.manifest, attest: body?.attest === true, schedule: body?.schedule });
+            return json(res, out, !out.ok && !out.items?.length ? 400 : 200);
+          }
           if (mode === "retry_excluded") {
             const out = await productTags.retryExcluded(String(body?.folderName || ""));
             return json(res, out, out.ok ? 200 : out.error === "not_registered" ? 404 : out.error === "tag_lock_unavailable" ? 503 : out.error === "tag_lock_busy" ? 409 : out.record ? 500 : 409);
@@ -1852,6 +1857,16 @@ const server = isMainModule ? createServer(async (req, res) => {
   if(env.VEIL_FOUND_ONCE_ENABLED === "true") setInterval(()=>veilControl.tick().catch(()=>console.error("[VEIL_FOUND_ONCE] check failed; inspect history")),60000);
   // Shopping tags autorun: off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on (writes have their own gate).
   if (env.INSTAGRAM_PRODUCT_TAG_AUTORUN === "on") setInterval(() => productTags.tick().catch(() => console.error("[PRODUCT_TAGS] tick failed")), 10 * 60 * 1000);
+  // NEW ARRIVALS automatic tags: off unless INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO=on. Pre-schedule-checked records only.
+  if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO === "on") setInterval(() => productTags.newArrivalsTick().then((runs) => {
+    for (const r of runs) {
+      const t = r.record?.tags;
+      if (r.record?.publish?.state === "MISMATCH") console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} publish MISMATCH ${r.record.publish.reason}`);
+      else if (r.step?.startsWith("new_arrivals_")) console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} ${r.step}`);
+      else if (!r.ok || (r.step === "tags" && t?.state !== "TAG_VERIFIED")) console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} ${r.ok ? `${t?.state}/${t?.outcome ?? "-"} ${t?.reason ?? t?.applyReason ?? ""}` : `error ${r.error}`}`);
+      else if (r.step === "tags") console.log(`[PRODUCT_TAGS] new-arrivals ${r.folderName} TAG_VERIFIED`);
+    }
+  }).catch(() => console.error("[PRODUCT_TAGS] new-arrivals tick failed")), 60 * 1000);
   // One-off tracking test: armed only by WORK_DIR/tracking-test/schedule.json, runs as a child process.
   const trackingTestTick = createTrackingTestScheduler({ env });
   setInterval(() => trackingTestTick().catch(() => console.error("[TRACKING_TEST] check failed")), 60000);

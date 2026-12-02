@@ -20,7 +20,7 @@ import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises
 import { join } from "node:path";
 import { asciiSafeJson } from "./dropbox-report-uploader.mjs";
 import { applyTagPlan, buildTagPlan, checkTagCandidate, isCatalogExclusion, SAMPLAS_META, validateMapping, verifyTagPlan } from "./instagram-product-tags.mjs";
-import { buildScheduledMapping, validateScheduledProposal } from "./instagram-scheduled-mapping.mjs";
+import { buildScheduledMapping, preflightProposal, validateScheduledProposal } from "./instagram-scheduled-mapping.mjs";
 import { approveAutoTags, buildAutoMapping, confirmApprovedTags } from "./instagram-product-tag-automap.mjs";
 
 import { NEW_FEED, LEGACY_FEED, legacyOwners, selectFeed } from "./feed-path-policy.mjs";
@@ -35,6 +35,11 @@ const SLOT_EARLY_MS = 5 * 60 * 1000;
 // Mac archive runner uses the same 24 h). A later same-caption post is another episode's, never this one's.
 const SLOT_LATE_MS = 24 * 60 * 60 * 1000;
 const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+const NEW_ARRIVALS_RE = /^NEW-ARRIVALS-\d{8}$/;
+export const NEW_ARRIVALS_DELAY_MS = 5 * 60 * 1000;
+const proposalSha = (proposal) => captionSha256(JSON.stringify(proposal));
+const manifestSha = (manifest) => captionSha256(JSON.stringify(manifest));
+const isRateLimited = (error) => error?.status === 429 || [4, 17, 32, 613, 80002].includes(error?.code);
 
 const list = (v) => (Array.isArray(v) ? v : []);
 export const captionSha256 = (caption) => createHash("sha256").update(String(caption ?? "").normalize("NFC").replace(/\r\n/g, "\n").trim()).digest("hex");
@@ -154,7 +159,7 @@ const sameRecoveryRecord = (record, review) => isTagJobHeld(record) &&
 
 // readFeedFolder(folderName) -> { location, path, manifest, mapping } (null for a missing file).
 // Writes need record.approvals.acceptUnverifiedVariantApproval, write:true and INSTAGRAM_PRODUCT_TAG_WRITES=on.
-export async function runTagJob({ record, graph, readFeedFolder, getCafe24Product, write = false, recover = false, recoveryTargets, assertRecoveryFresh, env = process.env, now = Date.now(), expected = SAMPLAS_META, checkpoint = async () => {}, checkMediaOwner = async () => {}, validateRetryWrite }) {
+export async function runTagJob({ record, graph, readFeedFolder, getCafe24Product, write = false, recover = false, recoveryTargets, assertRecoveryFresh, env = process.env, now = Date.now(), expected = SAMPLAS_META, checkpoint = async () => {}, checkMediaOwner = async () => {}, validateRetryWrite, scopedAttestation }) {
   const rec = structuredClone(record);
   const held = isTagJobHeld(rec);
   if (isTagJobDone(rec)) return { record: rec, step: "done" };
@@ -168,6 +173,9 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
     }
     const read = await readFeedFolder(rec.folderName);
     const { location, path, manifest, reason } = read;
+    if (scopedAttestation && (!manifest || manifestSha(manifest) !== scopedAttestation.manifestSha256)) {
+      return { record: rec, step: "new_arrivals_manifest_changed" };
+    }
     if (!held && rec.mappingProposal && !rec.autoMapping && manifest && list(manifest.items).length === rec.slideCount) {
       try {
         rec.autoMapping = await buildScheduledMapping({ proposal: rec.mappingProposal, manifest, graph, getCafe24Product, now, expected });
@@ -208,6 +216,9 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
     const mapping = folderMapping ?? (auto?.source?.state === "APPROVED" ? auto : null);
     rec.files = { location: location ?? null, path: path ?? null, mappingSource: folderMapping ? "folder" : auto ? "auto" : null, checkedAt: at };
     const tagCount = list(mapping?.slides).reduce((n, s) => n + list(s?.tags).length, 0);
+    if (scopedAttestation && tagCount !== rec.mappingProposal.mappings.length) {
+      return { record: rec, step: "new_arrivals_mapping_incomplete" };
+    }
     if (held && (!manifest || !mapping || !tagCount || list(manifest.items).length !== rec.slideCount)) {
       return { record: rec, step: "recovery_inputs_unavailable" };
     }
@@ -223,6 +234,14 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       const previous = rec.tags;
       const writeRuns = previous?.writeRuns || 0;
       let plan = await buildTagPlan({ graph, mapping, manifest, mediaId: rec.publish.mediaId, getCafe24Product, expected });
+      if (scopedAttestation) {
+        const tags = summarize(plan).tags;
+        if (tags.length !== scopedAttestation.targets.length || !scopedAttestation.targets.every((target) =>
+          tags.some((tag) => tag.order === target.order && tag.productNo === target.productNo &&
+            tag.productId === target.productId && ["PENDING", "TAG_VERIFIED"].includes(tag.state)))) {
+          return { record: rec, step: "new_arrivals_preflight_targets_changed" };
+        }
+      }
       if (!held && onlyCatalogExclusions(previous) && !verifiedTagsRemain(previous, plan.slides)) {
         throw new Error("retry_excluded_plan_changed");
       }
@@ -445,7 +464,7 @@ export function createPostStore(dir) {
 
 // Server side: register, run one folder, or tick over every open record (autorun).
 // Tag writes need each record's approval plus the env gate checked in runTagJob.
-export function createProductTagService({ graph, dropbox, getCafe24Product, store, env = process.env, now = () => Date.now() }) {
+export function createProductTagService({ graph, dropbox, getCafe24Product, store, preflightStore, env = process.env, now = () => Date.now() }) {
   // Run takes the account lock before the record lock. Other mutations only need the record lock.
   const queues = new Map();
   const serial = (name, fn, accountWide = false) => {
@@ -467,9 +486,12 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       }
     }
   };
-  const run = (folderName, { approve = false, recover = false, write = true, review, approvalId } = {}) => serial(folderName, async () => {
+  const run = (folderName, options = {}) => runLocked(folderName, options);
+  const runLocked = (folderName, { approve = false, recover = false, write = true, review, approvalId } = {}, scoped = false) => serial(folderName, async () => {
     const record = await store.get(folderName);
     if (!record) return { ok: false, error: "not_registered" };
+    const att = scoped ? await newArrivalsAttestation(record) : null;
+    if (scoped && !att) return { ok: true, step: "new_arrivals_not_due" };
     if ((approve || recover) && !sameRecoveryRecord(record, review)) {
       return { ok: false, error: "recovery_review_changed" };
     }
@@ -504,9 +526,14 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     let latestRecord = record;
     try {
       const out = await runTagJob({
-        record, graph, readFeedFolder: dropbox.readFeedFolder, getCafe24Product, write: approve ? false : write, recover, recoveryTargets: review?.targets,
+        record: scoped ? { ...record, autoMapping: null, publish: { state: "SCHEDULED" } } : record,
+        graph: scoped ? limitedGraph() : graph, readFeedFolder: dropbox.readFeedFolder, getCafe24Product, write: approve ? false : write, recover, recoveryTargets: review?.targets,
+        scopedAttestation: att,
+        validateRetryWrite: scoped ? () => {
+          if (now() - Date.parse(record.slotIso) > SLOT_LATE_MS || now() < graphCooldownUntil) throw new Error("new_arrivals_write_window_closed");
+        } : undefined,
         assertRecoveryFresh: recover ? assertRecoveryFresh : undefined,
-        env, now: now(), checkpoint: (rec) => store.put(rec),
+        env: scoped ? { ...env, INSTAGRAM_PRODUCT_TAG_WRITES: "on", INSTAGRAM_PRODUCT_TAG_AUTO_APPROVE: "on" } : env, now: now(), checkpoint: (rec) => store.put(rec),
         checkMediaOwner: checkMediaOwnerFor(folderName)
       });
       latestRecord = out.record;
@@ -616,8 +643,85 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       return fail(error, {}, error.partialRecord ?? writtenRecord);
     }
   }, true);
+  let graphCooldownUntil = 0;
+  const limitedGraph = () => {
+    const catalogReads = new Map();
+    const request = async (method, args) => {
+      if (now() < graphCooldownUntil) throw Object.assign(new Error("graph_rate_limited"), { status: 429, requestDispatched: false });
+      try { return await graph[method](...args); }
+      catch (error) {
+        if (isRateLimited(error)) {
+          const cooldown = Number.isFinite(error.retryAfterMs) ? Math.max(10 * 60e3, error.retryAfterMs) : 10 * 60e3;
+          graphCooldownUntil = Math.max(graphCooldownUntil, now() + cooldown);
+        }
+        throw error;
+      }
+    };
+    return {
+      get: (path, params) => {
+        // Media ownership, feed and product-tag reads must always be fresh.
+        const catalogPath = path.endsWith("/catalog_product_search") || path.endsWith("/products") || params?.fields === "product_group{id,retailer_id}";
+        if (!catalogPath) return request("get", [path, params]);
+        const key = JSON.stringify([path, params]);
+        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params]));
+        return catalogReads.get(key);
+      },
+      post: (...args) => request("post", args)
+    };
+  };
+  const preflightCheck = async ({ proposal, manifest, attest = false, schedule } = {}) => {
+    const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now() });
+    if (!attest) return check();
+    if (!NEW_ARRIVALS_RE.test(String(proposal?.folderName))) return { ok: false, problems: ["attestation_folder_invalid"], items: [] };
+    return serial(proposal.folderName, async () => {
+      const slot = Date.parse(schedule?.slotIso);
+      if (!preflightStore || !Number.isFinite(slot) || slot <= now() ||
+          !/^[a-f0-9]{64}$/.test(schedule?.captionSha256 ?? "")) {
+        return { ok: false, problems: ["attestation_schedule_invalid"], items: [] };
+      }
+      const checkedAt = new Date(now()).toISOString();
+      const binding = { folderName: proposal.folderName, checkedAt, slotIso: new Date(slot).toISOString(),
+        captionSha256: schedule.captionSha256, proposalSha256: proposalSha(proposal), manifestSha256: manifestSha(manifest) };
+      // Revoke first so an interrupted or malformed re-check cannot retain a passing attestation.
+      await preflightStore.put({ ...binding, ok: false });
+      const out = await check();
+      if (out.ok && now() < slot && now() >= graphCooldownUntil) {
+        const targets = out.items.map(({ order, productNo, metaProductId }) => ({ order, productNo, productId: metaProductId }));
+        await preflightStore.put({ ...binding, ok: true, targets });
+        out.attested = true;
+      }
+      return out;
+    }, true);
+  };
+
+  const newArrivalsAttestation = async (record) => {
+    if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO !== "on" || now() < graphCooldownUntil ||
+        !NEW_ARRIVALS_RE.test(record?.folderName) || !record.mappingProposal ||
+        isTagJobDone(record) || isTagJobHeld(record) || (record.tags?.writeRuns || 0) > 0) return null;
+    const slot = Date.parse(record.slotIso), elapsed = now() - slot;
+    if (!(elapsed >= NEW_ARRIVALS_DELAY_MS && elapsed <= SLOT_LATE_MS)) return null;
+    if (record.publish?.state === "MISMATCH" && record.publish.reason !== "published_before_slot") return null;
+    const last = Math.max(Date.parse(record.tags?.checkedAt) || 0, Date.parse(record.publish?.checkedAt) || 0);
+    if (now() - last < (elapsed > 3600e3 ? 10 : 1) * 60e3) return null;
+    const att = await preflightStore?.get(record.folderName);
+    return att?.ok === true && list(att.targets).length === record.mappingProposal.mappings.length && list(att.targets).length > 0 && att.slotIso === record.slotIso && att.captionSha256 === record.captionSha256 &&
+      att.proposalSha256 === proposalSha(record.mappingProposal) && Date.parse(att.checkedAt) < slot ? att : null;
+  };
+  const newArrivalsTick = async () => {
+    const out = [];
+    if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO !== "on" || now() < graphCooldownUntil) return out;
+    for (const name of await store.list()) {
+      if (!NEW_ARRIVALS_RE.test(name)) continue;
+      const result = await runLocked(name, {}, true);
+      if (result.step !== "new_arrivals_not_due") out.push({ folderName: name, ...result });
+      if (now() < graphCooldownUntil) break;
+    }
+    return out;
+  };
   return {
     retryExcluded,
+    preflight: preflightCheck,
+    newArrivalsTick,
     register(input) {
       const made = newPostRecord(input);
       if (!made.ok) return Promise.resolve(made);
@@ -677,7 +781,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       for (const name of await store.list()) {
         const r = await store.get(name);
         // Skip finished posts, posts not due yet, and posts still missing two days after their slot.
-        if (!r || isTagJobDone(r) || isTagJobHeld(r) || Date.parse(r.slotIso) > now()) continue;
+        if (!r || /^NEW-ARRIVALS-/i.test(r.folderName) || isTagJobDone(r) || isTagJobHeld(r) || Date.parse(r.slotIso) > now()) continue;
         if (r.publish?.state === "NOT_FOUND" && now() - Date.parse(r.slotIso) > 48 * 3600e3) continue;
         out.push({ folderName: name, ...(await run(name)) });
       }

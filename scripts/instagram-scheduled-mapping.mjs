@@ -1,6 +1,6 @@
 // Reuse findings prepared during Claude scheduling. No image model or paid API is involved.
 import {buildAutoMapping} from './instagram-product-tag-automap.mjs';
-import {checkTagCandidate,SAMPLAS_META} from './instagram-product-tags.mjs';
+import {checkTagCandidate,MAX_TAGS_PER_POST,MAX_TAGS_PER_SLIDE,preflight,SAMPLAS_META} from './instagram-product-tags.mjs';
 
 export function validateScheduledProposal(p,folderName,slideCount) {
   const problems=[];
@@ -45,4 +45,62 @@ export async function buildScheduledMapping({proposal,manifest,graph,getCafe24Pr
   }
   out.mapping.source={...out.mapping.source,kind:'claude-scheduled-proposal',state:'AWAITING_HUMAN_APPROVAL',validatedAt:new Date().toISOString()};
   return out.mapping;
+}
+
+// NEW ARRIVALS pre-schedule check: the same buildScheduledMapping (and checkTagCandidate) the tag runner uses after
+// publishing, GET requests only. Every mapping with a product is a required tag; GRID cover entries (noTag) are not.
+// Each mapping is checked on its own so one failed read marks that product CHECK_FAILED, never sold out or ready.
+const SOLD_OUT=['cafe24_not_selling_or_hidden','meta_out_of_stock','cafe24_option_out_of_stock'];
+const CATALOG_MISSING=['meta_product_not_found','meta_product_id_not_in_group','not_in_ig_search','ambiguous_search_group','cafe24_option_not_found','meta_product_id_required','meta_in_stock_option_missing'];
+const MAPPING_REQUIRED=['position_required','brand_mismatch','color_not_in_product','color_unconfirmed','visual_ambiguous_candidates','invalid_coordinates','option_identifier_required','duplicate_product_on_slide','no_catalog_match'];
+export function preflightStatus(reasons) {
+  const has=(set)=>reasons.some(r=>set.includes(r));
+  if(!reasons.length)return 'READY';
+  if(reasons.some(r=>![...SOLD_OUT,...CATALOG_MISSING,...MAPPING_REQUIRED].includes(r) && !r.startsWith('group_review_status:')))return 'CHECK_FAILED';
+  if(has(SOLD_OUT))return 'SOLD_OUT';
+  if(has(CATALOG_MISSING))return 'CATALOG_MISSING';
+  if(reasons.some(r=>r.startsWith('group_review_status:')))return 'APPROVAL_REQUIRED';
+  return 'MAPPING_REQUIRED';
+}
+
+export async function preflightProposal({proposal,manifest,graph,getCafe24Product,now=Date.now(),expected=SAMPLAS_META}) {
+  const mappings=(Array.isArray(proposal?.mappings)?proposal.mappings:[]).filter(m=>!m?.noTag);
+  const clean={...proposal,mappings};
+  const problems=validateScheduledProposal(clean,manifest?.folderName,manifest?.items?.length);
+  const covered=new Set(mappings.map(m=>m?.slideIndex));
+  if (!Array.isArray(manifest?.items) || manifest.items.length < 1 || manifest.items.length > 20 ||
+      manifest.items.some((item,i)=>item?.order!==i+1 || (!covered.has(i+1) && !(i===0 && item.id==='na-grid-cover')))) {
+    problems.push('required_slide_missing');
+  }
+  const keys=mappings.map(m=>JSON.stringify([m?.slideIndex,m?.productNo]));
+  if(new Set(keys).size!==keys.length)problems.push('duplicate_product_on_slide');
+  if(mappings.length>MAX_TAGS_PER_POST || [...covered].some(order=>mappings.filter(m=>m?.slideIndex===order).length>MAX_TAGS_PER_SLIDE))problems.push('tag_limit');
+  if(problems.length)return {ok:false,problems,items:[]};
+  let account;
+  try {account=await preflight(graph,expected);} catch {account={ok:false,problems:['account_check_failed']};}
+  const views=new Map();
+  const cafe24=async(no)=>{if(!views.has(no))views.set(no,await getCafe24Product(no).catch(()=>null));return views.get(no);};
+  const items=[];
+  for(const m of mappings) {
+    const base={order:m.slideIndex,productNo:m.productNo??null,brand:m.brand??null};
+    if(!Number.isInteger(m.productNo)){items.push({...base,status:'MAPPING_REQUIRED',reasons:['product_required']});continue;}
+    let reasons;let tag=null;
+    try {
+      const out=await buildScheduledMapping({proposal:{...clean,mappings:[m]},manifest,graph,getCafe24Product:cafe24,now,expected});
+      const slide=out.slides.find(s=>s.order===m.slideIndex);
+      tag=slide?.tags.find(t=>t.productNo===m.productNo)??null;
+      reasons=tag?String(tag.reason||'').split(',').filter(Boolean):(slide?.review||[]).map(r=>r.reason);
+      if(!tag && !reasons.length)reasons=['not_planned'];
+      if(m.reviewRequired)reasons=['position_required',...reasons.filter(r=>r!=='visual_low_confidence')];
+      const view=await cafe24(m.productNo);
+      if(!view)reasons=['cafe24_lookup_failed'];
+      // Cafe24 has stock but Meta has no in-stock row for it: a catalog gap, not a sold-out product.
+      else if(reasons.includes('no_in_stock_option'))reasons=reasons.map(r=>r!=='no_in_stock_option'?r:view.options.some(o=>o.available===true)?'meta_in_stock_option_missing':'cafe24_option_out_of_stock');
+      if(tag?.status==='PROPOSED' && !tag.approval)reasons.push('approval_unverified');
+    } catch {reasons=['candidate_check_failed'];}
+    items.push({...base,status:preflightStatus(reasons),reasons,metaProductId:tag?.metaProductId??null});
+  }
+  const blocked=items.filter(i=>i.status!=='READY');
+  return {ok:account.ok && items.length>0 && !blocked.length,account,required:items.length,ready:items.length-blocked.length,items,
+    ...(items.length?{}:{problems:['no_required_tags']})};
 }

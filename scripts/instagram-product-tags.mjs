@@ -76,6 +76,10 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
         message: `Graph request rejected [${method} ${path} ${response.status}/${result.code ?? "-"}]`
       } });
       if (tagPost) e.response = result;
+      if (response.status === 429) {
+        const retryAfter = response.headers?.get?.("retry-after");
+        if (retryAfter) e.retryAfterMs = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+      }
       onResult(e, token);
       throw e;
     }

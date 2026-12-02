@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGraphClient, GraphError, SAMPLAS_META, toTagCafe24View } from "../scripts/instagram-product-tags.mjs";
 import { captionSha256, createFeedDropbox, createPostStore, createProductTagService, findPublishedMedia, MAX_WRITE_RUNS, newPostRecord, runTagJob } from "../scripts/instagram-product-tag-runner.mjs";
+import { preflightProposal } from "../scripts/instagram-scheduled-mapping.mjs";
 
 const IG = SAMPLAS_META.igUserId;
 const CATALOG = SAMPLAS_META.catalogId;
@@ -954,4 +955,201 @@ test("retry safety: all six existing hold identifiers remain excluded from retry
   await f.service.tick();
   for (const hold of holds) assert.deepEqual(await f.store.get(hold.folderName), hold);
   assert.deepEqual(f.state.posts.map((post) => post.tags), [["P101"]]);
+});
+
+// NEW ARRIVALS: pre-schedule check (GET only) and the scoped automatic tagger.
+const NA = "NEW-ARRIVALS-20261028";
+const naManifest = { folderName: NA, items: [{ order: 1, id: "na-grid-cover", savedAsset: "assets/01.jpg" }, { order: 2, savedAsset: "assets/02.jpg" }, { order: 3, savedAsset: "assets/03.jpg" }] };
+const naProposal = (over = {}) => ({ schemaVersion: 1, folderName: NA, brand: "NEW ARRIVALS", preparedBy: "ASSET PICKER NEW ARRIVALS (site product_no)", mappings: [
+  { slideIndex: 1, savedAsset: "assets/01.jpg", noTag: true, reviewRequired: false, evidence: "GRID cover: no product tag" },
+  { slideIndex: 2, savedAsset: "assets/02.jpg", productNo: 101, brand: "TAEGLOBAL", x: 0.5, y: 0.5, confidence: 0.95, reviewRequired: false, evidence: "site product shot" },
+  { slideIndex: 3, savedAsset: "assets/03.jpg", productNo: 102, brand: "TAEGLOBAL", x: 0.4, y: 0.6, confidence: 0.95, reviewRequired: false, evidence: "site product shot" }], ...over });
+const naGraph = (over = {}) => {
+  const fake = fakeGraph({ feed: [{ id: "m1", caption: CAPTION, timestamp: "2026-10-28T11:00:05+0000", media_type: "CAROUSEL_ALBUM", children: { data: [{ id: "c1" }, { id: "c2" }, { id: "c3" }] } }] });
+  fake.state.tags.c3 = [];
+  const get = fake.graph.get.bind(fake.graph);
+  fake.graph.get = async (path, params = {}) => {
+    if (path === "m1/children") return { data: ["c1", "c2", "c3"].map((id) => ({ id, media_type: "IMAGE" })) };
+    if (over.get) { const hit = await over.get(path, params); if (hit !== undefined) return hit; }
+    return get(path, params);
+  };
+  return fake;
+};
+const naService = async ({ graph, env = {}, getCafe24Product = cafe24, clock }) => {
+  const dir = await mkdtemp(join(tmpdir(), "na-auto-"));
+  return createProductTagService({ graph, dropbox: { readFeedFolder: async () => ({ location: "READY", path: `/F/READY/${NA}`, manifest: naManifest, mapping: null }) },
+    getCafe24Product, env, now: clock, store: createPostStore(join(dir, "posts")), preflightStore: createPostStore(join(dir, "preflight")) });
+};
+const naInput = (p = naProposal()) => ({ folderName: NA, slotIso: SLOT, caption: CAPTION, slideCount: 3, mappingProposal: { ...p, mappings: p.mappings.filter((m) => !m.noTag) } });
+
+const attestNA = (service, proposal = naProposal(), manifest = naManifest) => service.preflight({
+  proposal: naInput(proposal).mappingProposal, manifest, attest: true,
+  schedule: { slotIso: SLOT, captionSha256: captionSha256(CAPTION) }
+});
+
+test("NEW ARRIVALS preflight: GRID excluded, one status per required tag, failed reads never READY or SOLD OUT", async () => {
+  const check = async (over = {}, getCafe24Product = cafe24, proposal = naProposal()) => {
+    const { graph } = naGraph(over);
+    return preflightProposal({ proposal, manifest: naManifest, graph, getCafe24Product, now: AFTER });
+  };
+  const ok = await check();
+  assert.deepEqual([ok.ok, ok.required, ok.ready, ok.items.map((i) => [i.order, i.productNo, i.status])], [true, 2, 2, [[2, 101, "READY"], [3, 102, "READY"]]]);
+  const status = async (...a) => (await check(...a)).items.map((i) => `${i.status}:${i.reasons.join("+")}`);
+  // Cafe24 not selling.
+  assert.deepEqual(await status({}, async (no) => ({ ...(await cafe24(no)), selling: no === 102 ? "F" : "T" })), ["READY:", "SOLD_OUT:cafe24_not_selling_or_hidden"]);
+  // Every option sold out in Cafe24.
+  assert.deepEqual((await status({}, async (no) => toTagCafe24View({ product_no: no, selling: "T", display: "T" }, [variant("BK", no === 102 ? 0 : 2)])))[1], "SOLD_OUT:cafe24_option_out_of_stock");
+  // Product group missing from the Meta catalog / not approved for Instagram shopping.
+  assert.deepEqual((await status({ get: async (path, p) => (path.endsWith("/catalog_product_search") && p.q === "102" ? { data: [] } : undefined) }))[1], "CATALOG_MISSING:meta_product_not_found");
+  assert.deepEqual((await status({ get: async (path, p) => (path.endsWith("/catalog_product_search") && p.q === "102" ? { data: [{ product_id: "P102", retailer_id: "102.X", review_status: "pending", product_variants: [{ product_id: "P102" }] }] } : undefined) }))[1], "APPROVAL_REQUIRED:group_review_status:pending");
+  // Cafe24 has stock, Meta row out of stock: a catalog gap, not a sold-out product.
+  assert.deepEqual((await status({ get: async (path) => (path === "G102/products" ? { data: [{ id: "P102", retailer_id: "102.BK", name: "[TAEGLOBAL] item 102", availability: "out of stock" }] } : undefined) }))[1], "CATALOG_MISSING:meta_in_stock_option_missing");
+  // Failed reads: Graph error on one product, Cafe24 error on another.
+  assert.match((await status({ get: async (path, p) => { if (path.endsWith("/catalog_product_search") && p.q === "102") throw new Error("graph down"); } }))[1], /^CHECK_FAILED:/);
+  assert.deepEqual((await status({}, async (no) => { if (no === 102) throw new Error("cafe24 down"); return cafe24(no); }))[1], "CHECK_FAILED:cafe24_lookup_failed");
+  // No tag position: mapping required.
+  const p = naProposal(); p.mappings[2] = { ...p.mappings[2], reviewRequired: true }; delete p.mappings[2].x; delete p.mappings[2].y;
+  assert.equal((await check({}, cafe24, p)).items[1].status, "MAPPING_REQUIRED");
+  // Account not eligible for shopping tags: nothing passes.
+  assert.equal((await check({ get: async (path) => (path === IG ? { id: IG, username: "samplaskr", shopping_product_tag_eligibility: false } : undefined) })).ok, false);
+});
+
+test("NEW ARRIVALS auto tags: off by default; attested proposal only; slot + 5 min; first write only; global WRITES stays off", async () => {
+  let t = Date.parse(SLOT) + 4 * 60e3;
+  const { graph, state } = naGraph();
+  const env = { INSTAGRAM_PRODUCT_TAG_WRITES: "off", INSTAGRAM_PRODUCT_TAG_AUTO_APPROVE: "off" };
+  // Switch off: nothing runs even when everything else qualifies.
+  const off = await naService({ graph, env, clock: () => t });
+  t = Date.parse(SLOT) - 3600e3;
+  assert.equal((await attestNA(off)).attested, true);
+  await off.register(naInput());
+  t = Date.parse(SLOT) + 6 * 60e3;
+  assert.deepEqual(await off.newArrivalsTick(), []);
+  // Switch on, but no attestation (or a different proposal): not a target.
+  const onEnv = { ...env, INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO: "on" };
+  const bare = await naService({ graph, env: onEnv, clock: () => t });
+  await bare.register(naInput());
+  assert.deepEqual(await bare.newArrivalsTick(), []);
+  const changed = naProposal(); changed.mappings[1].x = 0.3;
+  t = Date.parse(SLOT) - 3600e3;
+  await attestNA(bare, changed);
+  t = Date.parse(SLOT) + 6 * 60e3;
+  assert.deepEqual(await bare.newArrivalsTick(), []);
+  assert.equal(state.posts.length, 0);
+  // Attested and registered: waits until slot + 5 min, then tags once.
+  const svc = await naService({ graph, env: onEnv, clock: () => t });
+  t = Date.parse(SLOT) - 3600e3;
+  await attestNA(svc);
+  await svc.register(naInput());
+  t = Date.parse(SLOT) + 4 * 60e3;
+  assert.deepEqual(await svc.newArrivalsTick(), []);
+  t = Date.parse(SLOT) + 5 * 60e3;
+  const [run] = await svc.newArrivalsTick();
+  assert.deepEqual([run.ok, run.record.publish.mediaId, run.record.tags.state, run.record.tags.writeRuns, run.record.autoApproval.approved], [true, "m1", "TAG_VERIFIED", 1, 2]);
+  assert.deepEqual(state.posts.map((p) => [p.child, p.tags]), [["c2", ["P101"]], ["c3", ["P102"]]]);
+  t += 60e3;
+  assert.deepEqual(await svc.newArrivalsTick(), []);
+  assert.equal(state.posts.length, 2);
+});
+
+test("NEW ARRIVALS auto tags: uncertain POST and partial results are never resent; failed attestation is not stored", async () => {
+  let t = Date.parse(SLOT) - 3600e3;
+  const failing = naGraph();
+  const env = { INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO: "on" };
+  // A product that is not taggable before scheduling gets no attestation.
+  const sold = await naService({ graph: failing.graph, env, clock: () => t, getCafe24Product: async (no) => ({ ...(await cafe24(no)), selling: no === 102 ? "F" : "T" }) });
+  const refused = await attestNA(sold);
+  assert.deepEqual([refused.ok, refused.attested], [false, undefined]);
+  await sold.register(naInput());
+  t = Date.parse(SLOT) + 6 * 60e3;
+  assert.deepEqual(await sold.newArrivalsTick(), []);
+  // A pass followed by a failed re-check before the slot: the failure replaces the pass.
+  const flip = naGraph(); let selling = "T";
+  const again = await naService({ graph: flip.graph, env, clock: () => t, getCafe24Product: async (no) => ({ ...(await cafe24(no)), selling }) });
+  t = Date.parse(SLOT) - 3600e3;
+  assert.equal((await attestNA(again)).attested, true);
+  selling = "F";
+  assert.equal((await attestNA(again)).ok, false);
+  await again.register(naInput());
+  t = Date.parse(SLOT) + 6 * 60e3;
+  assert.deepEqual(await again.newArrivalsTick(), []);
+  assert.equal(flip.state.posts.length, 0);
+  // Timeout on the first POST: outcome unknown, held, never sent again by the auto tagger.
+  t = Date.parse(SLOT) - 3600e3;
+  const { graph, state } = naGraph();
+  const post = graph.post.bind(graph);
+  let first = true;
+  graph.post = async (path, params) => { if (first) { first = false; state.posts.push({ child: path.split("/")[0], tags: [] }); throw Object.assign(new Error("timeout"), { name: "TimeoutError" }); } return post(path, params); };
+  const svc = await naService({ graph, env, clock: () => t });
+  await attestNA(svc);
+  await svc.register(naInput());
+  t = Date.parse(SLOT) + 5 * 60e3;
+  const [run] = await svc.newArrivalsTick();
+  assert.equal(run.record.tags.state, "POST_OUTCOME_UNKNOWN");
+  assert.equal(state.posts.length, 1);
+  for (const step of [1, 2, 70]) { t = Date.parse(SLOT) + (5 + step) * 60e3; assert.deepEqual(await svc.newArrivalsTick(), []); }
+  assert.equal(state.posts.length, 1);
+});
+
+test("NEW ARRIVALS approval binds manifest, caption and slot; overlapping ticks write once and the publish window is capped", async () => {
+  const slot = Date.parse(SLOT);
+  const env = { INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO: "on" };
+  for (const drift of ["manifest", "caption", "slot", "late", "none"]) {
+    let t = slot - 3600e3;
+    const { graph, state } = naGraph();
+    const svc = await naService({ graph, env, clock: () => t });
+    const manifest = drift === "manifest" ? { ...naManifest, revision: 2 } : naManifest;
+    assert.equal((await attestNA(svc, naProposal(), manifest)).attested, true);
+    await svc.register({ ...naInput(), ...(drift === "caption" ? { caption: "different" } : {}),
+      ...(drift === "slot" ? { slotIso: new Date(slot + 60e3).toISOString() } : {}) });
+    t = slot + (drift === "late" ? 24 * 3600e3 + 1 : 6 * 60e3);
+    await Promise.all([svc.newArrivalsTick(), svc.newArrivalsTick()]);
+    assert.deepEqual(state.posts.map(({ tags }) => tags), drift === "none" ? [["P101"], ["P102"]] : [], drift);
+  }
+});
+
+test("NEW ARRIVALS preflight rejects omitted required slides and pauses Graph after a 429", async () => {
+  let t = Date.parse(SLOT) - 3600e3, reads = 0;
+  const { graph, state } = naGraph({ get: async (path) => {
+    reads++;
+    if (path.endsWith("/catalog_product_search")) throw Object.assign(new GraphError(429, {}), { retryAfterMs: 12 * 60e3 });
+  } });
+  const svc = await naService({ graph, env: { INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO: "on" }, clock: () => t });
+  const missing = naProposal();
+  missing.mappings.pop();
+  assert.deepEqual((await attestNA(svc, missing)).problems, ["required_slide_missing"]);
+  assert.equal(reads, 0);
+  assert.equal((await attestNA(svc)).ok, false);
+  const first = reads;
+  assert.ok(first > 0);
+  t += 60e3;
+  assert.equal((await attestNA(svc)).ok, false);
+  assert.equal(reads, first);
+  t += 10 * 60e3;
+  assert.equal((await attestNA(svc)).ok, false);
+  assert.equal(reads, first);
+  t += 60e3;
+  assert.equal((await attestNA(svc)).ok, false);
+  assert.ok(reads > first);
+  assert.equal(state.posts.length, 0);
+});
+
+test("NEW ARRIVALS preflight shares identical catalog reads across slides", async () => {
+  const calls = new Map();
+  let cafe24Calls = 0;
+  const { graph, state } = naGraph({ get: async (path, params) => {
+    if (!path.endsWith("/catalog_product_search") && !path.endsWith("/products") &&
+        params.fields !== "product_group{id,retailer_id}") return;
+    const key = JSON.stringify([path, params]);
+    calls.set(key, (calls.get(key) ?? 0) + 1);
+  } });
+  const svc = await naService({ graph, clock: () => Date.parse(SLOT) - 3600e3,
+    getCafe24Product: async (no) => { cafe24Calls++; return cafe24(no); } });
+  const proposal = naProposal();
+  proposal.mappings[2].productNo = 101;
+  assert.equal((await attestNA(svc, proposal)).attested, true);
+  assert.equal(cafe24Calls, 1);
+  assert.ok(calls.size >= 2);
+  assert.ok([...calls.values()].every((count) => count === 1));
+  assert.equal(state.posts.length, 0);
 });

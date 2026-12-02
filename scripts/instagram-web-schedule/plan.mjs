@@ -77,7 +77,7 @@ export async function loadSchedulePlan(schedulePath, { read = (p) => readFile(p,
   if (problems.length) return { ok: false, problems };
   const sha = captionSha256(caption);
   return { ok: true, problems: [], plan: {
-    folderName: s.folderName, store: s.store, location: store.location, folderDir, images, slideCount: images.length, dimensions,
+    folderName: s.folderName, store: s.store, location: store.location, folderDir, manifest, images, slideCount: images.length, dimensions,
     caption, captionSha256: sha, slot, tabMarker: `SAMPLAS_SCHEDULE:${s.folderName}`,
     // SAMPLAS_IG_REGISTRATION_CONFIG for instagram-scheduling-registration-hook.mjs
     registration: { folderName: s.folderName, slotIso: slot.iso, captionSha256: sha, slideCount: images.length, dimensions, ...(mappingProposal ? { mappingProposal } : {}) }
