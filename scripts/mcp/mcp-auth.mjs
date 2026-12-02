@@ -10,6 +10,8 @@ export const READ_SCOPE = "samplas.read";
 export const COUPON_SCOPES = ["coupon:read", "coupon:read_members", "coupon:read_orders"];
 // STEP 06: member records need their own grant; coupon:read alone never lists a member tool.
 export const MEMBER_SCOPES = ["member:read", "member:read_orders"];
+// STEP 07: coupon writes. Separate from every read permission; each kind needs its own grant.
+export const COUPON_WRITE_SCOPES = ["coupon:create", "coupon:update", "coupon:issue"];
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 export const AUTH_MODES = new Set(["oauth", "none", "dev-noauth"]);
 
@@ -46,7 +48,7 @@ export function createMcpAuth({ resourceUrl, issuer, audience = resourceUrl, jwk
       return deny("invalid_token", "Token is invalid or expired");
     }
     const scopes = new Set([...String(payload.scope || "").split(" "), ...(Array.isArray(payload.permissions) ? payload.permissions : [])]);
-    if (![READ_SCOPE, COUPON_SCOPES[0], MEMBER_SCOPES[0]].some(scope => scopes.has(scope))) return deny("insufficient_scope", `Requires ${READ_SCOPE}, coupon:read or member:read`);
+    if (![READ_SCOPE, COUPON_SCOPES[0], MEMBER_SCOPES[0], ...COUPON_WRITE_SCOPES].some(scope => scopes.has(scope))) return deny("insufficient_scope", `Requires ${READ_SCOPE}, coupon:read, member:read or a coupon write permission`);
     if (!subjects.has(payload.sub)) return deny("insufficient_scope", "Account is not allowed");
     return { ok: true, subject: payload.sub, scopes: [...scopes] };
   }
@@ -55,7 +57,7 @@ export function createMcpAuth({ resourceUrl, issuer, audience = resourceUrl, jwk
     return {
       resource: resourceUrl,
       authorization_servers: [issuer],
-      scopes_supported: [READ_SCOPE, ...COUPON_SCOPES, ...MEMBER_SCOPES],
+      scopes_supported: [READ_SCOPE, ...COUPON_SCOPES, ...MEMBER_SCOPES, ...COUPON_WRITE_SCOPES],
       bearer_methods_supported: ["header"],
       resource_name: "SAMPLAS Marketing OS"
     };

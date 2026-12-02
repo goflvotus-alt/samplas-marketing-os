@@ -130,6 +130,9 @@ import { classifyProductCategory } from "./scripts/category-classification-rules
 import { resolveCrossBrandPeriodCutoff } from "./scripts/cross-brand-period-cutoff.mjs";
 import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-read-api.mjs";
 import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-read-api.mjs";
+import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } from "./scripts/coupon-write-api.mjs";
+import { claimDispatch, openStore as openCouponWriteStore } from "./scripts/coupon-write-flow.mjs";
+import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest, parseApprovers } from "./scripts/coupon-approval-page.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
@@ -138,6 +141,9 @@ const root = resolve(".");
 const outputDir = join(root, "outputs");
 const env = await loadEnv();
 const workDir = resolve(env.WORK_DIR || join(root, "work"));
+// STEP 07 coupon write flow store (SQLite) on the persistent work disk; shared by the MCP flow and the write gateway.
+const couponWriteDb = resolve(env.COUPON_WRITE_DB || join(workDir, "coupon-director", "coupon-write.sqlite"));
+let couponWriteStore = null;
 const cafe24TokenStoreDir = resolve(env.CAFE24_TOKEN_STORE_DIR || join(workDir, "secrets"));
 const cafe24TokenStoreFile = join(cafe24TokenStoreDir, "cafe24-token-store.json");
 // Meta catalog resync uses a completely separate Cafe24 OAuth app/token.
@@ -164,7 +170,7 @@ const isMainModule = process.argv[1] && resolve(process.argv[1]) === fileURLToPa
 const mcpEnabled = env.MCP_ENABLED === "on";
 let mcpRoutePromise = null;
 function loadMcpRoute() {
-  mcpRoutePromise ||= import("./scripts/mcp/mcp-route.mjs").then((m) => m.createMcpRoute(m.mcpConfigFromEnv(env, port)));
+  mcpRoutePromise ||= import("./scripts/mcp/mcp-route.mjs").then((m) => m.createMcpRoute({ ...m.mcpConfigFromEnv(env, port), couponWriteDb }));
   return mcpRoutePromise;
 }
 const operatorSessions = new Set();
@@ -259,6 +265,19 @@ const server = isMainModule ? createServer(async (req, res) => {
     // COUPON DIRECTOR read-only routes: own credential, never the generic /api ones (member IDs and orders).
     if (url.pathname.startsWith(COUPON_READ_PREFIX)) return handleCouponReadRequest(req, res, url, { credential: env.COUPON_READ_BASIC_AUTH, otherCredentials: [env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // STEP 06 member reads: separate credential; the coupon, internal and operator credentials never open it.
+    // STEP 07 coupon writes: own credential, COUPON_WRITES=on kill switch, reservation claim before the one Cafe24 call.
+    if (url.pathname.startsWith(COUPON_WRITE_PREFIX)) return handleCouponWriteRequest(req, res, url, {
+      credential: env.COUPON_WRITE_BASIC_AUTH,
+      otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.MEMBER_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH],
+      enabled: env.COUPON_WRITES === "on" && !env.CAFE24_PROXY_BASE_URL,
+      claim: (key, hash) => claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash),
+      cafe24Write: cafe24CouponWrite });
+    // STEP 07-C approval page: personal COUPON_APPROVERS entries only (password hashes). Loopback, the shared operator
+    // credential, every automation and gateway credential and the MCP bearer never approve.
+    if (url.pathname.startsWith(COUPON_APPROVAL_PREFIX)) return handleCouponApprovalRequest(req, res, url, {
+      approvers: parseApprovers(env.COUPON_APPROVERS, [env.SAMPLAS_OPERATOR_BASIC_AUTH, env.COUPON_WRITE_BASIC_AUTH, env.COUPON_READ_BASIC_AUTH,
+        env.MEMBER_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.INSTAGRAM_TAG_REGISTRATION_BASIC_AUTH, env.INSTAGRAM_PUBLISH_STATUS_BASIC_AUTH]),
+      store: () => (couponWriteStore ||= openCouponWriteStore(couponWriteDb)) });
     if (url.pathname.startsWith(MEMBER_READ_PREFIX)) return handleMemberReadRequest(req, res, url, { credential: env.MEMBER_READ_BASIC_AUTH, otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // Default deny for every /api/ route (2026-10-07): business data is private. Every /api request needs a
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.
@@ -3657,6 +3676,21 @@ async function fetchCafe24CategoryList() {
 
 // COUPON DIRECTOR: direct Cafe24 GET through the existing token/refresh path (cafe24FetchJson). Proxy-mode
 // instances hold no token, so they refuse instead of reporting an empty result.
+// STEP 07: one Cafe24 write, no retry (cafe24FetchJson retries 429 and is GET-only by design). A network error or
+// timeout throws so the gateway reports "uncertain"; any HTTP answer is returned as { status, body }.
+async function cafe24CouponWrite(method, path, body) {
+  await ensureCafe24AccessToken();
+  const url = `https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin${path}`;
+  // STEP 07-C: only this write path pins the docs version it was built from (COUPON_WRITE_API_VERSION, default 2026-06-01);
+  // the global CAFE24_API_VERSION used by orders, products and analytics is unchanged.
+  const headers = { ...cafe24OrdersHeaders(url), "X-Cafe24-Api-Version": couponWriteApiVersion(env) };
+  const response = await fetch(url, { method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
+  const text = await response.text();
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = { message: text.slice(0, 200) }; }
+  return { status: response.status, body: parsed };
+}
+
 async function cafe24CouponGet(path, params = {}) {
   if (env.CAFE24_PROXY_BASE_URL || !env.CAFE24_MALL_ID) throw Object.assign(new Error("Coupon reads run on the token-holding instance only"), { status: 503 });
   const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin${path}`);

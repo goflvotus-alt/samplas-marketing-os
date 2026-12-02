@@ -15,7 +15,7 @@ const paging = {
 };
 
 // Response projections: only fields the coupon reports need. No names, e-mail, phone, address or bank data.
-const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_date", "expiration_date",
+export const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_date", "expiration_date",
   "used_coupon", "used_date", "related_order_id"];
 const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "benefit_type", "benefit_text",
   "benefit_percentage", "benefit_price", "issue_type", "issue_sub_type", "available_period_type",
@@ -23,7 +23,12 @@ const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "ben
   "issue_max_count_by_user", "issued_count", "deleted", "is_stopped_issued_coupon", "created_date",
   // Issuance state as Cafe24 sends it. is_stopped_issued_coupon did not match the admin "발급중지" state
   // (live check 2026-12-02), so the admin state is read from these raw fields once verified.
-  "issue_status", "pause_begin_datetime", "pause_end_datetime", "issue_reserved", "issue_reserved_date"];
+  "issue_status", "pause_begin_datetime", "pause_end_datetime", "issue_reserved", "issue_reserved_date",
+  // STEP 07-C: conditions shown on the approval page and compared after a create (documented GET /coupons response fields).
+  "benefit_percentage_max_price", "benefit_percentage_round_unit", "available_price_type", "available_order_price_type",
+  "available_min_price", "available_scope", "available_product", "available_product_list", "available_category",
+  "available_category_list", "issue_member_group_no", "issue_member_group_name", "issue_limit", "same_user_reissue",
+  "available_coupon_count_by_order", "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login"];
 export const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
   "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount",
   // Cafe24 names the order-time member group differently per endpoint: list /orders uses
@@ -39,9 +44,12 @@ export const pick = (row, fields) => Object.fromEntries(fields.filter(field => r
 export const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
 
 const routes = [
-  { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)) },
+  // start_date/end_date (created-date search, docs 2026-06-01) let STEP 07 find a coupon whose create response was lost.
+  { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)),
+    start_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value), end_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value) },
     path: () => "/coupons", key: "coupons", project: body => pickAll(body.coupons, couponFields) },
-  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: paging,
+  // member_id is a documented issue-ledger filter (docs 2026-06-01); STEP 07 uses it for the duplicate check.
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value) },
     path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
     path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },

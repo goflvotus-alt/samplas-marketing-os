@@ -39,7 +39,7 @@ export function assertSafeUpstreamRequest(method, path) {
   if (!ALLOWED_UPSTREAM_PATHS.has(path)) throw new ToolError("VALIDATION_FAILED", `Upstream path not allowed: ${String(path).slice(0, 80)}`);
 }
 
-export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '', memberCredential = '' }) {
+export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '', memberCredential = '', writeCredential = '' }) {
   async function getJson(path, params = {}) {
     assertSafeUpstreamRequest("GET", path);
     const url = new URL(path, baseUrl);
@@ -105,7 +105,7 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential =
       /^\/api\/coupon-director\/orders\/\d{8}-\d{7}$/.test(path);
     if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon upstream path");
     try {
-      return await gatedGet("Coupon", path, params, couponCredential, ["shop_no", "limit", "offset", "order_id", "embed"]);
+      return await gatedGet("Coupon", path, params, couponCredential, ["shop_no", "limit", "offset", "order_id", "embed", "member_id", "coupon_no", "start_date", "end_date"]);
     } catch (error) {
       // Coupon callers predate the 404/429 codes: keep their original UPSTREAM_UNAVAILABLE contract.
       if (error.code === "NOT_FOUND" || error.code === "RATE_LIMITED") error.code = "UPSTREAM_UNAVAILABLE";
@@ -115,11 +115,34 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential =
 
   async function getMemberJson(path, params = {}) {
     const fixedPath = ["/api/member-director/customers", "/api/member-director/customergroups", "/api/member-director/orders"].includes(path) ||
-      /^\/api\/member-director\/customers\/[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}\/coupons$/.test(path);
+      /^\/api\/member-director\/customers\/[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}\/coupons$/.test(path) ||
+      /^\/api\/member-director\/coupons\/\d{1,30}\/issues$/.test(path);
     if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed member upstream path");
     return gatedGet("Member", path, params, memberCredential, ["shop_no", "member_id", "limit", "offset", "start_date", "end_date"]);
   }
-  return { getJson, getCouponJson, getMemberJson };
+  // STEP 07: one write through the dedicated write gateway. Never retried here. Returns the gateway outcome
+  // (submitted / rejected / uncertain); a network error or timeout is "uncertain", never "failed".
+  async function sendCouponWrite(method, path, body, actionKey) {
+    const fixed = (method === "POST" && (path === "/api/coupon-writer/coupons" || /^\/api\/coupon-writer\/coupons\/\d{1,30}\/issues$/.test(path))) ||
+      (method === "PUT" && /^\/api\/coupon-writer\/coupons\/\d{1,30}$/.test(path));
+    if (!fixed) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon write path");
+    if (typeof writeCredential !== "string" || !/^[^:]+:.{16,}$/.test(writeCredential)) throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon write credential is not configured");
+    let response;
+    try {
+      response = await fetch(new URL(path, baseUrl), { method, redirect: "manual", signal: AbortSignal.timeout(Math.max(timeoutMs, 30_000)),
+        headers: { Accept: "application/json", "Content-Type": "application/json", "x-coupon-action-key": actionKey,
+          Authorization: "Basic " + Buffer.from(writeCredential).toString("base64") }, body: JSON.stringify(body) });
+    } catch {
+      return { outcome: "uncertain", httpStatus: null, error: "write gateway unreachable or timed out" };
+    }
+    let parsed = null;
+    try { parsed = await response.json(); } catch { /* non-JSON */ }
+    if (parsed && ["submitted", "rejected", "uncertain"].includes(parsed.outcome)) return parsed;
+    // The gateway refuses before calling Cafe24 with 400/401/405/409/503: nothing was sent.
+    if ([400, 401, 405, 409, 503].includes(response.status)) return { outcome: "rejected", httpStatus: response.status, error: parsed?.error ?? "write gateway refused" };
+    return { outcome: "uncertain", httpStatus: response.status, error: "unexpected write gateway response" };
+  }
+  return { getJson, getCouponJson, getMemberJson, sendCouponWrite };
 }
 
 // meta.completeness: COMPLETE | PARTIAL | UNAVAILABLE | UNKNOWN (no coverage info upstream).

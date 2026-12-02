@@ -4,6 +4,7 @@
 import { CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
 import { COUPON_TOOLS } from "./coupon-tools.mjs";
 import { MEMBER_TOOLS } from "./member-tools.mjs";
+import { COUPON_WRITE_TOOLS } from "./coupon-write-tools.mjs";
 
 // Input schemas are plain JSON Schema (served as-is in tools/list) and validated by
 // validateArgs() below, which supports exactly the keywords used here. No runtime schema library.
@@ -16,6 +17,14 @@ const store = oneOf(["APGUJEONG", "VAIL"], { description: "Offline store filter;
 const period = { since: date("Start date YYYY-MM-DD (KST)"), until: date("End date YYYY-MM-DD inclusive (KST)") };
 
 function checkValue(rule, value) {
+  // STEP 07 write tools: arrays (memberIds) and free objects (coupon spec, validated again by the write flow).
+  if (rule.type === "array") {
+    if (!Array.isArray(value)) return "must be an array";
+    if (value.length < (rule.minItems ?? 0) || value.length > (rule.maxItems ?? Infinity)) return `must have ${rule.minItems ?? 0}-${rule.maxItems} items`;
+    for (const item of value) { const problem = checkValue(rule.items, item); if (problem) return `item ${problem}`; }
+    return null;
+  }
+  if (rule.type === "object") return value && typeof value === "object" && !Array.isArray(value) ? null : "must be an object";
   if (rule.type === "integer") {
     if (!Number.isInteger(value)) return "must be an integer";
     if (value < rule.minimum) return `must be >= ${rule.minimum}`;
@@ -48,7 +57,7 @@ export function validateArgs(schema, args) {
     }
     const problem = checkValue(rule, input[key]);
     if (problem) errors.push(`${key}: ${problem}`);
-    else value[key] = typeof input[key] === "string" ? input[key].trim() : input[key];
+    else value[key] = typeof input[key] === "string" && rule.type !== "array" ? input[key].trim() : input[key];
   }
   return errors.length ? { error: errors.join("; ") } : { value };
 }
@@ -492,7 +501,8 @@ export const READ_TOOLS = [
   },
   ...CRM_TOOLS,
   ...COUPON_TOOLS,
-  ...MEMBER_TOOLS
+  ...MEMBER_TOOLS,
+  ...COUPON_WRITE_TOOLS
 ];
 
 async function foreignPeriod(up, since, until, storeCode) {
@@ -544,13 +554,13 @@ function redact(value) {
 }
 
 // Validates arguments, runs the tool and returns either an envelope or a ToolError JSON.
-export async function runReadTool(name, args, up) {
+export async function runReadTool(name, args, up, ctx = {}) {
   const tool = READ_TOOLS.find((t) => t.name === name);
   if (!tool) return new ToolError("NOT_FOUND", `Unknown tool: ${name}`).toJSON();
   const parsed = validateArgs(tool.input, args);
   if (parsed.error) return new ToolError("VALIDATION_FAILED", parsed.error.slice(0, 300)).toJSON();
   try {
-    return capPayload(redact(await tool.run(parsed.value, up)), MAX_TOOL_RESULT_BYTES);
+    return capPayload(redact(await tool.run(parsed.value, up, ctx)), MAX_TOOL_RESULT_BYTES);
   } catch (error) {
     if (error instanceof ToolError) return error.toJSON();
     return new ToolError("UPSTREAM_UNAVAILABLE", "Unexpected gateway error", { retryable: true }).toJSON();

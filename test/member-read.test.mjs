@@ -54,7 +54,8 @@ test("gateway: exact single member ID, bounded order window, unknown paths and p
   }
   for (const path of ["/api/member-director/customersprivacy?member_id=alice", "/api/member-director/customers/alice",
     "/api/member-director/customers/alice/memos"]) assert.equal((await call(path)).status, 404, path);
-  assert.equal((await call("/api/member-director/orders?start_date=2026-09-01&end_date=2026-12-01&member_id=alice")).status, 200);
+  assert.equal((await call("/api/member-director/orders?start_date=2026-09-02&end_date=2026-12-01&member_id=alice")).status, 200);
+  assert.equal((await call("/api/member-director/orders?start_date=2026-09-01&end_date=2026-12-01&member_id=alice")).status, 400, "91 days exceeds the verified 90-day window");
   assert.equal((await call("/api/member-director/customers/alice@k/coupons?limit=100&offset=0")).status, 200);
 });
 
@@ -87,6 +88,7 @@ function fakeUp(overrides = {}) {
       cafe24Fields: { customers: ["created_date", "group_no", "member_id", "sms"] } };
     if (key === "customergroups") return { ok: true, customergroups: cafe24["/customergroups"].customergroups };
     if (key === "orders") return { ok: true, orders: params.member_id && params.member_id !== "alice" ? [] : cafe24["/orders"].orders.map(({ billing_name, member_email, ...o }) => o) };
+    if (key === "issues") return { ok: true, issues: [{ coupon_no: path.split("/")[3], issue_no: "9", member_id: params.member_id, used_coupon: "F", used_date: null }] };
     if (key === "coupons") return { ok: true, coupons: [{ coupon_no: "123", issue_no: "9", coupon_name: "가입", used_coupon: "F", issued_date: "2026-01-05" }] };
     throw new Error(path);
   } };
@@ -123,7 +125,7 @@ test("profile: unknown or withdrawn member, partial-match rows, missing grade an
   assert.equal(bad.error.code, "VALIDATION_FAILED");
 });
 
-test("orders: member filter enforced, no-purchase window is zero only for that window, 92-day cap, 429 surfaced", async () => {
+test("orders: member filter enforced, no-purchase window is zero only for that window, 365-day cap, 429 surfaced", async () => {
   const value = await runReadTool("get_member_orders", { memberId: "alice", since: "2026-11-01", until: "2026-12-01" }, fakeUp());
   assert.deepEqual([value.data.paidOrderCount, value.data.paidAmount, value.data.orders[0].gradeAtOrder], [1, 45000, "group:2"]);
   const empty = await runReadTool("get_member_orders", { memberId: "bob", since: "2026-11-01", until: "2026-12-01" }, fakeUp());
@@ -132,7 +134,7 @@ test("orders: member filter enforced, no-purchase window is zero only for that w
   const leak = await runReadTool("get_member_orders", { memberId: "bob", since: "2026-11-01", until: "2026-12-01" },
     fakeUp({ "/api/member-director/orders": () => ({ ok: true, orders: [{ order_id: "1", member_id: "alice" }] }) }));
   assert.equal(leak.error.code, "UPSTREAM_UNAVAILABLE");
-  const long = await runReadTool("get_member_orders", { memberId: "alice", since: "2026-01-01", until: "2026-12-01" }, fakeUp());
+  const long = await runReadTool("get_member_orders", { memberId: "alice", since: "2025-11-01", until: "2026-12-01" }, fakeUp());
   assert.equal(long.error.code, "VALIDATION_FAILED");
   const limited = await runReadTool("get_member_orders", { memberId: "alice", since: "2026-11-01", until: "2026-12-01" },
     fakeUp({ "/api/member-director/orders": () => { throw new ToolError("RATE_LIMITED", "x", { retryable: true }); } }));
@@ -275,4 +277,30 @@ test("segment: only paid=T and canceled=F; unknown cancel state, missing amount 
   assert.equal(twice.data.matchedCount, 0, "a duplicated order ID is not a second order");
   const amount = await runReadTool("preview_member_segment", { since: "2026-11-01", until: "2026-11-30", minPaidAmount: 5000 }, up);
   assert.deepEqual(amount.data.sampleMemberIds, ["a"], "unknown amount never passes an amount filter and is not 0");
+});
+
+test("STEP 07: held coupons take used state from the issue ledger by exact issue_no; mismatches stay UNVERIFIED", async () => {
+  const ledger = rows => fakeUp({ "/api/member-director/coupons/123/issues": () => ({ ok: true, issues: rows }) });
+  const used = await runReadTool("get_member_coupons", { memberId: "alice" }, ledger([{ issue_no: "9", member_id: "alice", used_coupon: "T", used_date: "2026-12-01" }]));
+  assert.deepEqual([used.data.coupons[0].used, used.data.coupons[0].usedDate, used.data.coupons[0].ledger.state], [true, "2026-12-01", "MATCHED"]);
+  const other = await runReadTool("get_member_coupons", { memberId: "alice" }, ledger([{ issue_no: "10", member_id: "alice", used_coupon: "F" }]));
+  assert.deepEqual([other.data.coupons[0].used, other.data.coupons[0].ledger.state], [null, "NOT_IN_LEDGER"]);
+  const leak = await runReadTool("get_member_coupons", { memberId: "alice" }, ledger([{ issue_no: "9", member_id: "bob", used_coupon: "T" }]));
+  assert.deepEqual([leak.data.coupons[0].used, leak.data.coupons[0].ledger.state], [null, "UNVERIFIED"]);
+  const down = await runReadTool("get_member_coupons", { memberId: "alice" }, fakeUp({ "/api/member-director/coupons/123/issues": () => { throw new ToolError("RATE_LIMITED", "x"); } }));
+  assert.equal(down.data.coupons[0].ledger.state, "UNVERIFIED");
+  assert.match(down.data.coupons[0].ledger.reason, /RATE_LIMITED/);
+});
+
+test("STEP 07: order history over 90 days is split into back-to-back windows and order IDs are counted once", async () => {
+  const { splitWindows } = await import("../scripts/mcp/member-tools.mjs");
+  assert.deepEqual(splitWindows("2026-01-01", "2026-12-01"), [
+    { since: "2026-01-01", until: "2026-04-01" }, { since: "2026-04-02", until: "2026-07-01" },
+    { since: "2026-07-02", until: "2026-09-30" }, { since: "2026-10-01", until: "2026-12-01" }]);
+  assert.deepEqual(splitWindows("2026-12-01", "2026-12-01"), [{ since: "2026-12-01", until: "2026-12-01" }]);
+  const up = fakeUp();
+  const value = await runReadTool("get_member_orders", { memberId: "alice", since: "2026-01-01", until: "2026-12-01" }, up);
+  assert.equal(up.calls.filter(([p]) => p.endsWith("/orders")).length, 4);
+  assert.ok(up.calls.every(([, p]) => !p.start_date || (Date.parse(p.end_date) - Date.parse(p.start_date)) / 86_400_000 <= 90));
+  assert.deepEqual([value.data.orders.length, value.data.paidOrderCount], [1, 1], "the same order from every window counts once");
 });

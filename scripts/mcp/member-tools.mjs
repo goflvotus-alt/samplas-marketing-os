@@ -13,7 +13,9 @@ const integer = (min, max, defaultValue) => ({ type: "integer", minimum: min, ma
 const MEMBER = ["member:read"];
 const MEMBER_ORDERS = ["member:read", "member:read_orders"];
 const source = "/api/member-director (Cafe24 GET only)";
-const MAX_DAYS = 92;
+// One Cafe24 /orders call covers at most 3 months (docs); 90 days is the live-verified window (92 failed, 2026-12-02).
+const MAX_DAYS = 90;
+const MAX_HISTORY_DAYS = 365;
 const PAGE = 100;
 
 const rowsOf = (body, key) => {
@@ -27,13 +29,22 @@ const missing = (body, key, expected) => {
 const yn = value => value === "T" ? true : value === "F" ? false : null;
 const day = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
 const money = v => { const n = Number(v); return v !== null && v !== undefined && v !== "" && Number.isFinite(n) ? Math.round(n) : null; };
-function checkWindow(since, until) {
+function checkWindow(since, until, max = MAX_DAYS) {
   const span = (Date.parse(until) - Date.parse(since)) / 86_400_000;
   if (!(span >= 0)) throw new ToolError("VALIDATION_FAILED", "since must be on or before until");
-  if (span > MAX_DAYS) throw new ToolError("VALIDATION_FAILED", `period longer than ${MAX_DAYS} days; split it`);
+  if (span > max) throw new ToolError("VALIDATION_FAILED", `period longer than ${max} days; split it`);
+}
+// Splits [since, until] into back-to-back windows of at most MAX_DAYS (end - start), no gap and no overlap.
+export function splitWindows(since, until) {
+  const out = [];
+  const iso = t => new Date(t).toISOString().slice(0, 10);
+  for (let start = Date.parse(since), end = Date.parse(until); start <= end; start += (MAX_DAYS + 1) * 86_400_000) {
+    out.push({ since: iso(start), until: iso(Math.min(start + MAX_DAYS * 86_400_000, end)) });
+  }
+  return out;
 }
 
-async function findMember(up, id) {
+export async function findMember(up, id) {
   let body;
   try {
     body = await up.getMemberJson("/api/member-director/customers", { shop_no: 1, member_id: id });
@@ -103,6 +114,38 @@ const BENEFIT_NOTE = "configuredBenefits are the grade's raw Cafe24 SETTINGS (me
 // Payment totals: paid = T and canceled = F only. Unpaid and fully canceled orders are excluded. Partial claims keep
 // actual_order_amount.payment_amount as Cafe24 sends it; whether that is net of a partial refund is UNVERIFIED.
 const AMOUNT_NOTE = "paidAmount counts paid, not-canceled orders at actual_order_amount.payment_amount. Unpaid and fully canceled orders are excluded; partial cancel/refund netting is UNVERIFIED.";
+// Issue ledger (GET /coupons/{no}/issues?member_id) for each held coupon, at most 10 coupons x 3 pages.
+async function ledgerByIssueNo(up, id, rows) {
+  const out = new Map();
+  const couponNos = [...new Set(rows.map(c => String(c.coupon_no ?? "")).filter(no => /^\d{1,30}$/.test(no)))];
+  for (const no of couponNos.slice(0, 10)) {
+    const found = [];
+    let complete = false;
+    try {
+      for (let page = 0; page < 3 && !complete; page++) {
+        const body = await up.getMemberJson(`/api/member-director/coupons/${no}/issues`, { shop_no: 1, member_id: id, limit: PAGE, offset: page * PAGE });
+        const batch = rowsOf(body, "issues");
+        if (batch.some(r => r.member_id !== id)) throw new ToolError("UPSTREAM_UNAVAILABLE", "ledger ignored member filter");
+        found.push(...batch);
+        complete = batch.length < PAGE;
+      }
+      out.set(no, { complete, rows: found });
+    } catch (error) {
+      if (!(error instanceof ToolError)) throw error;
+      out.set(no, { complete: false, rows: [], error: error.code });
+    }
+  }
+  return out;
+}
+function ledgerView(ledger, couponNo, issueNo) {
+  const entry = ledger.get(couponNo);
+  if (!entry || !issueNo) return { used: null, usedDate: null, ledger: { state: "UNVERIFIED", reason: !issueNo ? "held row has no issue_no" : "ledger not read (more than 10 coupons)" } };
+  const match = entry.rows.find(r => String(r.issue_no) === issueNo);
+  if (match) return { used: yn(match.used_coupon), usedDate: match.used_date ?? null, ledger: { state: "MATCHED", issueNo } };
+  return { used: null, usedDate: null, ledger: { state: entry.complete ? "NOT_IN_LEDGER" : "UNVERIFIED",
+    reason: entry.complete ? "issue_no not found in this member's ledger rows" : `ledger read incomplete${entry.error ? ` (${entry.error})` : ""}` } };
+}
+
 // Held-list lookup for one coupon_no. It answers "is it in this list", never "is a new issue safe": whether the list
 // holds the full issue history, and whether used/expired coupons may be reissued, are UNVERIFIED (STEP 07 must check
 // the Cafe24 issue history and keep its own server-side idempotency record).
@@ -168,12 +211,20 @@ export const MEMBER_TOOLS = [
   },
   {
     name: "get_member_orders", title: "One member's purchase history",
-    description: "Read one member's orders in a window of at most 92 days (amounts, paid/canceled, grade at order time). No product names, recipients or contact data.",
-    input: strict({ memberId, since: date("Start date (KST)"), until: date("End date (KST), at most 92 days after since") }, ["memberId", "since", "until"]),
+    description: "Read one member's orders over at most 365 days (split into Cafe24 calls of at most 90 days, duplicate order IDs removed): amounts, paid/canceled, grade at order time. No product names, recipients or contact data.",
+    input: strict({ memberId, since: date("Start date (KST)"), until: date("End date (KST), at most 365 days after since") }, ["memberId", "since", "until"]),
     requiredScopes: MEMBER_ORDERS, annotations: read,
     async run({ memberId: id, since, until }, up) {
-      checkWindow(since, until);
-      const { rows, complete } = await ordersIn(up, { since, until, member: id, maxPages: 5 });
+      checkWindow(since, until, MAX_HISTORY_DAYS);
+      const rows = [];
+      const seen = new Set();
+      let complete = true;
+      for (const w of splitWindows(since, until)) {
+        const part = await ordersIn(up, { ...w, member: id, maxPages: 5 });
+        complete &&= part.complete;
+        // Windows do not overlap, but an order can still appear twice (paging shift); count each order ID once.
+        for (const o of part.rows) if (!seen.has(String(o.order_id))) { seen.add(String(o.order_id)); rows.push(o); }
+      }
       const orders = rows.map(o => ({ orderId: String(o.order_id), orderDate: day(o.order_date), paid: yn(o.paid), canceled: yn(o.canceled),
         paymentAmount: money(o.actual_order_amount?.payment_amount), gradeAtOrder: orderGroupLabel(o), firstOrder: yn(o.first_order) }));
       const counted = orders.filter(o => o.paid === true && o.canceled === false);
@@ -183,7 +234,7 @@ export const MEMBER_TOOLS = [
         { source, completeness: complete ? "COMPLETE" : "PARTIAL",
           notes: [AMOUNT_NOTE, "Zero orders means none in this window only, not 'never purchased'.",
             "An unknown or withdrawn member also returns zero orders; confirm with get_member_profile.",
-            ...(complete ? [] : ["More than 500 orders in the window; totals withheld."])] });
+            ...(complete ? [] : ["More than 500 orders in one 90-day window; totals withheld."])] });
     }
   },
   {
@@ -208,9 +259,14 @@ export const MEMBER_TOOLS = [
         rows.push(...batch);
         complete = batch.length < PAGE;
       }
-      return envelope("get_member_coupons", { memberId: id, coupons: rows.map(c => ({ couponNo: String(c.coupon_no ?? ""), issueNo: c.issue_no == null ? null : String(c.issue_no),
-        name: c.coupon_name ?? null, issuedDate: c.issued_date ?? null, expirationDate: c.expiration_date ?? c.available_end_datetime ?? null,
-        used: yn(c.used_coupon), usedDate: c.used_date ?? null })), count: complete ? rows.length : null,
+      const ledger = await ledgerByIssueNo(up, id, rows);
+      return envelope("get_member_coupons", { memberId: id, coupons: rows.map(c => {
+        const issueNo = c.issue_no == null || c.issue_no === "" ? null : String(c.issue_no);
+        return { couponNo: String(c.coupon_no ?? ""), issueNo, name: c.coupon_name ?? null, issuedDate: c.issued_date ?? null,
+          expirationDate: c.expiration_date ?? c.available_end_datetime ?? null,
+          // The held-coupon API has no used field (docs); use state comes only from the issue ledger by exact issue_no.
+          ...ledgerView(ledger, String(c.coupon_no ?? ""), issueNo) };
+      }), count: complete ? rows.length : null,
         couponListComplete: complete, ...(couponNo ? { targetCoupon: targetState(couponNo, rows, complete) } : {}) },
         { source, completeness: complete ? "COMPLETE" : "PARTIAL",
           notes: [DUPLICATE_NOTE, ...(complete ? [] : ["More than 500 coupons; list capped."])] });
@@ -218,8 +274,8 @@ export const MEMBER_TOOLS = [
   },
   {
     name: "preview_member_segment", title: "Customer segment preview (orders in a window)",
-    description: "Preview members who ordered in a window of at most 92 days, filtered by order count, paid amount, last order date or grade at last order. Counts plus at most 20 member IDs; saves, issues and sends nothing. Members without orders in the window are not visible.",
-    input: strict({ since: date("Window start"), until: date("Window end, at most 92 days after since"),
+    description: "Preview members who ordered in a window of at most 90 days, filtered by order count, paid amount, last order date or grade at last order. Counts plus at most 20 member IDs; saves, issues and sends nothing. Members without orders in the window are not visible.",
+    input: strict({ since: date("Window start"), until: date("Window end, at most 90 days after since"),
       minOrders: integer(1, 1000, 1), minPaidAmount: integer(0, 1_000_000_000, 0),
       lastOrderBefore: date("Keep members whose latest order in the window is before this date"),
       gradeNo: { type: "string", pattern: "^[1-9]\\d{0,5}$", description: "Grade (group_no) at the member's latest order" } }, ["since", "until"]),
