@@ -26,6 +26,16 @@ export function toolDescriptors(securitySchemes = [{ type: "oauth2", scopes: [RE
   }));
 }
 
+// No-auth mode preserves existing legacy reads but never allows coupon tools.
+export function visibleToolsForScopes(descriptors, scopes, allowLegacyNoAuth = false) {
+  const grants = new Set(scopes);
+  return descriptors.filter(tool => {
+    const definition = READ_TOOLS.find(t => t.name === tool.name);
+    if (!definition?.requiredScopes) return allowLegacyNoAuth || grants.has("samplas.read");
+    return definition.requiredScopes.every(scope => grants.has(scope));
+  });
+}
+
 // JSON-RPC error codes (JSON-RPC 2.0 spec).
 const PARSE_ERROR = -32700;
 const INVALID_REQUEST = -32600;
@@ -125,13 +135,8 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
   const auth = createMcpAuth(authConfig);
   const gate = createGate(MAX_CONCURRENT);
   const tools = toolDescriptors(auth.securitySchemes, !auth.noAuth && !auth.devNoAuth);
-  // Never expose coupon tools in no-auth/dev mode, even when a legacy read tool is visible.
-  // Require all role scopes for each coupon tool before tools/list AND tools/call.
-  const toolsFor = who => tools.filter(tool => {
-    const definition = READ_TOOLS.find(t => t.name === tool.name);
-    if (!definition?.requiredScopes) return auth.noAuth || auth.devNoAuth || who.scopes.includes("samplas.read");
-    return definition.requiredScopes.every(scope => who.scopes.includes(scope));
-  });
+  // Require all role scopes for both tools/list and tools/call.
+  const toolsFor = who => visibleToolsForScopes(tools, who.scopes || [], auth.noAuth || auth.devNoAuth);
 
   return async function handleMcp(req, res, url) {
     if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
