@@ -129,6 +129,7 @@ import { classifyProductCategory } from "./scripts/category-classification-rules
 // NEXT-CROSS-BRAND-PARTIAL-PERIOD-plan.md §6 그대로 구현).
 import { resolveCrossBrandPeriodCutoff } from "./scripts/cross-brand-period-cutoff.mjs";
 import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-read-api.mjs";
+import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-read-api.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
@@ -257,6 +258,8 @@ const server = isMainModule ? createServer(async (req, res) => {
     if (url.pathname.startsWith(SESSION_API_PREFIX)) return handleSessionDirectorRequest(req, res, url, { env, mcp: serveSessionMcp });
     // COUPON DIRECTOR read-only routes: own credential, never the generic /api ones (member IDs and orders).
     if (url.pathname.startsWith(COUPON_READ_PREFIX)) return handleCouponReadRequest(req, res, url, { credential: env.COUPON_READ_BASIC_AUTH, otherCredentials: [env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
+    // STEP 06 member reads: separate credential; the coupon, internal and operator credentials never open it.
+    if (url.pathname.startsWith(MEMBER_READ_PREFIX)) return handleMemberReadRequest(req, res, url, { credential: env.MEMBER_READ_BASIC_AUTH, otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // Default deny for every /api/ route (2026-10-07): business data is private. Every /api request needs a
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.
     if (url.pathname.startsWith("/api/") && !isApiRequestAllowed(req, url.pathname)) {

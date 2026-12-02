@@ -39,7 +39,7 @@ export function assertSafeUpstreamRequest(method, path) {
   if (!ALLOWED_UPSTREAM_PATHS.has(path)) throw new ToolError("VALIDATION_FAILED", `Upstream path not allowed: ${String(path).slice(0, 80)}`);
 }
 
-export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '' }) {
+export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '', memberCredential = '' }) {
   async function getJson(path, params = {}) {
     assertSafeUpstreamRequest("GET", path);
     const url = new URL(path, baseUrl);
@@ -69,41 +69,57 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential =
     return body;
   }
 
-  // Dedicated credential is attached only to fixed Cafe24 coupon read endpoints.
-  async function getCouponJson(path, params = {}) {
-    const fixedPath = path === "/api/coupon-director/coupons" ||
-      path === "/api/coupon-director/orders/coupons" ||
-      /^\/api\/coupon-director\/coupons\/\d{1,30}\/issues$/.test(path) ||
-      /^\/api\/coupon-director\/orders\/\d{8}-\d{7}$/.test(path);
-    if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon upstream path");
-    if (typeof couponCredential !== "string" || !/^[^:]+:.{16,}$/.test(couponCredential))
-      throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway credential is not configured");
+  // Dedicated credentials are attached only to fixed Cafe24 read endpoints (coupon and, since STEP 06, member).
+  async function gatedGet(label, path, params, credential, allowed) {
+    if (typeof credential !== "string" || !/^[^:]+:.{16,}$/.test(credential))
+      throw new ToolError("UPSTREAM_UNAVAILABLE", `${label} gateway credential is not configured`);
     const url = new URL(path, baseUrl);
     for (const [key, value] of Object.entries(params)) {
-      if (!["shop_no", "limit", "offset", "order_id", "embed"].includes(key))
-        throw new ToolError("VALIDATION_FAILED", "Unapproved coupon query");
+      if (!allowed.includes(key)) throw new ToolError("VALIDATION_FAILED", `Unapproved ${label.toLowerCase()} query`);
       if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
     }
     let response;
     try {
       response = await fetch(url, {
         method: "GET", redirect: "manual",
-        headers: { Accept: "application/json", Authorization: "Basic " + Buffer.from(couponCredential).toString("base64") },
+        headers: { Accept: "application/json", Authorization: "Basic " + Buffer.from(credential).toString("base64") },
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch {
-      throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway unreachable", { retryable: true });
+      throw new ToolError("UPSTREAM_UNAVAILABLE", `${label} gateway unreachable`, { retryable: true });
     }
     let body;
     try { body = await response.json(); } catch { body = null; }
     if (response.status !== 200 || body?.ok !== true) {
       const status = response.status;
-      throw new ToolError(status === 401 || status === 403 ? "ACCESS_DENIED" : "UPSTREAM_UNAVAILABLE",
-        "Coupon gateway returned an error", { retryable: status === 429 || status >= 500, details: { status } });
+      throw new ToolError(status === 401 || status === 403 ? "ACCESS_DENIED" : status === 429 ? "RATE_LIMITED" : status === 404 ? "NOT_FOUND" : "UPSTREAM_UNAVAILABLE",
+        `${label} gateway returned an error`, { retryable: status === 429 || status >= 500, details: { status } });
     }
     return body;
   }
-  return { getJson, getCouponJson };
+
+  async function getCouponJson(path, params = {}) {
+    const fixedPath = path === "/api/coupon-director/coupons" ||
+      path === "/api/coupon-director/orders/coupons" ||
+      /^\/api\/coupon-director\/coupons\/\d{1,30}\/issues$/.test(path) ||
+      /^\/api\/coupon-director\/orders\/\d{8}-\d{7}$/.test(path);
+    if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon upstream path");
+    try {
+      return await gatedGet("Coupon", path, params, couponCredential, ["shop_no", "limit", "offset", "order_id", "embed"]);
+    } catch (error) {
+      // Coupon callers predate the 404/429 codes: keep their original UPSTREAM_UNAVAILABLE contract.
+      if (error.code === "NOT_FOUND" || error.code === "RATE_LIMITED") error.code = "UPSTREAM_UNAVAILABLE";
+      throw error;
+    }
+  }
+
+  async function getMemberJson(path, params = {}) {
+    const fixedPath = ["/api/member-director/customers", "/api/member-director/customergroups", "/api/member-director/orders"].includes(path) ||
+      /^\/api\/member-director\/customers\/[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}\/coupons$/.test(path);
+    if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed member upstream path");
+    return gatedGet("Member", path, params, memberCredential, ["shop_no", "member_id", "limit", "offset", "start_date", "end_date"]);
+  }
+  return { getJson, getCouponJson, getMemberJson };
 }
 
 // meta.completeness: COMPLETE | PARTIAL | UNAVAILABLE | UNKNOWN (no coverage info upstream).

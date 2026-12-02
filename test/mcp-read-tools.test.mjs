@@ -46,12 +46,13 @@ const clientsBody = (since, until) => {
   };
 };
 
-test("exactly 20 read tools (15 business + 5 coupon), all with strict object schemas", () => {
+test("exactly 25 read tools (15 business + 5 coupon + 5 member), all with strict object schemas", () => {
   assert.deepEqual(READ_TOOLS.map((t) => t.name), [
     "get_sales_summary", "get_monthly_report", "get_clients_summary", "get_foreign_sales", "get_brand",
     "get_pending_brands", "get_new_brands", "get_inventory", "get_advertising_summary", "get_cafe24_analytics_order", "get_commercial_policy",
     "get_crm_monthly", "get_crm_cohort", "get_crm_acquisition", "get_crm_data_quality",
-    "list_coupon_campaigns", "get_coupon_usage", "select_coupon_audience", "get_coupon_orders", "get_coupon_performance"
+    "list_coupon_campaigns", "get_coupon_usage", "select_coupon_audience", "get_coupon_orders", "get_coupon_performance",
+    "get_member_profile", "list_member_grades", "get_member_orders", "get_member_coupons", "preview_member_segment"
   ]);
   for (const t of READ_TOOLS) assert.ok(t.description.length > 40, t.name);
 });
