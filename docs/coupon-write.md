@@ -107,6 +107,10 @@ Now:
      - An approval stores the passkey that made it (`actions.approval_credential`).
      - Execute refuses an approval whose passkey was revoked. `revoke` reports how many such approvals it invalidated.
      - Execute refuses an approval with no passkey record, which covers any STEP 07-C Basic approval.
+     - **Re-checked right before every Cafe24 call**, both in execute (before each dispatch) and in the write gateway claim (`claimDispatch`):
+       - the approval must still be within its 10-minute expiry
+       - its passkey must still be enrolled
+     - If either check fails, nothing is sent. The item becomes `not_sent` and keeps its hold; the gateway answers 409.
    - **Device change or loss:**
      - Passkeys in iCloud Keychain follow the Apple account to a new Mac or iPhone, so nothing needs to be done.
      - For a lost or replaced device:
@@ -145,7 +149,14 @@ Now:
      - The signature approves only this action, this exact request hash and this evidence.
      - Changing the evidence after signing is refused.
    - The form token is one use, stored hashed, and replaced on every terms view. A replayed or stale signed form is refused.
-   - Same-origin POST only, `frame-ancestors 'none'`, and a nonce-based `script-src` (no other scripts, no fetch).
+   - **CSRF check on every POST (enrollment, view, approve):**
+     - `Origin` must equal the configured https origin exactly. A missing or `null` Origin, another scheme, port or site is refused.
+     - `Sec-Fetch-Site`, when sent, must be `same-origin`.
+     - Each refusal logs `CROSS_ORIGIN` with a reason: `ORIGIN_NULL`, `ORIGIN_MISSING`, `ORIGIN_MISMATCH` or `FETCH_SITE_*`.
+   - **`Referrer-Policy: same-origin` (fixed after the 97332fa deploy).**
+     - With `no-referrer`, Chrome sent `Origin: null` on the page's own form POST, so every enrollment returned 403. Reproduced in headless Chrome 158.
+     - `same-origin` still sends no URL or action ID to any other site.
+   - `frame-ancestors 'none'`, and a nonce-based `script-src` (no other scripts, no fetch).
    - **What the server proves (and does not):**
      - It proves: an enrolled, non-revoked key signed this exact challenge, and the authenticator reported user verification (UV flag).
      - It cannot prove that Touch ID specifically was used, or that the key lives in Apple hardware. Attestation is `none`.

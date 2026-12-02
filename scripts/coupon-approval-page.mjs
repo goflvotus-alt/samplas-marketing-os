@@ -27,7 +27,9 @@ const onlyTracking = url => [...url.searchParams.keys()].every(k => TRACKING.tes
 
 function page(res, status, title, body, script = "") {
   const nonce = script ? randomBytes(16).toString("base64") : "";
-  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+  // same-origin (STEP 07-G fix): "no-referrer" made Chrome send "Origin: null" on the page's own form POST, so every
+  // submit failed the origin check. same-origin still sends nothing (no URL, no action ID) to any other site.
+  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "same-origin",
     "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex",
     "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; ${nonce ? `script-src 'nonce-${nonce}'; ` : ""}form-action 'self'; frame-ancestors 'none'; base-uri 'none'` });
   res.end(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title>
@@ -119,14 +121,15 @@ async function readForm(req) {
   }
   return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
-function sameOrigin(req) {
-  const site = req.headers["sec-fetch-site"];
-  if (site && site !== "same-origin") return false;
-  try {
-    return new URL(String(req.headers.origin || "")).host === String(req.headers.host || "");
-  } catch {
-    return false;
-  }
+// CSRF check for every POST: the Origin header must equal the configured https origin exactly, and Sec-Fetch-Site
+// (when sent) must be same-origin. A missing or "null" Origin is refused. Returns null or a reason code for the log.
+function originProblem(req, site) {
+  const fetchSite = req.headers["sec-fetch-site"];
+  if (fetchSite && fetchSite !== "same-origin") return ["cross-site", "same-site", "none"].includes(fetchSite) ? `FETCH_SITE_${fetchSite.toUpperCase().replace("-", "_")}` : "FETCH_SITE_OTHER";
+  const origin = req.headers.origin;
+  if (origin === undefined || origin === "") return "ORIGIN_MISSING";
+  if (origin === "null") return "ORIGIN_NULL";
+  return origin === site.origin ? null : "ORIGIN_MISMATCH";
 }
 
 // Reason codes for the server log. The HTTP answer is a page; the code never includes response data or secrets.
@@ -142,7 +145,11 @@ async function handleEnrollment(req, res, { store, site, now, log }) {
 <button type="submit">다음</button></form>`);
   }
   if (req.method !== "POST") return page(res, 405, "허용되지 않는 요청", "<p>GET 또는 POST만 지원합니다.</p>");
-  if (!sameOrigin(req)) return page(res, 403, "등록 거부", "<p>이 페이지에서 직접 제출한 요청만 받습니다.</p>");
+  const originIssue = originProblem(req, site);
+  if (originIssue) {
+    log({ event: "coupon_passkey_enroll", result: "CROSS_ORIGIN", reason: originIssue });
+    return page(res, 403, "등록 거부", "<p>이 페이지에서 직접 제출한 요청만 받습니다.</p>");
+  }
   const form = await readForm(req);
   if (!form) return page(res, 400, "잘못된 요청", "<p>양식이 너무 큽니다.</p>");
   const db = store();
@@ -211,8 +218,9 @@ export async function handleCouponApprovalRequest(req, res, url, { store, site, 
 <button type="button" id="passkey-button">패스키로 본인 확인</button></form><p id="passkey-msg"></p>`, VIEW_JS);
   }
   if (req.method !== "POST") return page(res, 405, "허용되지 않는 요청", "<p>GET 또는 POST만 지원합니다.</p>");
-  if (!sameOrigin(req)) {
-    log({ event: "coupon_approval_auth", result: "CROSS_ORIGIN", method: "POST" });
+  const originIssue = originProblem(req, site);
+  if (originIssue) {
+    log({ event: "coupon_approval_auth", result: "CROSS_ORIGIN", reason: originIssue, method: "POST" });
     return page(res, 403, "승인 거부", "<p>이 페이지에서 직접 제출한 승인만 받습니다.</p>");
   }
   const form = await readForm(req);

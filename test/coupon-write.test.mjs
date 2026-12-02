@@ -362,8 +362,12 @@ test("write gateway: own credential, kill switch, reservation claim once, exact 
   t.after(() => db.close());
   const path = `/api/coupon-writer/coupons/${COUPON}/issues`;
   const body = { member_id: "goflvotus" };
-  const reserve = key => db.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated) VALUES (?, 'a', 0, '{}', 'POST', ?, ?, ?, 'reserved', 0)")
-    .run(key, path, JSON.stringify(body), payloadHash("POST", path, body));
+  // Approved action 'a' (passkey 'cred-a', expiry in the future) that owns the reserved items.
+  db.prepare(`INSERT INTO approver_credentials (id, approver, public_key, rp_id, origin, created, invite) VALUES ('cred-a', 'kim', 'k', 'h', 'https://h', 0, 'i')`).run();
+  db.prepare(`INSERT INTO actions (id, kind, campaign, requester, input, terms, request_hash, created, expires, state, approver, approval_expires, consumed, approval_credential)
+    VALUES ('a', 'issue', 'c', 'op', '{}', '{}', 'h', 0, 0, 'executing', 'kim', ?, 1, 'cred-a')`).run(Date.now() + 10 * MIN);
+  const reserve = (key, actionId = "a") => db.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated) VALUES (?, ?, 0, '{}', 'POST', ?, ?, ?, 'reserved', 0)")
+    .run(key, actionId, path, JSON.stringify(body), payloadHash("POST", path, body));
   reserve("k1");
   const cred = "coupon-writer:0123456789abcdef-strong";
   const calls = [];
@@ -473,4 +477,51 @@ test("Cafe24 API version: coupon writes send 2026-06-01 (or COUPON_WRITE_API_VER
   const source = (await import("node:fs")).readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
   assert.match(source, /return env\.CAFE24_API_VERSION \|\| env\.CAFE24_ADMIN_API_VERSION \|\| "2025-06-01";/);
   assert.equal((source.match(/couponWriteApiVersion\(env\)/g) || []).length, 1, "only cafe24CouponWrite uses the coupon write version");
+});
+
+test("dispatch-time recheck: the gateway claim and execute refuse an approval that expired or whose passkey was revoked after consumption", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "coupon-claim-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = openStore(join(dir, "w.sqlite"));
+  t.after(() => db.close());
+  const path = `/api/coupon-writer/coupons/${COUPON}/issues`;
+  const body = { member_id: "goflvotus" };
+  const hash = payloadHash("POST", path, body);
+  db.prepare(`INSERT INTO approver_credentials (id, approver, public_key, rp_id, origin, created, invite) VALUES ('cred-a', 'kim', 'k', 'h', 'https://h', 0, 'i')`).run();
+  const action = (id, expires, credential) => db.prepare(`INSERT INTO actions (id, kind, campaign, requester, input, terms, request_hash, created, expires, state, approver, approval_expires, consumed, approval_credential)
+    VALUES (?, 'issue', 'c', 'op', '{}', '{}', 'h', 0, 0, 'executing', 'kim', ?, 1, ?)`).run(id, expires, credential);
+  const reserve = (key, id) => db.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated) VALUES (?, ?, 0, '{}', 'POST', ?, ?, ?, 'reserved', 0)")
+    .run(key, id, path, JSON.stringify(body), hash);
+  action("live", NOW + 5 * MIN, "cred-a"); reserve("k-live", "live");
+  action("expired", NOW - 1, "cred-a"); reserve("k-expired", "expired");
+  action("basic", NOW + 5 * MIN, null); reserve("k-basic", "basic");
+  assert.equal(claimDispatch(db, "k-expired", hash, NOW), false, "expired approval");
+  assert.equal(claimDispatch(db, "k-basic", hash, NOW), false, "approval without passkey");
+  db.prepare("UPDATE approver_credentials SET revoked = 1").run();
+  assert.equal(claimDispatch(db, "k-live", hash, NOW), false, "revoked passkey");
+  db.prepare("UPDATE approver_credentials SET revoked = NULL").run();
+  assert.equal(claimDispatch(db, "k-live", hash, NOW), true);
+  assert.equal(db.prepare("SELECT status FROM items WHERE key = 'k-expired'").get().status, "reserved", "a refused claim changes nothing");
+
+  // Execute: the passkey is revoked after the approval is consumed but before the Cafe24 call.
+  const s = setup(t, { members: { goflvotus: { member_id: "goflvotus", use_blacklist: "F", group_no: "1" }, kimtest: { member_id: "kimtest", use_blacklist: "F", group_no: "1" } } }, { maxMembers: 2 });
+  const id = await approved(s, "issue", issueInput({ memberIds: ["goflvotus", "kimtest"] }));
+  const original = s.fake.adapter.readIssues;
+  let reads = 0;
+  s.fake.adapter.readIssues = async (...args) => {
+    if (++reads === 2) s.flow.db.prepare("UPDATE approver_credentials SET revoked = ?").run(s.clock.now);
+    return original(...args);
+  };
+  const report = await s.flow.execute(id, ALL);
+  assert.equal(s.fake.state.dispatched.length, 0, "nothing sent");
+  assert.deepEqual(report.items.map(i => i.status), ["not_sent", "not_sent"]);
+  assert.match(JSON.stringify(report.items[0].result), /revoked before the Cafe24 call/);
+  // Execute: the approval expires while the pre-dispatch reads run.
+  const s2 = setup(t);
+  const id2 = await approved(s2);
+  const original2 = s2.fake.adapter.readIssues;
+  s2.fake.adapter.readIssues = async (...args) => { s2.tick(11 * MIN); return original2(...args); };
+  const report2 = await s2.flow.execute(id2, ALL);
+  assert.equal(s2.fake.state.dispatched.length, 0);
+  assert.match(JSON.stringify(report2.items[0].result), /expired before the Cafe24 call/);
 });
