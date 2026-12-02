@@ -20,9 +20,12 @@ const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_d
 const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "benefit_type", "benefit_text",
   "benefit_percentage", "benefit_price", "issue_type", "issue_sub_type", "available_period_type",
   "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count",
-  "issue_max_count_by_user", "deleted", "is_stopped_issued_coupon", "created_date"];
+  "issue_max_count_by_user", "issued_count", "deleted", "is_stopped_issued_coupon", "created_date"];
 const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
-  "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount"];
+  "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount",
+  // Cafe24 names the order-time member group differently per endpoint: list /orders uses
+  // group_no_when_ordering, single /orders/{order_id} uses customer_group_no_when_ordering (live check 2026-12-02).
+  "customer_group_no_when_ordering"];
 const itemFields = ["order_item_code", "product_no", "variant_code", "quantity", "product_price", "option_price",
   "additional_discount_price", "coupon_discount_price", "app_item_discount_amount", "payment_amount",
   "order_status", "claim_code", "claim_quantity", "ordered_date", "cancel_date", "refund_date", "return_confirmed_date"];

@@ -27,18 +27,15 @@
 - **Token path.** Reads go through the existing `cafe24FetchJson`. It applies the same API version headers, 429 backoff and single-flight token refresh as every other Cafe24 reader. The existing debug log records the request URL and token length, never the token, and logs only array counts for response bodies.
 - **Proxy-mode instances.** An instance with `CAFE24_PROXY_BASE_URL` set holds no token. It refuses with 502 instead of answering with an empty result.
 
-## Unverified until the first live call
+## Live schema check (2026-12-02, Render 967f90d)
 
-The Cafe24 docs pages list paths, scopes and limits, but no field tables. The following are unconfirmed:
+- `/coupons`, `/coupons/{coupon_no}/issues` and the order items match their projections, with no missing names. The issue rows carry every field needed to link a member and an order. `/coupons` now also passes `issued_count`.
+- Cafe24 names the order-time member group differently per endpoint:
+  - list `/orders` uses `group_no_when_ordering`;
+  - single `/orders/{order_id}` uses `customer_group_no_when_ordering`.
 
-- the `coupon_no` filter on `/coupons`;
-- the response key of `/orders/coupons`;
-- the projected field names.
-
-After deploy, compare `cafe24Fields` with the projection on each route:
-
-- projection fields missing from `cafe24Fields` are wrong names and must be fixed before any report uses them;
-- `cafe24Fields` entries outside the projection are fields dropped on purpose.
+  The route passes both names. `orderGroupLabel` in `scripts/coupon-cafe24-read.mjs` reads whichever is present. If the value is missing, non-positive, or the two names disagree, it returns `UNVERIFIED` and never a guessed grade.
+- `/orders/coupons` answered with the `coupons` key, but every checked order had zero coupons. Its record fields stay unverified until the first coupon-applied order. The `coupon_no` filter on `/coupons` is also unconfirmed.
 
 ## Rollback
 
