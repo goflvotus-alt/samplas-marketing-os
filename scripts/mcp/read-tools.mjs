@@ -2,6 +2,7 @@
 // GET route; tools only validate input, trim, select by equality on returned fields and wrap the
 // result (spec §6, plan §4). No sales, coverage, status, sellable, NAVER or discount logic lives here.
 import { CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
+import { COUPON_TOOLS } from "./coupon-tools.mjs";
 
 // Input schemas are plain JSON Schema (served as-is in tools/list) and validated by
 // validateArgs() below, which supports exactly the keywords used here. No runtime schema library.
@@ -488,7 +489,8 @@ export const READ_TOOLS = [
       });
     }
   },
-  ...CRM_TOOLS
+  ...CRM_TOOLS,
+  ...COUPON_TOOLS
 ];
 
 async function foreignPeriod(up, since, until, storeCode) {
