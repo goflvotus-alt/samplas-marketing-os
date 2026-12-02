@@ -91,16 +91,33 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   return { request, unsupported };
 }
 
-// Fields compared against an existing coupon (GET /coupons names) and re-checked after a create.
+// Fields compared against an existing coupon (GET /coupons names) and re-checked after a create: every field
+// buildCreateRequest can send, including the safety values (STEP 07-C).
 export const COMPARED_FIELDS = ["coupon_name", "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price",
   "benefit_percentage_round_unit", "available_period_type", "available_begin_datetime", "available_end_datetime",
-  "available_day_from_issued", "available_price_type", "available_min_price", "available_scope", "available_product",
-  "available_category", "issue_type", "issue_sub_type", "issue_member_group_no", "same_user_reissue", "issue_max_count",
-  "available_coupon_count_by_order"];
-const norm = value => value === undefined || value === null || value === "" ? null :
-  /^-?\d+(\.0+)?$/.test(String(value)) ? String(Number(value)) : String(value);
+  "available_day_from_issued", "available_price_type", "available_order_price_type", "available_min_price", "available_scope",
+  "available_product", "available_product_list", "available_category", "available_category_list", "issue_type", "issue_sub_type",
+  "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count", "available_coupon_count_by_order",
+  "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login"];
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)$/;
+// ponytail: Cafe24's list shape for available_product_list is unverified; numbers or {product_no|category_no} rows are accepted.
+const norm = value => {
+  if (Array.isArray(value)) return value.map(v => v && typeof v === "object" ? (v.product_no ?? v.category_no ?? JSON.stringify(v)) : v)
+    .map(v => String(Number(v))).sort((x, y) => Number(x) - Number(y)).join(",") || null;
+  if (value === undefined || value === null || value === "") return null;
+  if (ISO_TIME.test(String(value))) return String(Date.parse(value));
+  return /^-?\d+(\.0+)?$/.test(String(value)) ? String(Number(value)) : String(value);
+};
 
 export function diffFields(before, after, fields = COMPARED_FIELDS) {
   return fields.filter(f => after[f] !== undefined && norm(before?.[f]) !== norm(after[f]))
     .map(f => ({ field: f, before: before?.[f] ?? null, after: after[f] }));
+}
+
+// Re-read check after a create: a requested field the re-read row does not carry cannot be compared, so it is
+// "missing" (never VERIFIED), separate from a value that differs.
+export function verifyFields(row, request, fields = COMPARED_FIELDS) {
+  const asked = fields.filter(f => request[f] !== undefined);
+  const missing = asked.filter(f => !row || !Object.hasOwn(row, f));
+  return { missing, diff: diffFields(row, request, asked.filter(f => !missing.includes(f))) };
 }

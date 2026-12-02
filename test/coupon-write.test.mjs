@@ -7,7 +7,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { approvalView, claimDispatch, openCouponWriteFlow, openStore, payloadHash, recordApproval } from "../scripts/coupon-write-flow.mjs";
 import { CREATE_FIELDS, handleCouponWriteRequest } from "../scripts/coupon-write-api.mjs";
-import { handleCouponApprovalRequest } from "../scripts/coupon-approval-page.mjs";
+import { createHash } from "node:crypto";
+import { couponApprover, handleCouponApprovalRequest, parseApprovers } from "../scripts/coupon-approval-page.mjs";
+import { ADMIN_RESULT_NO_ISSUE } from "../scripts/coupon-write-flow.mjs";
+import { couponWriteApiVersion } from "../scripts/coupon-write-api.mjs";
 import { buildCreateRequest, diffFields } from "../scripts/coupon-write-spec.mjs";
 import { COUPON_WRITE_TOOLS } from "../scripts/mcp/coupon-write-tools.mjs";
 import { READ_TOOLS, runReadTool } from "../scripts/mcp/read-tools.mjs";
@@ -17,8 +20,11 @@ const COUPON = "6086921361800001302";
 const ALL = { subject: "op", scopes: ["coupon:create", "coupon:update", "coupon:issue"] };
 const NOW = Date.parse("2026-12-03T01:00:00Z");
 const MIN = 60_000;
+const HOUR = 60 * MIN;
+const sha256 = v => createHash("sha256").update(v).digest("hex");
+const kst = t => new Date(t + 9 * HOUR).toISOString().slice(0, 16);
 const activeCoupon = (extra = {}) => ({ coupon_no: COUPON, coupon_name: "VIP 10%", issue_type: "M", issue_sub_type: "M", issue_status: "active",
-  deleted: "F", benefit_type: "B", benefit_percentage: "10", ...extra });
+  deleted: "F", benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", ...extra });
 const issueKey = `${COUPON}:goflvotus`;
 
 // Fake Cafe24 behind the adapter: coupons, members, the issue ledger, and what a write does to them.
@@ -61,10 +67,11 @@ function setup(t, options = {}, flowOptions = {}) {
 }
 const issueInput = (extra = {}) => ({ campaignId: "first-test", couponNo: COUPON, memberIds: ["goflvotus"], ...extra });
 // What the operator approval page does: GET (form token) then POST with the shown request hash.
-function operatorApproves(s, actionId, approver = "samplas-operator") {
+function operatorApproves(s, actionId, approver = "samplas-operator", evidence) {
   const view = approvalView(s.flow.db, actionId, { now: s.clock.now });
-  return recordApproval(s.flow.db, { actionId, requestHash: view.requestHash, formToken: view.formToken, approver, now: s.clock.now });
+  return recordApproval(s.flow.db, { actionId, requestHash: view.requestHash, formToken: view.formToken, approver, evidence, now: s.clock.now });
 }
+const adminEvidence = (s, extra = {}) => ({ adminCheckedAt: kst(s.clock.now - MIN), adminResult: ADMIN_RESULT_NO_ISSUE, adminReference: "admin-issue-history-2026-12-04.png", confirm: "yes", ...extra });
 async function approved(s, kind = "issue", input = issueInput(), ctx = ALL) {
   const p = await s.flow.preview(kind, input, ctx);
   assert.equal(p.approvable, true, JSON.stringify(p.blocked));
@@ -87,7 +94,7 @@ test("approval fixes kind, coupon, members, count, benefit, period, request hash
   const p = await s.flow.preview("issue", issueInput(), ALL);
   assert.equal(p.confirmationCode, undefined);
   assert.match(p.approvalPath, /\/api\/coupon-approvals\/[0-9a-f-]{36}$/);
-  assert.deepEqual([p.terms.kind, p.terms.couponNo, p.terms.memberIds, p.terms.issueCount, p.terms.benefit.percent, p.terms.sms], ["issue", COUPON, ["goflvotus"], 1, "10", false]);
+  assert.deepEqual([p.terms.kind, p.terms.couponNo, p.terms.memberIds, p.terms.issueCount, p.terms.coupon.benefit.percent, p.terms.issueSms], ["issue", COUPON, ["goflvotus"], 1, "10", false]);
   assert.match(p.terms.requestHash, /^[0-9a-f]{64}$/);
   await assert.rejects(s.flow.execute(p.actionId, ALL), e => e.code === "NOT_APPROVED", "the AI cannot skip the operator");
   const view = approvalView(s.flow.db, p.actionId, { now: s.clock.now });
@@ -99,37 +106,50 @@ test("approval fixes kind, coupon, members, count, benefit, period, request hash
   assert.equal(s.fake.state.dispatched.length, 0);
 });
 
-test("approval page: operator Basic only, same-origin POST, one-use form; MCP, gateway and internal credentials refused", async t => {
+test("approval page: personal approver only; loopback, shared operator, automation, gateway and MCP credentials refused", async t => {
   const s = setup(t);
   const p = await s.flow.preview("issue", issueInput(), ALL);
-  const operator = "samplas-operator:operator-password";
-  const others = ["coupon-writer:0123456789abcdef-strong", "coupon-reader:0123456789abcdef-strong"];
-  const call = async ({ auth, method = "GET", form = "", origin = "https://samplas.example", site, operatorCredential = operator } = {}) => {
-    const headers = { host: "samplas.example", ...(auth ? { authorization: `Basic ${Buffer.from(auth).toString("base64")}` } : {}), ...(origin ? { origin } : {}), ...(site ? { "sec-fetch-site": site } : {}) };
-    const req = { method, headers, [Symbol.asyncIterator]: async function* () { yield Buffer.from(form); } };
+  const operatorShared = "samplas-operator:operator-password-shared";
+  const automation = "ig-registration:automation-password-1234";
+  // kim's entry is fine; "robot" reuses the automation password and is dropped.
+  const approvers = parseApprovers(`kim:${sha256("kim-personal-password-2026")} robot:${sha256("automation-password-1234")} bad-entry`, [operatorShared, automation]);
+  assert.deepEqual([...approvers.keys()], ["kim"]);
+  const call = async ({ auth, bearer, method = "GET", form = "", origin = "https://samplas.example", site, remote = "10.0.0.7" } = {}) => {
+    const headers = { host: "samplas.example", ...(auth ? { authorization: `Basic ${Buffer.from(auth).toString("base64")}` } : {}),
+      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}), ...(origin ? { origin } : {}), ...(site ? { "sec-fetch-site": site } : {}) };
+    const req = { method, headers, socket: { remoteAddress: remote }, [Symbol.asyncIterator]: async function* () { yield Buffer.from(form); } };
     const res = { writeHead(st, h) { this.status = st; this.headers = h; }, end(text) { this.body = text; } };
     await handleCouponApprovalRequest(req, res, new URL(`/api/coupon-approvals/${p.actionId}`, "https://samplas.example"),
-      { operatorCredential, otherCredentials: others, store: () => s.flow.db, now: () => s.clock.now });
+      { approvers, store: () => s.flow.db, now: () => s.clock.now });
     return res;
   };
+  const kim = "kim:kim-personal-password-2026";
   const anon = await call();
   assert.deepEqual([anon.status, /Basic/.test(anon.headers["WWW-Authenticate"])], [401, true]);
-  for (const auth of [...others, "samplas-operator:wrong"]) assert.equal((await call({ auth })).status, 401);
-  assert.equal((await call({ auth: others[0], operatorCredential: others[0] })).status, 401, "an operator credential equal to a gateway credential is refused");
-  const page = await call({ auth: operator });
+  for (const auth of [operatorShared, automation, "robot:automation-password-1234", "coupon-writer:0123456789abcdef-strong", "kim:wrong-password"]) {
+    assert.equal((await call({ auth })).status, 401, auth.split(":")[0]);
+  }
+  assert.equal((await call({ bearer: "eyJhbGciOiJSUzI1NiJ9.mcp-token.sig" })).status, 401, "MCP OAuth bearer never approves");
+  for (const remote of ["127.0.0.1", "::1", "::ffff:127.0.0.1"]) assert.equal((await call({ auth: kim, remote })).status, 401, `loopback ${remote}`);
+  assert.equal(parseApprovers("", []).size, 0, "unset COUPON_APPROVERS: nobody can approve");
+  const page = await call({ auth: kim });
   assert.equal(page.status, 200);
-  assert.match(page.body, /goflvotus/);
+  for (const label of ["쿠폰 이름", "VIP 10%", "정률 10%", "최대 할인금액", "최소 구매금액", "적용 상품", "적용 카테고리", "회원등급 제한",
+    "발급일부터 30일", "회원별 발급 제한", "주문당 사용 제한", "SMS 발송", "이메일 발송", "로그인 알림", "goflvotus", "1건"]) assert.ok(page.body.includes(label), label);
   assert.match(page.body, new RegExp(p.terms.requestHash));
   assert.match(page.headers["Content-Security-Policy"], /frame-ancestors 'none'/);
   const token = /name="formToken" value="([^"]+)"/.exec(page.body)[1];
   const form = `requestHash=${p.terms.requestHash}&formToken=${encodeURIComponent(token)}`;
-  assert.equal((await call({ auth: operator, method: "POST", form, origin: "https://evil.example" })).status, 403);
-  assert.equal((await call({ auth: operator, method: "POST", form, site: "cross-site" })).status, 403);
-  assert.equal((await call({ auth: operator, method: "POST", form, origin: null })).status, 403);
-  const ok = await call({ auth: operator, method: "POST", form });
-  assert.deepEqual([ok.status, /samplas-operator 승인/.test(ok.body)], [200, true]);
-  assert.equal((await call({ auth: operator, method: "POST", form })).status, 409, "reused form");
-  assert.equal((await s.flow.execute(p.actionId, ALL)).outcome, "VERIFIED");
+  assert.equal((await call({ auth: kim, method: "POST", form, origin: "https://evil.example" })).status, 403);
+  assert.equal((await call({ auth: kim, method: "POST", form, site: "cross-site" })).status, 403);
+  assert.equal((await call({ auth: kim, method: "POST", form, origin: null })).status, 403);
+  assert.equal((await call({ auth: kim, method: "POST", form, remote: "127.0.0.1" })).status, 401);
+  const ok = await call({ auth: kim, method: "POST", form });
+  assert.deepEqual([ok.status, /kim 승인/.test(ok.body)], [200, true]);
+  assert.equal((await call({ auth: kim, method: "POST", form })).status, 409, "reused form");
+  const report = await s.flow.execute(p.actionId, ALL);
+  assert.deepEqual([report.outcome, report.approver], ["VERIFIED", "kim"]);
+  assert.equal(couponApprover({ socket: {}, headers: { authorization: "Basic " + Buffer.from(kim).toString("base64") } }, approvers), "kim");
 });
 
 test("requester mismatch, scope per kind, preview and approval expiry", async t => {
@@ -207,17 +227,21 @@ test("concurrent: two campaigns approved for the same coupon and member, execute
   assert.ok(same.every(r => r.status === "rejected"), "consumed approvals refuse");
 });
 
-test("uncertain: no resend; verify resolves it from the ledger; a release needs 30 minutes, an empty ledger and operator approval", async t => {
+test("uncertain: no resend; time alone never releases; verify resolves it from the ledger", async t => {
   const s = setup(t, { onDispatch: async () => ({ outcome: "uncertain", httpStatus: null }) });
   const id = await approved(s);
   assert.equal((await s.flow.execute(id, ALL)).items[0].status, "uncertain");
-  const early = await s.flow.preview("release", { campaignId: "recover-1", actionId: id }, ALL);
-  assert.match(early.blocked.join(), /less than 30 minutes/);
-  s.tick(31 * MIN);
+  s.tick(2 * HOUR);
+  assert.match((await s.flow.preview("release", { campaignId: "recover-1", actionId: id }, ALL)).blocked.join(), /less than 24 hours/, "ledger may still lag");
+  s.tick(23 * HOUR);
   const rel = await s.flow.preview("release", { campaignId: "recover-1", actionId: id }, ALL);
   assert.equal(rel.approvable, true, JSON.stringify(rel.blocked));
-  await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "NOT_APPROVED");
-  operatorApproves(s, rel.actionId);
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "NOT_APPROVED", "24 hours plus an empty ledger is not enough");
+  assert.throws(() => operatorApproves(s, rel.actionId, "kim"), e => e.code === "EVIDENCE_REQUIRED", "no admin evidence");
+  for (const bad of [{ adminResult: "FOUND" }, { adminReference: "x" }, { confirm: undefined }, { adminCheckedAt: kst(NOW) }, { adminCheckedAt: kst(s.clock.now + HOUR) }]) {
+    assert.throws(() => operatorApproves(s, rel.actionId, "kim", adminEvidence(s, bad)), e => e.code === "EVIDENCE_REQUIRED", JSON.stringify(bad));
+  }
+  operatorApproves(s, rel.actionId, "kim", adminEvidence(s));
   s.fake.state.ledger[issueKey] = ["8888"];
   await assert.rejects(s.flow.execute(rel.actionId, ALL), e => /ledger shows issue_no 8888/.test(e.message), "a late ledger issue blocks the release");
   const again = await s.flow.verify(id, ALL);
@@ -225,15 +249,23 @@ test("uncertain: no resend; verify resolves it from the ledger; a release needs 
   assert.equal(s.fake.state.dispatched.length, 1, "verify and release never send");
 });
 
-test("release with an empty ledger frees the hold; the next issue needs a fresh preview and approval", async t => {
+test("release with an empty ledger, 24 hours and recorded admin evidence frees the hold; evidence survives a restart", async t => {
   const s = setup(t, { onDispatch: async () => ({ outcome: "rejected", httpStatus: 503 }) });
   const id = await approved(s);
   assert.equal((await s.flow.execute(id, ALL)).outcome, "FAILED");
-  s.tick(31 * MIN);
+  s.tick(25 * HOUR);
   const rel = await s.flow.preview("release", { campaignId: "recover-2", actionId: id }, ALL);
-  operatorApproves(s, rel.actionId);
-  assert.deepEqual((await s.flow.execute(rel.actionId, ALL)).released, [`issue:${issueKey}`]);
-  const next = await s.flow.preview("issue", issueInput({ campaignId: "second-try" }), ALL);
+  operatorApproves(s, rel.actionId, "kim", adminEvidence(s));
+  s.flow.close();
+  const reopened = openCouponWriteFlow({ path: s.path, adapter: s.fake.adapter, now: () => s.clock.now });
+  t.after(() => reopened.close());
+  const view = approvalView(reopened.db, rel.actionId, { now: s.clock.now });
+  assert.deepEqual([view.state, view.approver, view.evidence.adminResult, view.evidence.adminReference], ["approved", "kim", ADMIN_RESULT_NO_ISSUE, "admin-issue-history-2026-12-04.png"]);
+  assert.match((await reopened.preview("issue", issueInput({ campaignId: "too-early" }), ALL)).blocked.join(), /server record exists \(failed\)/, "hold kept until the release executes");
+  assert.deepEqual((await reopened.execute(rel.actionId, ALL)).released, [`issue:${issueKey}`]);
+  const released = reopened.auditLog(rel.actionId).find(e => e.event === "released");
+  assert.deepEqual([released.detail.approver, released.detail.evidence.adminResult], ["kim", ADMIN_RESULT_NO_ISSUE]);
+  const next = await reopened.preview("issue", issueInput({ campaignId: "second-try" }), ALL);
   assert.equal(next.approvable, true, JSON.stringify(next.blocked));
 });
 
@@ -416,4 +448,66 @@ test("MCP: no approve tool; read-only permissions never list or call write tools
   }
   const noFlow = await runReadTool("preview_coupon_issue", issueInput(), {}, { scopes: ["coupon:issue"], writeFlow: () => null });
   assert.equal(noFlow.error.code, "UPSTREAM_UNAVAILABLE");
+});
+
+const fullSpec = { name: "FULL 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 14 },
+  minPurchase: 50000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxUsesPerOrder: 1 };
+// Creates the coupon with one field changed (or removed) in what Cafe24 would read back.
+const createWith = async (t, change) => {
+  const s = setup(t, { onDispatch: async (item, state) => {
+    const row = { coupon_no: "800", ...item.body.request };
+    change(row);
+    state.created.push(row);
+    return { outcome: "submitted", couponNo: "800" };
+  } });
+  return (await s.flow.execute(await approved(s, "create", { campaignId: "create-full", spec: fullSpec }), ALL)).items[0];
+};
+test("create verify compares every requested condition: products, categories, minimum, SMS, login alert, list order ignored", async t => {
+  const same = await createWith(t, row => { row.available_product_list = [34, 12]; row.available_category_list = [{ category_no: 5 }]; row.available_min_price = "50000.00"; });
+  assert.equal(same.status, "verified", JSON.stringify(same.result.verification));
+  for (const [field, value] of [["available_product_list", [12, 99]], ["available_category_list", [6]], ["available_product", "E"],
+    ["available_min_price", "40000"], ["send_sms_for_issue", "T"], ["send_email_for_issue", "T"], ["use_notification_when_login", "T"],
+    ["issue_member_group_no", "3"], ["available_coupon_count_by_order", "2"], ["same_user_reissue", "T"], ["issue_limit", "F"], ["benefit_percentage_max_price", "50000"]]) {
+    const item = await createWith(t, row => { row[field] = value; });
+    assert.equal(item.status, "mismatch", `${field}: ${JSON.stringify(item.result.verification)}`);
+    assert.ok(item.result.verification.diff.some(d => d.field === field), field);
+  }
+});
+
+test("create verify: a requested field missing from the Cafe24 re-read is never VERIFIED", async t => {
+  for (const field of ["send_sms_for_issue", "use_notification_when_login", "available_product_list", "available_min_price"]) {
+    const item = await createWith(t, row => { delete row[field]; });
+    assert.equal(item.status, "uncertain", field);
+    assert.deepEqual(item.result.verification.missingFields, [field]);
+  }
+});
+
+test("approval terms: missing coupon conditions block the preview; approval needs approver and the exact hash", async t => {
+  for (const [field, label] of [["coupon_name", "coupon name"], ["benefit_percentage", "discount rate"], ["available_period_type", "usable period"]]) {
+    const coupon = activeCoupon();
+    delete coupon[field];
+    const s = setup(t, { coupon });
+    const p = await s.flow.preview("issue", issueInput(), ALL);
+    assert.equal(p.approvable, false);
+    assert.match(p.blocked.join(), new RegExp(`approval terms incomplete: ${label}`));
+  }
+  const s = setup(t);
+  const p = await s.flow.preview("issue", issueInput(), ALL);
+  const view = approvalView(s.flow.db, p.actionId, { now: s.clock.now });
+  assert.throws(() => recordApproval(s.flow.db, { actionId: p.actionId, requestHash: view.requestHash, formToken: view.formToken, approver: "", now: s.clock.now }), e => e.code === "ACCESS_DENIED");
+  assert.throws(() => recordApproval(s.flow.db, { actionId: p.actionId, requestHash: undefined, formToken: view.formToken, approver: "kim", now: s.clock.now }), e => e.code === "CONFLICT");
+  assert.equal(s.fake.state.dispatched.length, 0);
+  const create = await s.flow.preview("create", { campaignId: "create-terms", spec: fullSpec }, ALL);
+  assert.deepEqual([create.terms.coupon.products, create.terms.coupon.notifications, create.terms.coupon.minPurchase.minPrice],
+    [{ mode: "I", ids: [12, 34] }, { sms: "F", email: "F", loginAlert: "F" }, 50000]);
+});
+
+// Orders/products/analytics version isolation stays covered by test/cafe24-orders-api-version.test.mjs (unchanged, passing).
+test("Cafe24 API version: coupon writes send 2026-06-01 (or COUPON_WRITE_API_VERSION); the global resolvers are untouched", async () => {
+  assert.equal(couponWriteApiVersion({}), "2026-06-01");
+  assert.equal(couponWriteApiVersion({ COUPON_WRITE_API_VERSION: "2026-09-01" }), "2026-09-01");
+  assert.equal(couponWriteApiVersion({ COUPON_WRITE_API_VERSION: "latest" }), "2026-06-01");
+  const source = (await import("node:fs")).readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
+  assert.match(source, /return env\.CAFE24_API_VERSION \|\| env\.CAFE24_ADMIN_API_VERSION \|\| "2025-06-01";/);
+  assert.equal((source.match(/couponWriteApiVersion\(env\)/g) || []).length, 1, "only cafe24CouponWrite uses the coupon write version");
 });

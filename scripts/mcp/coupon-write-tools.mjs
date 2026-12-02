@@ -1,7 +1,7 @@
 // COUPON DIRECTOR STEP 07 / 07-B: coupon write tools. Separate Auth0 permissions (coupon:create, coupon:update, coupon:issue);
 // read-only permissions never list or call these tools. Every write is PREVIEW -> OPERATOR APPROVAL -> EXECUTE (reserve,
-// one dispatch, verify) through scripts/coupon-write-flow.mjs. There is no MCP approve tool: the operator approves on
-// /api/coupon-approvals/<actionId> with the operator credential, which the MCP server never holds or sends.
+// one dispatch, verify) through scripts/coupon-write-flow.mjs. There is no MCP approve tool: a personal approver
+// (COUPON_APPROVERS) approves on /api/coupon-approvals/<actionId>; the MCP server holds no such credential.
 import { ToolError, envelope } from "./upstream.mjs";
 import { FlowError, KIND_SCOPE } from "../coupon-write-flow.mjs";
 
@@ -33,7 +33,7 @@ const flowOf = ctx => {
 };
 const previewResult = (tool, out) => envelope(tool, out, { source, completeness: "COMPLETE",
   notes: [NOT_DONE, out.approvable
-    ? "Show this preview to the user. The operator must open approvalPath on the SAMPLAS server and approve it there with the operator login; you cannot approve it. After the operator says it is approved, call execute_coupon_action with the actionId within 10 minutes."
+    ? "Show this preview to the user. A personal coupon approver must open approvalPath on the SAMPLAS server and approve it there; you cannot approve it. After the approver says it is approved, call execute_coupon_action with the actionId within 10 minutes."
     : "Blocked: fix the reasons and preview again. No approval is possible for this preview."] });
 const reportResult = (tool, out) => envelope(tool, out, { source, completeness: out.outcome === "VERIFIED" ? "COMPLETE" : "PARTIAL",
   notes: ["Success is only what verification re-read from Cafe24 (outcome VERIFIED).",
@@ -70,7 +70,7 @@ export const COUPON_WRITE_TOOLS = [
   },
   {
     name: "preview_coupon_release", title: "Preview releasing the hold of an unresolved coupon action",
-    description: "Recovery for an earlier action left failed, uncertain, mismatched or not sent. Re-reads Cafe24 (issue ledger, coupon state or coupon list) and offers to release the hold only when Cafe24 shows the write did not happen and the record is at least 30 minutes old. Needs operator approval like any write. Sends nothing to Cafe24.",
+    description: "Recovery for an earlier action left failed, uncertain, mismatched or not sent. Re-reads Cafe24 (issue ledger, coupon state or coupon list) and offers to release the hold only when Cafe24 shows the write did not happen and the record is at least 24 hours old. The approver must also record a check of the Cafe24 admin issue history. Sends nothing to Cafe24.",
     input: strict({ campaignId, actionId: uuid }, ["campaignId", "actionId"]),
     anyScopes: WRITE_SCOPES, annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_release", async () => previewResult("preview_coupon_release", await flowOf(ctx).preview("release", args, ctx)))

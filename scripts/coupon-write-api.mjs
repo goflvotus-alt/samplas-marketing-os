@@ -10,6 +10,10 @@ import { isAuthorizedCouponRead } from "./coupon-read-api.mjs";
 import { payloadHash } from "./coupon-write-flow.mjs";
 
 export const COUPON_WRITE_PREFIX = "/api/coupon-writer/";
+// Cafe24 versions requests by date header. The write fields come from docs 2026-06-01, the only version the public docs
+// serve (2026-12-03). Coupon writes send that version; COUPON_WRITE_API_VERSION overrides it. Live support UNVERIFIED.
+export const COUPON_WRITE_API_VERSION_DEFAULT = "2026-06-01";
+export const couponWriteApiVersion = env => /^\d{4}-\d{2}-\d{2}$/.test(String(env?.COUPON_WRITE_API_VERSION || "")) ? env.COUPON_WRITE_API_VERSION : COUPON_WRITE_API_VERSION_DEFAULT;
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
 const MAX_BODY = 32 * 1024;
 export const CREATE_FIELDS = new Set(["issue_type", "issue_sub_type", "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login",

@@ -3,20 +3,23 @@
 // before any external call, an audit table, and no automatic resend.
 // 07-B:
 // - Holds are per coupon and member (issue:<coupon>:<member>), not per campaign: a new campaignId never bypasses a
-//   reserved, uncertain, failed or mismatched issue. Only verify (ledger re-read) or an approved release clears it.
-// - Approval is recorded only by the operator approval page (scripts/coupon-approval-page.mjs, operator Basic auth).
-//   MCP can preview, execute an operator-approved action and verify, but cannot approve.
+//   reserved, uncertain, failed or mismatched issue. Only verify (ledger re-read) or an approved release with recorded
+//   admin-history evidence clears it.
+// - Approval is recorded only by the approval page (scripts/coupon-approval-page.mjs, personal COUPON_APPROVERS).
+//   MCP can preview, execute an approved action and verify, but cannot approve.
 // - Create success is decided by a before/after coupon list comparison plus a field-by-field match.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
-import { buildCreateRequest, COMPARED_FIELDS, diffFields, SpecError } from "./coupon-write-spec.mjs";
+import { buildCreateRequest, diffFields, SpecError, verifyFields } from "./coupon-write-spec.mjs";
 
 export const TTL_MS = 10 * 60 * 1000;
-// A release re-reads Cafe24 only for items untouched this long, so a late ledger write is not mistaken for "not issued".
-export const RELEASE_MIN_AGE_MS = 30 * 60 * 1000;
+// STEP 07-C: Cafe24 documents no upper bound for issue-ledger lag, so a release needs 24 hours since the last change,
+// an empty Cafe24 re-read AND the operator's recorded check of the admin issue history. Time alone never releases.
+export const RELEASE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+export const ADMIN_RESULT_NO_ISSUE = "NO_ISSUE_IN_ADMIN_HISTORY";
 export const KIND_SCOPE = { create: "coupon:create", status: "coupon:update", issue: "coupon:issue" };
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
 const COUPON_NO = /^\d{1,30}$/;
@@ -38,6 +41,34 @@ const CONDITION_FIELDS = ["coupon_no", "issue_type", "issue_sub_type", "deleted"
   "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count", "issue_max_count_by_user"];
 const conditionHash = coupon => sha(CONDITION_FIELDS.map(f => [f, coupon?.[f] ?? null]));
 
+// The conditions the operator sees on the approval page, from a Cafe24 coupon row or a create request (same field names).
+// They are part of the approved request hash, so what is shown is what executes.
+export function couponTermsOf(c) {
+  if (!c) return null;
+  const v = f => c[f] ?? null;
+  return { couponNo: v("coupon_no"), name: v("coupon_name"),
+    benefit: { type: v("benefit_type"), amount: v("benefit_price"), percent: v("benefit_percentage"), maxDiscount: v("benefit_percentage_max_price"), roundUnit: v("benefit_percentage_round_unit") },
+    minPurchase: { priceType: v("available_price_type"), orderPriceType: v("available_order_price_type"), minPrice: v("available_min_price") },
+    scope: v("available_scope"),
+    products: { mode: v("available_product"), ids: v("available_product_list") },
+    categories: { mode: v("available_category"), ids: v("available_category_list") },
+    memberGrade: { no: v("issue_member_group_no"), name: v("issue_member_group_name") },
+    period: { type: v("available_period_type"), begin: v("available_begin_datetime"), end: v("available_end_datetime"), daysFromIssue: v("available_day_from_issued") },
+    perMember: { issueLimit: v("issue_limit"), sameUserReissue: v("same_user_reissue"), maxIssueCount: v("issue_max_count"), maxIssueCountByUser: v("issue_max_count_by_user") },
+    perOrder: v("available_coupon_count_by_order"),
+    notifications: { sms: v("send_sms_for_issue"), email: v("send_email_for_issue"), loginAlert: v("use_notification_when_login") } };
+}
+// Terms an operator cannot approve without: name, benefit value and period.
+function missingTerms(t) {
+  const missing = [];
+  if (!t?.name) missing.push("coupon name");
+  if (!t?.benefit.type) missing.push("benefit type");
+  else if (t.benefit.type === "A" && t.benefit.amount == null) missing.push("discount amount");
+  else if (t.benefit.type === "B" && t.benefit.percent == null) missing.push("discount rate");
+  if (!t?.period.type) missing.push("usable period");
+  return missing;
+}
+
 export function openStore(path) {
   mkdirSync(dirname(path), { recursive: true });
   closeSync(openSync(path, "a", 0o600));
@@ -50,7 +81,8 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS actions (
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, campaign TEXT NOT NULL, requester TEXT NOT NULL, input TEXT NOT NULL,
       terms TEXT NOT NULL, request_hash TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL,
-      form_token_hash TEXT, approver TEXT, approved_at INTEGER, approval_expires INTEGER, consumed INTEGER NOT NULL DEFAULT 0
+      form_token_hash TEXT, approver TEXT, approved_at INTEGER, approval_expires INTEGER, consumed INTEGER NOT NULL DEFAULT 0,
+      evidence TEXT
     );
     CREATE TABLE IF NOT EXISTS items (
       key TEXT PRIMARY KEY, action_id TEXT NOT NULL, seq INTEGER NOT NULL, target TEXT NOT NULL, method TEXT NOT NULL,
@@ -84,7 +116,8 @@ export function approvalView(db, actionId, { now = Date.now() } = {}) {
   if (!a) return null;
   const view = { actionId: a.id, kind: a.kind, campaignId: a.campaign, requester: a.requester, state: a.state,
     terms: JSON.parse(a.terms), requestHash: a.request_hash, expiresAt: new Date(a.expires).toISOString(),
-    approver: a.approver, approvalExpiresAt: a.approval_expires ? new Date(a.approval_expires).toISOString() : null, formToken: null };
+    approver: a.approver, approvalExpiresAt: a.approval_expires ? new Date(a.approval_expires).toISOString() : null,
+    evidence: a.evidence ? JSON.parse(a.evidence) : null, formToken: null };
   if (a.state === "previewed" && a.expires > now) {
     view.formToken = randomBytes(24).toString("base64url");
     db.prepare("UPDATE actions SET form_token_hash = ? WHERE id = ?").run(sha(view.formToken), a.id);
@@ -92,8 +125,23 @@ export function approvalView(db, actionId, { now = Date.now() } = {}) {
   return view;
 }
 
+// A release needs the operator's own check of the Cafe24 admin issue history, made after the waiting period.
+function checkEvidence(terms, evidence, now) {
+  const e = evidence ?? {};
+  const at = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(e.adminCheckedAt ?? "")) ? Date.parse(`${e.adminCheckedAt}:00+09:00`) : NaN;
+  const reference = String(e.adminReference ?? "").trim();
+  const problems = [];
+  if (!(at <= now)) problems.push("admin check time (KST) missing or in the future");
+  else if (at < Date.parse(terms.adminCheckNotBefore)) problems.push(`admin check must be made after ${terms.adminCheckNotBefore}`);
+  if (e.adminResult !== ADMIN_RESULT_NO_ISSUE) problems.push("admin issue history result must be 'no issue found'");
+  if (reference.length < 5 || reference.length > 200) problems.push("evidence reference (5-200 characters, e.g. screenshot file) missing");
+  if (e.confirm !== "yes") problems.push("confirmation not ticked");
+  if (problems.length) refuse("EVIDENCE_REQUIRED", `release not approved: ${problems.join("; ")}`);
+  return { adminCheckedAt: new Date(at).toISOString(), adminResult: e.adminResult, adminReference: reference };
+}
+
 // Records the operator's approval. Binds approver, request hash, expiry and one use; the form token works once.
-export function recordApproval(db, { actionId, requestHash, formToken, approver, now = Date.now(), ttlMs = TTL_MS }) {
+export function recordApproval(db, { actionId, requestHash, formToken, approver, evidence, now = Date.now(), ttlMs = TTL_MS }) {
   return transaction(db, () => {
     const a = db.prepare("SELECT * FROM actions WHERE id = ?").get(String(actionId));
     if (!a) refuse("NOT_FOUND", "unknown action");
@@ -104,10 +152,11 @@ export function recordApproval(db, { actionId, requestHash, formToken, approver,
     }
     if (String(requestHash) !== a.request_hash) refuse("CONFLICT", "the approved content differs from the preview");
     if (!approver) refuse("ACCESS_DENIED", "approver unknown");
+    const kept = a.kind === "release" ? checkEvidence(JSON.parse(a.terms), evidence, now) : null;
     const approvalExpires = now + ttlMs;
-    db.prepare("UPDATE actions SET state = 'approved', form_token_hash = NULL, approver = ?, approved_at = ?, approval_expires = ? WHERE id = ?")
-      .run(String(approver), now, approvalExpires, a.id);
-    auditRow(db, now, `operator:${approver}`, a.id, "approved", { requestHash: a.request_hash });
+    db.prepare("UPDATE actions SET state = 'approved', form_token_hash = NULL, approver = ?, approved_at = ?, approval_expires = ?, evidence = ? WHERE id = ?")
+      .run(String(approver), now, approvalExpires, kept ? JSON.stringify(kept) : null, a.id);
+    auditRow(db, now, `operator:${approver}`, a.id, "approved", { requestHash: a.request_hash, ...(kept ? { evidence: kept } : {}) });
     return { actionId: a.id, approver: String(approver), expiresAt: new Date(approvalExpires).toISOString() };
   });
 }
@@ -155,12 +204,10 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       members.push({ memberId, ok: !reasons.length, reasons });
     }
     for (const m of members) if (!m.ok) blocked.push(`${m.memberId}: ${m.reasons.join("; ")}`);
-    const benefit = coupon ? { type: coupon.benefit_type ?? null, amount: coupon.benefit_price ?? null, percent: coupon.benefit_percentage ?? null,
-      maxDiscount: coupon.benefit_percentage_max_price ?? null } : null;
-    const period = coupon ? { type: coupon.available_period_type ?? null, begin: coupon.available_begin_datetime ?? null,
-      end: coupon.available_end_datetime ?? null, daysFromIssue: coupon.available_day_from_issued ?? null } : null;
+    const shown = couponTermsOf(coupon);
+    if (coupon && missingTerms(shown).length) blocked.push(`approval terms incomplete: ${missingTerms(shown).join(", ")} not readable`);
     return { blocked, conditionHash: conditionHash(coupon), members,
-      terms: { couponNo, couponName: coupon?.coupon_name ?? null, memberIds, issueCount: memberIds.length, benefit, period, issuanceState: issuanceState ?? null, sms: false } };
+      terms: { couponNo, coupon: shown, memberIds, issueCount: memberIds.length, issuanceState: issuanceState ?? null, issueSms: false } };
   }
   async function statusChecks({ couponNo, status }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
@@ -170,7 +217,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (coupon && issuanceState === "UNVERIFIED") blocked.push("current issuance state UNVERIFIED");
     else if (coupon && issuanceState === target) blocked.push(`coupon already ${target}`);
     return { blocked, conditionHash: conditionHash(coupon),
-      terms: { couponNo, couponName: coupon?.coupon_name ?? null, change: { field: "issuanceState", before: issuanceState ?? null, after: target } } };
+      terms: { couponNo, coupon: couponTermsOf(coupon), change: { field: "issuanceState", before: issuanceState ?? null, after: target } } };
   }
   async function createChecks({ spec, replacesCouponNo }) {
     let built;
@@ -181,7 +228,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const blocked = built.unsupported.map(u => `unsupported: ${u.request}`);
     const holds = holdsFor(`create:${sha(built.request)}`);
     if (holds.length) blocked.push(`the same create request already has a server record (${holds.map(r => r.status).join(", ")}); it is never resent`);
-    const terms = { request: built.request, unsupported: built.unsupported };
+    const terms = { coupon: couponTermsOf(built.request), request: built.request, unsupported: built.unsupported };
     if (replacesCouponNo) {
       const old = await adapter.readCoupon(replacesCouponNo);
       terms.replaces = old ? { couponNo: replacesCouponNo, diff: diffFields(old, built.request),
@@ -200,7 +247,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (!rows.length) blocked.push("no open server record for this action");
     for (const row of rows) {
       const t = JSON.parse(row.target);
-      if (now() - row.updated < releaseMinAgeMs) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 60000} minutes ago; wait, then verify`); continue; }
+      if (now() - row.updated < releaseMinAgeMs) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 3_600_000} hours ago; wait, then verify`); continue; }
       if (target.kind === "issue") {
         const ledger = await adapter.readIssues(t.couponNo, t.memberId);
         if (!ledger.complete || ledger.rows.some(r => r.member_id !== t.memberId)) blocked.push(`${row.key}: issue ledger UNVERIFIED`);
@@ -217,7 +264,11 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         else releasable.push(row.key);
       }
     }
-    return { blocked, conditionHash: sha(releasable), releasable, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable } };
+    const latest = Math.max(0, ...rows.map(row => row.updated));
+    return { blocked, conditionHash: sha(releasable), releasable, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable,
+      targets: rows.filter(row => releasable.includes(row.key)).map(row => ({ ...JSON.parse(row.target), status: row.status, before: undefined })),
+      adminCheckNotBefore: new Date(latest + releaseMinAgeMs).toISOString(),
+      evidenceRequired: "Operator checks the Cafe24 admin issue history (쿠폰 발급내역) for each target and records time, result and a reference." } };
   }
   const checksFor = { issue: issueChecks, status: statusChecks, create: createChecks, release: releaseChecks };
 
@@ -257,7 +308,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   }
   // The approval binds this hash: kind, every exact Cafe24-bound request, and the coupon's issue-relevant conditions.
   const requestHashOf = (kind, input, checks) => sha({ kind, items: itemsFor(kind, input, checks).map(({ key, method, path, body }) => ({ key, method, path, body })),
-    conditions: checks.conditionHash, release: checks.releasable ?? null });
+    conditions: checks.conditionHash, release: checks.releasable ?? null, terms: checks.terms });
 
   async function preview(kind, rawInput, ctx) {
     const input = validate(kind, rawInput);
@@ -300,9 +351,10 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const changed = requestHashOf(a.kind, input, checks) !== a.request_hash;
     if (checks.blocked.length || changed) blockedState([...checks.blocked, ...(changed ? ["conditions or request changed after approval"] : [])]);
     if (a.kind === "release") {
+      if (!a.evidence) blockedState(["release approval has no recorded admin evidence"]);
       tx(() => {
         for (const key of checks.releasable) db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ?").run(`released:${randomUUID()}:${key}`, now(), key);
-        audit(actorOf(ctx), a.id, "released", { keys: checks.releasable, of: input.actionId });
+        audit(actorOf(ctx), a.id, "released", { keys: checks.releasable, of: input.actionId, approver: a.approver, evidence: JSON.parse(a.evidence) });
         db.prepare("UPDATE actions SET state = 'done' WHERE id = ?").run(a.id);
       });
       return { actionId: a.id, kind: "release", approver: a.approver, outcome: "VERIFIED", released: checks.releasable };
@@ -342,24 +394,27 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     db.prepare("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ?").run(status, JSON.stringify(result ?? null), now(), key);
   }
 
+  // Create verification: only a coupon new since the before-list counts, and every requested field must be readable and equal.
+  // A missing field cannot be compared, so it stays uncertain, never VERIFIED.
   async function verifyCreate(row, target, result) {
     const request = JSON.parse(row.body).request;
     const list = await adapter.listCoupons();
     if (!list.complete) return { next: null, evidence: { reason: "coupon list incomplete" } };
     const before = new Set(target.before ?? []);
     const named = list.rows.filter(c => !before.has(String(c.coupon_no)) && c.coupon_name === request.coupon_name);
+    const judge = (coupon, basis) => {
+      const { missing, diff } = verifyFields(coupon, request);
+      const evidence = { couponNo: String(coupon.coupon_no), basis, diff, missingFields: missing };
+      return { next: diff.length ? "mismatch" : missing.length ? "uncertain" : "verified", evidence };
+    };
     const returned = result?.couponNo ? String(result.couponNo) : null;
     if (returned) {
       const found = list.rows.find(c => String(c.coupon_no) === returned);
       if (!found) return { next: row.status === "submitted" ? "mismatch" : null, evidence: { reason: "returned coupon_no not in the coupon list", couponNo: returned } };
       if (before.has(returned)) return { next: "mismatch", evidence: { reason: "returned coupon_no existed before the create", couponNo: returned } };
-      const diff = diffFields(found, request, COMPARED_FIELDS);
-      return { next: diff.length ? "mismatch" : "verified", evidence: { couponNo: returned, diff } };
+      return judge(found, "returned coupon_no");
     }
-    if (named.length === 1) {
-      const diff = diffFields(named[0], request, COMPARED_FIELDS);
-      return { next: diff.length ? "mismatch" : "verified", evidence: { couponNo: String(named[0].coupon_no), diff, basis: "the only new coupon with this name" } };
-    }
+    if (named.length === 1) return judge(named[0], "the only new coupon with this name");
     if (named.length > 1) return { next: "uncertain", evidence: { reason: "several new coupons with this name; ambiguous", couponNos: named.map(c => String(c.coupon_no)) } };
     return { next: row.status === "submitted" ? "mismatch" : null, evidence: { reason: "no new coupon with this name" } };
   }
