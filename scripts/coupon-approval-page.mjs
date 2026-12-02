@@ -4,6 +4,7 @@
 //                                        SMS/e-mail/login alert, members and count, request hash) and a one-use approve form.
 // POST /api/coupon-approvals/<actionId>  records the approval (personal approver, request hash, 10-minute expiry, one use;
 //                                        a release also records the operator's admin-history evidence).
+// STEP 07-F: every auth attempt is logged with a reason code (checkCouponApprover); the response stays 401.
 // STEP 07-C: approvers are personal entries in COUPON_APPROVERS ("name:sha256(password)" separated by spaces or newlines).
 // The server keeps only password hashes, so neither the environment nor any automation credential can approve.
 // SAMPLAS_OPERATOR_BASIC_AUTH (shared with upload automation) is no longer accepted. Loopback requests are refused, and
@@ -19,32 +20,89 @@ const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const sha256 = value => createHash("sha256").update(String(value)).digest("hex");
 const ENTRY = /^([a-z0-9][a-z0-9._-]{1,31}):([0-9a-f]{64})$/;
 
-// Parses COUPON_APPROVERS. An entry whose hash equals the password of any automation credential is dropped.
-export function parseApprovers(config, automationCredentials = []) {
-  const automationHashes = new Set(automationCredentials.filter(Boolean).map(c => String(c)).filter(c => c.includes(":"))
-    .map(c => sha256(c.slice(c.indexOf(":") + 1))));
-  const approvers = new Map();
-  for (const entry of String(config || "").split(/\s+/).filter(Boolean)) {
-    const m = ENTRY.exec(entry);
-    if (m && !automationHashes.has(m[2]) && !approvers.has(m[1])) approvers.set(m[1], m[2]);
-  }
-  return approvers;
+// STEP 07-F: auth failure reasons for the server log only. The HTTP answer stays a plain 401 for every reason.
+export const APPROVAL_AUTH_REASONS = ["APPROVER_CONFIG_MISSING", "APPROVER_CONFIG_INVALID", "LOOPBACK_DENIED", "NO_CREDENTIALS",
+  "AUTOMATION_CREDENTIAL_DENIED", "USERNAME_MISMATCH", "PASSWORD_MISMATCH"];
+
+// What is wrong with one COUPON_APPROVERS token, as categories only (never the hash or a password).
+function tokenProblems(token) {
+  const problems = [];
+  if (/^["']|["']$/.test(token)) problems.push("QUOTED");
+  if (/[,;]/.test(token)) problems.push("COMMA_OR_SEMICOLON");
+  const sep = token.indexOf(":");
+  if (sep < 0) return [...problems, "NO_SEPARATOR"];
+  const name = token.slice(0, sep).replace(/^["']/, "");
+  const hash = token.slice(sep + 1).replace(/["']$/, "");
+  if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(name)) problems.push(/[A-Z]/.test(name) ? "NAME_UPPERCASE" : "NAME_FORMAT");
+  if (/^[0-9a-fA-F]{64}$/.test(hash) && /[A-F]/.test(hash)) problems.push("HASH_UPPERCASE");
+  else if (!/^[0-9a-f]{64}$/.test(hash)) problems.push(hash.includes(":") ? "EXTRA_SEPARATOR" : `HASH_LENGTH_${Math.min(hash.length, 999)}`);
+  return problems;
 }
 
-// Returns the personal approver name, or null. Never accepts loopback callers (the MCP server reaches this host over
-// loopback), a Bearer token, or a name that is not a COUPON_APPROVERS entry.
-export function couponApprover(req, approvers) {
-  if (LOOPBACK.has(req?.socket?.remoteAddress)) return null;
+// Parses COUPON_APPROVERS. An entry whose hash equals the password of any automation credential is dropped.
+// The returned Map (name -> password hash) also carries .diagnostics (counts and categories only) for the auth log.
+export function parseApprovers(config, automationCredentials = []) {
+  const automation = automationCredentials.filter(Boolean).map(c => String(c)).filter(c => c.includes(":"));
+  const automationPasswordHashes = new Set(automation.map(c => sha256(c.slice(c.indexOf(":") + 1))));
+  const approvers = new Map();
+  const diagnostics = { present: Boolean(String(config || "").trim()), tokens: 0, invalid: [], invalidNames: new Set(), droppedAutomation: new Set(),
+    automationCredentialHashes: new Set(automation.map(sha256)), automationPasswordHashes };
+  for (const entry of String(config || "").split(/\s+/).filter(Boolean)) {
+    diagnostics.tokens += 1;
+    const m = ENTRY.exec(entry);
+    if (!m) {
+      diagnostics.invalid.push({ token: diagnostics.tokens, problems: tokenProblems(entry) });
+      diagnostics.invalidNames.add(entry.split(":")[0].replace(/^["']/, "").toLowerCase());
+    }
+    else if (automationPasswordHashes.has(m[2])) diagnostics.droppedAutomation.add(m[1]);
+    else if (!approvers.has(m[1])) approvers.set(m[1], m[2]);
+  }
+  return Object.assign(approvers, { diagnostics });
+}
+
+const remoteClass = address => LOOPBACK.has(address) ? "loopback"
+  : /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|::ffff:(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)|f[cd])/i.test(String(address || "")) ? "private"
+  : address ? "public" : "unknown";
+
+// Decides one request. Returns { name } on success or { name: null, reason, detail } (detail: categories, counts and
+// booleans only). Never accepts loopback callers (the MCP server reaches this host over loopback), a Bearer token, an
+// automation credential, or a name that is not a COUPON_APPROVERS entry.
+export function checkCouponApprover(req, approvers) {
+  const d = approvers?.diagnostics ?? { present: Boolean(approvers?.size), tokens: approvers?.size ?? 0, invalid: [], invalidNames: new Set(), droppedAutomation: new Set(),
+    automationCredentialHashes: new Set(), automationPasswordHashes: new Set() };
+  const remote = remoteClass(req?.socket?.remoteAddress);
+  const fail = (reason, detail = {}) => ({ name: null, reason, detail: { remote, ...detail } });
+  if (!d.present) return fail("APPROVER_CONFIG_MISSING");
+  if (!approvers.size) return fail("APPROVER_CONFIG_INVALID", { tokens: d.tokens, invalid: d.invalid, droppedAutomation: d.droppedAutomation.size });
+  if (remote === "loopback") return fail("LOOPBACK_DENIED");
   const auth = String(req?.headers?.authorization || "");
-  if (!auth.startsWith("Basic ")) return null;
+  if (!auth.startsWith("Basic ")) return fail("NO_CREDENTIALS", { scheme: auth ? auth.split(" ")[0].slice(0, 10) : "none" });
   const decoded = Buffer.from(auth.slice(6), "base64").toString("utf8");
   const sep = decoded.indexOf(":");
-  if (sep <= 0) return null;
+  if (sep <= 0) return fail("NO_CREDENTIALS", { scheme: "Basic", malformed: true });
   const name = decoded.slice(0, sep);
+  const password = decoded.slice(sep + 1);
+  if (d.automationCredentialHashes.has(sha256(decoded)) || d.automationPasswordHashes.has(sha256(password)) || d.droppedAutomation.has(name)) {
+    return fail("AUTOMATION_CREDENTIAL_DENIED");
+  }
   const expected = approvers.get(name) ?? "0".repeat(64);
-  const ok = timingSafeEqual(Buffer.from(sha256(decoded.slice(sep + 1))), Buffer.from(expected));
-  return ok && approvers.has(name) ? name : null;
+  const ok = timingSafeEqual(Buffer.from(sha256(password)), Buffer.from(expected));
+  if (!approvers.has(name)) {
+    return fail("USERNAME_MISMATCH", { registeredNames: approvers.size, caseDiffers: [...approvers.keys()].some(n => n === name.toLowerCase()),
+      nameHasNonAscii: /[^\x20-\x7e]/.test(name), nameInInvalidToken: d.invalidNames.has(name.toLowerCase()), invalidTokens: d.invalid });
+  }
+  if (!ok) {
+    // Hints about how the registered hash was made; each is a yes/no comparison, never a value.
+    const hint = sha256(`${password}\n`) === expected ? "HASH_HAS_TRAILING_NEWLINE"
+      : sha256(password.trim()) === expected ? "PASSWORD_HAS_SURROUNDING_SPACES"
+      : sha256(Buffer.from(auth.slice(6), "base64").toString("latin1").slice(sep + 1)) === expected ? "PASSWORD_ENCODING_LATIN1"
+      : "NONE";
+    return fail("PASSWORD_MISMATCH", { approver: name, hint, passwordHasNonAscii: /[^\x20-\x7e]/.test(password) });
+  }
+  return { name, reason: null, detail: { remote } };
 }
+
+export const couponApprover = (req, approvers) => checkCouponApprover(req, approvers).name;
 
 function page(res, status, title, body) {
   res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
@@ -120,8 +178,11 @@ function sameOrigin(req) {
   }
 }
 
-export async function handleCouponApprovalRequest(req, res, url, { approvers, store, now = Date.now }) {
-  const approver = couponApprover(req, approvers);
+export async function handleCouponApprovalRequest(req, res, url, { approvers, store, now = Date.now, log = () => {} }) {
+  const auth = checkCouponApprover(req, approvers);
+  const approver = auth.name;
+  // Server log only: reason code and safe detail. No password, hash, Authorization header, cookie or token is logged.
+  log({ event: "coupon_approval_auth", result: approver ? "OK" : auth.reason, method: req.method, ...(approver ? { approver } : {}), ...auth.detail });
   if (!approver) {
     res.writeHead(401, { "WWW-Authenticate": 'Basic realm="SAMPLAS coupon approval", charset="UTF-8"', "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     return res.end("쿠폰 승인자 개인 인증이 필요합니다.");

@@ -277,7 +277,9 @@ const server = isMainModule ? createServer(async (req, res) => {
     if (url.pathname.startsWith(COUPON_APPROVAL_PREFIX)) return handleCouponApprovalRequest(req, res, url, {
       approvers: parseApprovers(env.COUPON_APPROVERS, [env.SAMPLAS_OPERATOR_BASIC_AUTH, env.COUPON_WRITE_BASIC_AUTH, env.COUPON_READ_BASIC_AUTH,
         env.MEMBER_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.INSTAGRAM_TAG_REGISTRATION_BASIC_AUTH, env.INSTAGRAM_PUBLISH_STATUS_BASIC_AUTH]),
-      store: () => (couponWriteStore ||= openCouponWriteStore(couponWriteDb)) });
+      store: () => (couponWriteStore ||= openCouponWriteStore(couponWriteDb)),
+      // STEP 07-F: reason codes in the Render log; the entry holds no secret (see checkCouponApprover).
+      log: entry => console.warn(`[coupon-approval-auth] ${JSON.stringify(entry)}`) });
     if (url.pathname.startsWith(MEMBER_READ_PREFIX)) return handleMemberReadRequest(req, res, url, { credential: env.MEMBER_READ_BASIC_AUTH, otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // Default deny for every /api/ route (2026-10-07): business data is private. Every /api request needs a
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.

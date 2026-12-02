@@ -134,6 +134,25 @@ Now:
 
 Writes stay blocked (`COUPON_WRITES` unset, `COUPON_APPROVERS` unset) until the owner accepts this limit and sets both.
 
+### Approval auth diagnostics (STEP 07-F)
+
+Every request to `/api/coupon-approvals/*` writes one Render log line: `[coupon-approval-auth] {"event":"coupon_approval_auth","result":...}`. The HTTP answer stays a plain 401 for every failure.
+
+| `result` | Meaning | Safe detail logged |
+| --- | --- | --- |
+| `APPROVER_CONFIG_MISSING` | `COUPON_APPROVERS` empty or not loaded (for example saved without a redeploy) | — |
+| `APPROVER_CONFIG_INVALID` | No valid entry | token count; per token one of `NAME_UPPERCASE`, `NAME_FORMAT`, `HASH_UPPERCASE`, `HASH_LENGTH_n`, `QUOTED`, `COMMA_OR_SEMICOLON`, `NO_SEPARATOR`, `EXTRA_SEPARATOR`; dropped-automation count |
+| `LOOPBACK_DENIED` | Socket peer is loopback | `remote` class |
+| `NO_CREDENTIALS` | No Basic header, which is normal on the first prompt, or a Bearer/malformed header | auth scheme name only |
+| `AUTOMATION_CREDENTIAL_DENIED` | Credential or password equals an automation or gateway credential, or the name's entry was dropped for that reason | — |
+| `USERNAME_MISMATCH` | Typed name is not a valid entry | `caseDiffers`, `nameInInvalidToken`, `nameHasNonAscii`, invalid token categories |
+| `PASSWORD_MISMATCH` | Name found, password hash differs | approver name (registered); `hint`: `HASH_HAS_TRAILING_NEWLINE`, `PASSWORD_HAS_SURROUNDING_SPACES`, `PASSWORD_ENCODING_LATIN1` or `NONE`; `passwordHasNonAscii` |
+| `OK` | Approver authenticated | approver name |
+
+- Every entry also has `method` and `remote`, one of `loopback`, `private`, `public` or `unknown`. The address itself is not logged.
+- **Never logged:** passwords, hashes, the `Authorization` header, cookies, tokens, unregistered typed names.
+- A test checks that none of these appear in the log entries.
+
 ## 5. Duplicate prevention and recovery (07-B TASK A, B)
 
 - **Holds are per target, not per campaign.**
