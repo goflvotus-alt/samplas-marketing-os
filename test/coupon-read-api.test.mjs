@@ -29,10 +29,10 @@ async function call(path, { method = "GET", auth = basic(credential), cafe24Get,
   return { ...res, calls };
 }
 function cafe24Body(path) {
-  if (path === "/coupons") return { coupons: [{ coupon_no: couponNo, coupon_name: "First", issue_type: "M", secret_field: "x" }] };
+  if (path === "/coupons") return { coupons: [{ coupon_no: couponNo, coupon_name: "First", issue_type: "M", issued_count: 3, secret_field: "x" }] };
   if (path.endsWith("/issues")) return { issues: [{ coupon_no: couponNo, issue_no: "1", member_id: "alice", used_coupon: "F", member_email: "a@example.com" }] };
   if (path === "/orders/coupons") return { coupons: [{ order_id: "20270110-0000001", coupon_code: couponNo, coupon_value: "10000" }] };
-  return { order: { order_id: "20270110-0000001", member_id: "alice", member_email: "a@example.com", billing_name: "Kim",
+  return { order: { order_id: "20270110-0000001", member_id: "alice", member_email: "a@example.com", billing_name: "Kim", customer_group_no_when_ordering: "2",
     paid: "T", items: [{ order_item_code: "20270110-0000001-01", product_name: "Shirt", refund_bank_account_no: "123", coupon_discount_price: "0.00" }] } };
 }
 
@@ -137,4 +137,17 @@ test("server: coupon routes ignore generic /api credentials and refuse without a
     child.kill("SIGTERM");
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("issued_count and both order-time group field names pass through; the rest of the shape is unchanged", async () => {
+  const coupons = await call("/api/coupon-director/coupons");
+  assert.deepEqual(coupons.body.coupons, [{ coupon_no: couponNo, coupon_name: "First", issue_type: "M", issued_count: 3 }]);
+  assert.deepEqual(Object.keys(coupons.body), ["ok", "source", "coupons", "count", "cafe24Fields"]);
+  const single = await call("/api/coupon-director/orders/20270110-0000001?embed=items");
+  assert.equal(single.body.order.customer_group_no_when_ordering, "2");
+  assert.equal(Object.hasOwn(single.body.order, "group_no_when_ordering"), false);
+  const listStyle = await call("/api/coupon-director/orders/20270110-0000001", {
+    cafe24Get: async () => ({ order: { order_id: "20270110-0000001", group_no_when_ordering: 1 } })
+  });
+  assert.equal(listStyle.body.order.group_no_when_ordering, 1);
 });
