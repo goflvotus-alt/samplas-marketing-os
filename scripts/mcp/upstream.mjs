@@ -39,7 +39,7 @@ export function assertSafeUpstreamRequest(method, path) {
   if (!ALLOWED_UPSTREAM_PATHS.has(path)) throw new ToolError("VALIDATION_FAILED", `Upstream path not allowed: ${String(path).slice(0, 80)}`);
 }
 
-export function createUpstream({ baseUrl, timeoutMs = 20_000 }) {
+export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '' }) {
   async function getJson(path, params = {}) {
     assertSafeUpstreamRequest("GET", path);
     const url = new URL(path, baseUrl);
@@ -68,7 +68,42 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000 }) {
     if (body.ok === false) throw new ToolError("UPSTREAM_UNAVAILABLE", upstreamMessage || "Marketing OS reported an error", { details: { path, status: response.status } });
     return body;
   }
-  return { getJson };
+
+  // Dedicated credential is attached only to fixed Cafe24 coupon read endpoints.
+  async function getCouponJson(path, params = {}) {
+    const fixedPath = path === "/api/coupon-director/coupons" ||
+      path === "/api/coupon-director/orders/coupons" ||
+      /^\/api\/coupon-director\/coupons\/\d{1,30}\/issues$/.test(path) ||
+      /^\/api\/coupon-director\/orders\/\d{8}-\d{7}$/.test(path);
+    if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon upstream path");
+    if (typeof couponCredential !== "string" || !/^[^:]+:.{16,}$/.test(couponCredential))
+      throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway credential is not configured");
+    const url = new URL(path, baseUrl);
+    for (const [key, value] of Object.entries(params)) {
+      if (!["shop_no", "limit", "offset", "order_id", "embed"].includes(key))
+        throw new ToolError("VALIDATION_FAILED", "Unapproved coupon query");
+      if (value !== undefined && value !== null) url.searchParams.set(key, String(value));
+    }
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "GET", redirect: "manual",
+        headers: { Accept: "application/json", Authorization: "Basic " + Buffer.from(couponCredential).toString("base64") },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch {
+      throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway unreachable", { retryable: true });
+    }
+    let body;
+    try { body = await response.json(); } catch { body = null; }
+    if (response.status !== 200 || body?.ok !== true) {
+      const status = response.status;
+      throw new ToolError(status === 401 || status === 403 ? "ACCESS_DENIED" : "UPSTREAM_UNAVAILABLE",
+        "Coupon gateway returned an error", { retryable: status === 429 || status >= 500, details: { status } });
+    }
+    return body;
+  }
+  return { getJson, getCouponJson };
 }
 
 // meta.completeness: COMPLETE | PARTIAL | UNAVAILABLE | UNKNOWN (no coverage info upstream).
