@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { COUPON_TOOLS } from "../scripts/mcp/coupon-tools.mjs";
 import { READ_TOOLS, runReadTool } from "../scripts/mcp/read-tools.mjs";
-import { toolDescriptors } from "../scripts/mcp/mcp-route.mjs";
+import { toolDescriptors, visibleToolsForScopes } from "../scripts/mcp/mcp-route.mjs";
 import { assertSafeUpstreamRequest } from "../scripts/mcp/upstream.mjs";
 
 const tool = name => COUPON_TOOLS.find(t => t.name === name);
@@ -66,4 +66,27 @@ test("unknown fields are rejected, never passed to an upstream request", async (
 test("non-coupon paths cannot be used through ordinary upstream allowlist", () => {
   assert.throws(() => assertSafeUpstreamRequest("GET", "/api/coupon-director/coupons"));
   assert.throws(() => assertSafeUpstreamRequest("POST", "/api/sales/total"));
+});
+
+test("role filtering denies coupon tools to samplas.read only, and keeps members/orders separate", () => {
+  const all = toolDescriptors();
+  const oldOnly = visibleToolsForScopes(all, ["samplas.read"]).map(t => t.name);
+  assert.ok(oldOnly.includes("get_sales_summary"));
+  assert.ok(!oldOnly.includes("list_coupon_campaigns"));
+  assert.ok(!oldOnly.includes("get_coupon_usage"));
+  const aggregates = visibleToolsForScopes(all, ["coupon:read"]).map(t => t.name);
+  assert.ok(aggregates.includes("list_coupon_campaigns"));
+  assert.ok(aggregates.includes("get_coupon_performance"));
+  assert.ok(!aggregates.includes("get_coupon_usage"));
+  assert.ok(!aggregates.includes("get_coupon_orders"));
+  assert.ok(!aggregates.includes("get_sales_summary"));
+  const member = visibleToolsForScopes(all, ["coupon:read", "coupon:read_members"]).map(t => t.name);
+  assert.ok(member.includes("get_coupon_usage") && member.includes("select_coupon_audience"));
+  assert.ok(!member.includes("get_coupon_orders"));
+  const orders = visibleToolsForScopes(all, ["coupon:read", "coupon:read_orders"]).map(t => t.name);
+  assert.ok(orders.includes("get_coupon_orders"));
+  assert.ok(!orders.includes("get_coupon_usage"));
+  const noauth = visibleToolsForScopes(toolDescriptors([{ type: "noauth" }], false), [], true).map(t => t.name);
+  assert.ok(noauth.includes("get_sales_summary"));
+  assert.ok(!noauth.includes("list_coupon_campaigns"));
 });
