@@ -1,7 +1,7 @@
 // COUPON DIRECTOR STEP 07 / 07-B: coupon write tools. Separate Auth0 permissions (coupon:create, coupon:update, coupon:issue);
 // read-only permissions never list or call these tools. Every write is PREVIEW -> OPERATOR APPROVAL -> EXECUTE (reserve,
 // one dispatch, verify) through scripts/coupon-write-flow.mjs. There is no MCP approve tool: a personal approver
-// (COUPON_APPROVERS) approves on /api/coupon-approvals/<actionId>; the MCP server holds no such credential.
+// (passkey, STEP 07-G) approves on /api/coupon-approvals/<actionId>; the MCP server holds no such credential.
 import { ToolError, envelope } from "./upstream.mjs";
 import { FlowError, KIND_SCOPE } from "../coupon-write-flow.mjs";
 

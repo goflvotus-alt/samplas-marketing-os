@@ -132,7 +132,7 @@ import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-re
 import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-read-api.mjs";
 import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } from "./scripts/coupon-write-api.mjs";
 import { claimDispatch, openStore as openCouponWriteStore } from "./scripts/coupon-write-flow.mjs";
-import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest, parseApprovers } from "./scripts/coupon-approval-page.mjs";
+import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
@@ -272,13 +272,11 @@ const server = isMainModule ? createServer(async (req, res) => {
       enabled: env.COUPON_WRITES === "on" && !env.CAFE24_PROXY_BASE_URL,
       claim: (key, hash) => claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash),
       cafe24Write: cafe24CouponWrite });
-    // STEP 07-C approval page: personal COUPON_APPROVERS entries only (password hashes). Loopback, the shared operator
-    // credential, every automation and gateway credential and the MCP bearer never approve.
+    // STEP 07-G approval page: personal passkeys (WebAuthn, Touch ID) enrolled with a one-time shell invite
+    // (scripts/coupon-passkey-admin.mjs). Loopback, Basic/Bearer credentials and the MCP bearer never approve.
     if (url.pathname.startsWith(COUPON_APPROVAL_PREFIX)) return handleCouponApprovalRequest(req, res, url, {
-      approvers: parseApprovers(env.COUPON_APPROVERS, [env.SAMPLAS_OPERATOR_BASIC_AUTH, env.COUPON_WRITE_BASIC_AUTH, env.COUPON_READ_BASIC_AUTH,
-        env.MEMBER_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.INSTAGRAM_TAG_REGISTRATION_BASIC_AUTH, env.INSTAGRAM_PUBLISH_STATUS_BASIC_AUTH]),
       store: () => (couponWriteStore ||= openCouponWriteStore(couponWriteDb)),
-      // STEP 07-F: reason codes in the Render log; the entry holds no secret (see checkCouponApprover).
+      // Reason codes in the Render log; the entry holds no key material, form token or response data.
       log: entry => console.warn(`[coupon-approval-auth] ${JSON.stringify(entry)}`) });
     if (url.pathname.startsWith(MEMBER_READ_PREFIX)) return handleMemberReadRequest(req, res, url, { credential: env.MEMBER_READ_BASIC_AUTH, otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // Default deny for every /api/ route (2026-10-07): business data is private. Every /api request needs a
