@@ -214,10 +214,17 @@ Writes stay blocked (`COUPON_WRITES` unset, `COUPON_APPROVERS` unset) until the 
 6. Pause the test coupon (`preview_coupon_status`, approval, execute). Expect VERIFIED (STOPPED).
 7. Set `COUPON_WRITES` back to off.
 
+### Open checks before `COUPON_WRITES=on` (kept from STEP 07-D/E)
+
+- **Grade restriction.** Whether `issue_member_group_no` restricts a manual (M) issue, and what a member of another grade gets.
+- **Missing required approval terms.** On the live approval page, every row must show a real value, not "확인 불가". A coupon with unreadable name, benefit or period must stay blocked.
+- **Exact ledger match.** The issue ledger must return only the target `member_id`, and the verified `issue_no` must equal the admin issue history entry.
+- **Recovery of uncertain issues.** The hold must survive a restart. Release needs 24 hours, an empty ledger and admin evidence; nothing is resent automatically.
+
 ## 8. STEP 06 remaining live checks (07-B TASK E; read only)
 
 1. **Order history over 90 days.**
-   1. Run `get_member_orders` for goflvotus with `since` = 2025-12-03 and `until` = 2026-12-02 (365 days). Expect 5 Cafe24 calls of at most 90 days each, and no 502.
+   1. Run `get_member_orders` for goflvotus with `since` = 2025-12-03 and `until` = 2026-12-02 (365 days). Expect 5 Cafe24 calls of at most 89 days each, start date included: 2025-12-03..2026-03-01, 03-02..05-29, 05-30..08-26, 08-27..11-23 and 11-24..12-02. Expect no 502. Fixed in STEP 07-E, after the 07-D windows hit 502 on 2025-12-03..2026-03-03.
    2. Check `orders` against the Cafe24 admin order list for the same member and period.
 2. **Order ID deduplication.** Every `orderId` appears once in the 365-day result. The four canceled orders from the 90-day STEP 06 check appear once each.
 3. **Held coupon versus ledger.** `get_member_coupons goflvotus` shows the held coupon with `ledger.state` MATCHED, the same `issueNo` as the ledger, and `used` false. If the state is UNVERIFIED, record the reason (filter ignored or read failed).

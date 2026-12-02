@@ -21,9 +21,10 @@ const paging = {
   offset: value => /^\d{1,4}$/.test(value) && Number(value) <= 8000,
   shop_no: shopNo
 };
-// Cafe24 docs (GET /orders, 2026-06-01): "검색기간은 한 호출에 3개월 이상 검색 불가". Live 2026-12-02: 90 days PASS,
-// 92 days HTTP 502 (the Cafe24 refusal mapped by the gateway). 90 is the verified cap; longer reads are split by callers.
-export const MAX_ORDER_DAYS = 90;
+// Cafe24 docs (GET /orders, 2026-06-01): "검색기간은 한 호출에 3개월 이상 검색 불가" (calendar months). Live 2026-12-03:
+// 2025-12-03..2026-03-02 PASS, 2025-12-03..2026-03-03 HTTP 502 (exactly 3 calendar months). The shortest 3-month span
+// is 90 days including the start date (Feb 1..May 1), so one call is capped at 89 days including the start date.
+export const MAX_ORDER_DAYS = 89;
 const days = (a, b) => (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000;
 
 // No name, e-mail, phone, address, birthday, account or points-balance fields.
@@ -53,7 +54,7 @@ export const MEMBER_ROUTES = [
     check: ({ start_date: a, end_date: b }) => {
       const span = days(a, b);
       if (!Number.isFinite(span) || span < 0) return "start_date must be on or before end_date";
-      return span > MAX_ORDER_DAYS ? `Period longer than ${MAX_ORDER_DAYS} days` : null;
+      return span + 1 > MAX_ORDER_DAYS ? `Period longer than ${MAX_ORDER_DAYS} days (start date included)` : null;
     },
     path: () => "/orders", key: "orders", project: body => pickAll(body.orders, memberOrderFields) }
 ];

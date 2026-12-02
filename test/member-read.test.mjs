@@ -54,8 +54,9 @@ test("gateway: exact single member ID, bounded order window, unknown paths and p
   }
   for (const path of ["/api/member-director/customersprivacy?member_id=alice", "/api/member-director/customers/alice",
     "/api/member-director/customers/alice/memos"]) assert.equal((await call(path)).status, 404, path);
-  assert.equal((await call("/api/member-director/orders?start_date=2026-09-02&end_date=2026-12-01&member_id=alice")).status, 200);
-  assert.equal((await call("/api/member-director/orders?start_date=2026-09-01&end_date=2026-12-01&member_id=alice")).status, 400, "91 days exceeds the verified 90-day window");
+  assert.equal((await call("/api/member-director/orders?start_date=2025-12-03&end_date=2026-03-01&member_id=alice")).status, 200, "89 days including the start date");
+  assert.equal((await call("/api/member-director/orders?start_date=2025-12-03&end_date=2026-03-02&member_id=alice")).status, 400, "90 days including the start date");
+  assert.equal((await call("/api/member-director/orders?start_date=2025-12-03&end_date=2026-03-03&member_id=alice")).status, 400, "live 502 case (3 calendar months)");
   assert.equal((await call("/api/member-director/customers/alice@k/coupons?limit=100&offset=0")).status, 200);
 });
 
@@ -292,15 +293,44 @@ test("STEP 07: held coupons take used state from the issue ledger by exact issue
   assert.match(down.data.coupons[0].ledger.reason, /RATE_LIMITED/);
 });
 
-test("STEP 07: order history over 90 days is split into back-to-back windows and order IDs are counted once", async () => {
-  const { splitWindows } = await import("../scripts/mcp/member-tools.mjs");
-  assert.deepEqual(splitWindows("2026-01-01", "2026-12-01"), [
-    { since: "2026-01-01", until: "2026-04-01" }, { since: "2026-04-02", until: "2026-07-01" },
-    { since: "2026-07-02", until: "2026-09-30" }, { since: "2026-10-01", until: "2026-12-01" }]);
+test("STEP 07-E: order history is split into back-to-back windows of at most 89 days (start included) and order IDs are counted once", async () => {
+  const { splitWindows, WINDOW_DAYS } = await import("../scripts/mcp/member-tools.mjs");
+  assert.equal(WINDOW_DAYS, 89);
+  // Live case 2026-12-03: 2025-12-03..2026-03-03 returned 502; ..2026-03-02 passed.
+  assert.deepEqual(splitWindows("2025-12-03", "2026-12-02"), [
+    { since: "2025-12-03", until: "2026-03-01" }, { since: "2026-03-02", until: "2026-05-29" },
+    { since: "2026-05-30", until: "2026-08-26" }, { since: "2026-08-27", until: "2026-11-23" }, { since: "2026-11-24", until: "2026-12-02" }]);
   assert.deepEqual(splitWindows("2026-12-01", "2026-12-01"), [{ since: "2026-12-01", until: "2026-12-01" }]);
+  const DAY = 86_400_000;
+  const iso = t => new Date(t).toISOString().slice(0, 10);
+  // Same day number 3 months later, clamped to month end (Cafe24's calendar 3-month limit).
+  const threeMonthsLater = t => {
+    const d = new Date(t);
+    const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 4, 0)).getUTCDate();
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 3, Math.min(d.getUTCDate(), last));
+  };
+  // Every start day 2024-01-01..2027-12-31 (leap years included) and lengths 1..366 days: no gap, no overlap, exact ends.
+  for (let since = Date.parse("2024-01-01"); since <= Date.parse("2027-12-31"); since += DAY) {
+    for (const length of [1, 88, 89, 90, 178, 179, 365, 366]) {
+      const until = since + (length - 1) * DAY;
+      const windows = splitWindows(iso(since), iso(until));
+      assert.equal(windows[0].since, iso(since));
+      assert.equal(windows.at(-1).until, iso(until));
+      let covered = 0;
+      windows.forEach((w, i) => {
+        const a = Date.parse(w.since), b = Date.parse(w.until);
+        assert.ok(b >= a && (b - a) / DAY + 1 <= 89, `${w.since}..${w.until}`);
+        assert.ok(b < threeMonthsLater(a), `${w.since}..${w.until} reaches 3 calendar months`);
+        if (i) assert.equal(a, Date.parse(windows[i - 1].until) + DAY, "gap or overlap");
+        covered += (b - a) / DAY + 1;
+      });
+      assert.equal(covered, length);
+    }
+  }
   const up = fakeUp();
-  const value = await runReadTool("get_member_orders", { memberId: "alice", since: "2026-01-01", until: "2026-12-01" }, up);
-  assert.equal(up.calls.filter(([p]) => p.endsWith("/orders")).length, 4);
-  assert.ok(up.calls.every(([, p]) => !p.start_date || (Date.parse(p.end_date) - Date.parse(p.start_date)) / 86_400_000 <= 90));
+  const value = await runReadTool("get_member_orders", { memberId: "alice", since: "2025-12-03", until: "2026-12-02" }, up);
+  const calls = up.calls.filter(([p]) => p.endsWith("/orders"));
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every(([, p]) => (Date.parse(p.end_date) - Date.parse(p.start_date)) / DAY + 1 <= 89));
   assert.deepEqual([value.data.orders.length, value.data.paidOrderCount], [1, 1], "the same order from every window counts once");
 });
