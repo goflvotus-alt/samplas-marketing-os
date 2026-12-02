@@ -133,6 +133,7 @@ import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-re
 import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } from "./scripts/coupon-write-api.mjs";
 import { claimDispatch, openStore as openCouponWriteStore } from "./scripts/coupon-write-flow.mjs";
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
+import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
@@ -276,6 +277,8 @@ const server = isMainModule ? createServer(async (req, res) => {
     // (scripts/coupon-passkey-admin.mjs). Loopback, Basic/Bearer credentials and the MCP bearer never approve.
     if (url.pathname.startsWith(COUPON_APPROVAL_PREFIX)) return handleCouponApprovalRequest(req, res, url, {
       store: () => (couponWriteStore ||= openCouponWriteStore(couponWriteDb)),
+      // Fixed site for WebAuthn: COUPON_PASSKEY_ORIGIN, else the MCP resource URL origin, else RENDER_EXTERNAL_URL.
+      site: passkeySiteFromEnv(env),
       // Reason codes in the Render log; the entry holds no key material, form token or response data.
       log: entry => console.warn(`[coupon-approval-auth] ${JSON.stringify(entry)}`) });
     if (url.pathname.startsWith(MEMBER_READ_PREFIX)) return handleMemberReadRequest(req, res, url, { credential: env.MEMBER_READ_BASIC_AUTH, otherCredentials: [env.COUPON_READ_BASIC_AUTH, env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });

@@ -14,6 +14,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
 import { buildCreateRequest, diffFields, SpecError, verifyFields } from "./coupon-write-spec.mjs";
+import { credentialIsActive, ensurePasskeyTables } from "./coupon-passkey.mjs";
 
 export const TTL_MS = 10 * 60 * 1000;
 // STEP 07-C: Cafe24 documents no upper bound for issue-ledger lag, so a release needs 24 hours since the last change,
@@ -65,7 +66,15 @@ function missingTerms(t) {
   if (!t?.benefit.type) missing.push("benefit type");
   else if (t.benefit.type === "A" && t.benefit.amount == null) missing.push("discount amount");
   else if (t.benefit.type === "B" && t.benefit.percent == null) missing.push("discount rate");
-  if (!t?.period.type) missing.push("usable period");
+  const p = t?.period;
+  if (!p?.type) missing.push("usable period");
+  else if (p.type === "F") {
+    const begin = Date.parse(p.begin ?? ""), end = Date.parse(p.end ?? "");
+    if (!Number.isFinite(begin) || !Number.isFinite(end)) missing.push("usable period begin/end");
+    else if (!(end > begin)) missing.push("usable period (end not after begin)");
+  } else if (p.type === "R") {
+    if (!/^\d+$/.test(String(p.daysFromIssue ?? "")) || !(Number(p.daysFromIssue) >= 1 && Number(p.daysFromIssue) <= 3650)) missing.push("usable days from issue");
+  } else missing.push(`usable period type ${p.type}`);
   return missing;
 }
 
@@ -92,6 +101,9 @@ export function openStore(path) {
       seq INTEGER PRIMARY KEY, time INTEGER NOT NULL, actor TEXT NOT NULL, action_id TEXT, event TEXT NOT NULL, detail TEXT NOT NULL
     );
   `);
+  // STEP 07-G: the passkey that approved an action. Approvals without one (07-C Basic) never execute.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('actions') WHERE name = 'approval_credential'").get()) db.exec("ALTER TABLE actions ADD COLUMN approval_credential TEXT");
+  ensurePasskeyTables(db);
   return db;
 }
 const auditRow = (db, time, actor, actionId, event, detail = {}) =>
@@ -154,9 +166,10 @@ export function recordApproval(db, { actionId, requestHash, formToken, approver,
     if (!approver) refuse("ACCESS_DENIED", "approver unknown");
     const kept = a.kind === "release" ? checkEvidence(JSON.parse(a.terms), evidence, now) : null;
     const approvalExpires = now + ttlMs;
-    db.prepare("UPDATE actions SET state = 'approved', form_token_hash = NULL, approver = ?, approved_at = ?, approval_expires = ?, evidence = ? WHERE id = ?")
-      .run(String(approver), now, approvalExpires, kept ? JSON.stringify(kept) : null, a.id);
-    auditRow(db, now, `operator:${approver}`, a.id, "approved", { requestHash: a.request_hash, ...(via ? { via } : {}), ...(kept ? { evidence: kept } : {}) });
+    db.prepare("UPDATE actions SET state = 'approved', form_token_hash = NULL, approver = ?, approved_at = ?, approval_expires = ?, evidence = ?, approval_credential = ? WHERE id = ?")
+      .run(String(approver), now, approvalExpires, kept ? JSON.stringify(kept) : null, via?.credential ? String(via.credential) : null, a.id);
+    const shownVia = via ? { method: via.method, credential: String(via.credential ?? "").slice(0, 12) } : null;
+    auditRow(db, now, `operator:${approver}`, a.id, "approved", { requestHash: a.request_hash, ...(shownVia ? { via: shownVia } : {}), ...(kept ? { evidence: kept } : {}) });
     return { actionId: a.id, approver: String(approver), expiresAt: new Date(approvalExpires).toISOString() };
   });
 }
@@ -175,12 +188,13 @@ export function verifyIssue(ledger, target, row, result) {
   const issue = own[0];
   const issuedAt = issue.issued_date ? Date.parse(issue.issued_date) : NaN;
   const problems = [];
-  if (!issueNos[0]) problems.push("ledger row has no issue_no");
-  if (issue.coupon_no !== undefined && String(issue.coupon_no) !== String(target.couponNo)) problems.push("ledger row is for another coupon");
+  if (!/^\d{1,40}$/.test(issueNos[0])) problems.push(issueNos[0] ? "ledger issue_no is not a Cafe24 issue number" : "ledger row has no issue_no");
+  if (issue.coupon_no !== undefined && issue.coupon_no !== null && issue.coupon_no !== "" && String(issue.coupon_no) !== String(target.couponNo)) problems.push("ledger row is for another coupon");
   if (Number.isFinite(issuedAt) && issuedAt < Number(target.reservedAt ?? 0) - ISSUE_SKEW_MS) problems.push("issue is older than this request");
   if (result?.count !== undefined && result?.count !== null && Number(result.count) !== 1) problems.push(`Cafe24 reported count ${result.count}`);
   const evidence = { issueNo: issueNos[0] || null, issuedDate: issue.issued_date ?? null };
   if (problems.length) return { next: "mismatch", evidence: { ...evidence, reason: problems.join("; ") } };
+  if (issue.coupon_no === undefined || issue.coupon_no === null || issue.coupon_no === "") return { next: "uncertain", evidence: { ...evidence, reason: "ledger row has no coupon_no; cannot prove it is this coupon" } };
   if (!Number.isFinite(issuedAt)) return { next: "uncertain", evidence: { ...evidence, reason: "issued_date missing; cannot prove the issue is from this request" } };
   return { next: "verified", evidence };
 }
@@ -240,6 +254,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     for (const m of members) if (!m.ok) blocked.push(`${m.memberId}: ${m.reasons.join("; ")}`);
     const shown = couponTermsOf(coupon);
     if (coupon && missingTerms(shown).length) blocked.push(`approval terms incomplete: ${missingTerms(shown).join(", ")} not readable`);
+    if (shown?.period.type === "F" && Date.parse(shown.period.end ?? "") <= now()) blocked.push("coupon usable period has ended");
     return { blocked, conditionHash: conditionHash(coupon), members,
       terms: { couponNo, coupon: shown, memberIds, issueCount: memberIds.length, issuanceState: issuanceState ?? null, issueSms: false } };
   }
@@ -376,6 +391,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (row.consumed) refuse("CONFLICT", "approval already used");
       if (row.state !== "approved" || !row.approver) refuse("NOT_APPROVED", "no operator approval: the operator must approve this action on the approval page");
       if (row.approval_expires <= now()) refuse("EXPIRED", "approval expired; preview again");
+      if (!row.approval_credential) refuse("NOT_APPROVED", "this approval has no passkey record (made before STEP 07-G); preview and approve again");
+      if (!credentialIsActive(db, row.approval_credential)) refuse("NOT_APPROVED", "the approving passkey was revoked; preview and approve again");
       db.prepare("UPDATE actions SET consumed = 1, state = 'executing' WHERE id = ?").run(row.id);
       audit(actorOf(ctx), row.id, "consumed", { approver: row.approver });
       return row;
@@ -398,8 +415,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         tx(() => {
           for (const key of checks.releasable) {
             const was = checks.snapshot[key];
-            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND status = ? AND updated = ?")
-              .run(`released:${randomUUID()}:${key}`, now(), key, was.status, was.updated).changes;
+            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
+              .run(`released:${randomUUID()}:${key}`, now(), key, input.actionId, was.status, was.updated).changes;
             if (changed !== 1) { raced = key; throw new FlowError("CONFLICT", "raced"); }
           }
           audit(actorOf(ctx), a.id, "released", { keys: checks.releasable, of: input.actionId, approver: a.approver, evidence: JSON.parse(a.evidence) });
@@ -431,11 +448,11 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     let stop = false;
     for (const it of items) {
-      if (stop) { setItem(it.key, "not_sent", { reason: "stopped after an earlier uncertain or failed write" }); continue; }
+      if (stop) { setItem(it.key, a.id, ["reserved"], "not_sent", { reason: "stopped after an earlier uncertain or failed write" }); continue; }
       const outcome = await adapter.dispatch({ key: it.key, method: it.method, path: it.path, body: it.body });
       // submitted: Cafe24 answered 2xx. rejected: a definite error answer, still kept as a hold. Anything else is uncertain.
       const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";
-      setItem(it.key, status, outcome);
+      setItem(it.key, a.id, ["reserved", "dispatching"], status, outcome);
       audit(actorOf(ctx), a.id, `dispatch_${status}`, { key: it.key, httpStatus: outcome.httpStatus ?? null });
       if (status !== "submitted") stop = true;
     }
@@ -443,8 +460,11 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     return verify(a.id, ctx);
   }
 
-  function setItem(key, status, result) {
-    db.prepare("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ?").run(status, JSON.stringify(result ?? null), now(), key);
+  // Every item update names the action and the state it expects (STEP 07-G): a stale verify or release can never change
+  // a record that was released and reused by a newer request, or that another process already moved on.
+  function setItem(key, actionId, from, status, result) {
+    return db.prepare(`UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND status IN (${from.map(() => "?").join(", ")})`)
+      .run(status, JSON.stringify(result ?? null), now(), key, actionId, ...from).changes;
   }
 
   // Create verification: only a coupon new since the before-list counts, and every requested field must be readable and equal.
@@ -500,13 +520,20 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         evidence = { reason: `verification read failed: ${String(error?.message || error).slice(0, 120)}` };
       }
       // Same state again: refresh the evidence only, keeping "updated" as the time of the last state change (release age).
-      if (next === row.status) db.prepare("UPDATE items SET result = ? WHERE key = ?").run(JSON.stringify({ ...result, verification: evidence }), row.key);
-      else if (next) {
-        setItem(row.key, next, { ...result, verification: evidence });
-        // A verified status change frees the coupon for the next status action; the record stays under another key.
-        if (next === "verified" && a.kind === "status") db.prepare("UPDATE items SET key = ? WHERE key = ?").run(`status-done:${a.id}`, row.key);
+      let changed = 1;
+      if (next === row.status) {
+        changed = db.prepare("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
+          .run(JSON.stringify({ ...result, verification: evidence }), row.key, a.id, row.status, row.updated).changes;
+      } else if (next) {
+        changed = tx(() => {
+          const n = db.prepare("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
+            .run(next, JSON.stringify({ ...result, verification: evidence }), now(), row.key, a.id, row.status, row.updated).changes;
+          // A verified status change frees the coupon for the next status action; the record stays under another key.
+          if (n && next === "verified" && a.kind === "status") db.prepare("UPDATE items SET key = ? WHERE key = ? AND action_id = ?").run(`status-done:${a.id}`, row.key, a.id);
+          return n;
+        });
       }
-      audit(actorOf(ctx), a.id, "verify", { key: row.key, result: next ?? "unchanged", evidence });
+      audit(actorOf(ctx), a.id, "verify", { key: row.key, result: changed ? next ?? "unchanged" : "stale (record changed meanwhile; nothing written)", evidence });
     }
     return report(a.id);
   }

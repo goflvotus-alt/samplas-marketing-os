@@ -88,11 +88,25 @@ Now:
      node scripts/coupon-passkey-admin.mjs invite <approver> --by <admin>
      ```
      - Prints a 160-bit code, valid 15 minutes, usable once, stored only as a hash.
-     - The approver opens `/api/coupon-approvals/passkeys/enroll` in their own browser, enters the code and creates a passkey with Touch ID.
+     - The approver opens `/api/coupon-approvals/passkeys/enroll` in their own browser, enters the code and creates a passkey with device user verification (Touch ID, device PIN, etc.).
      - Only ES256 (P-256) keys are accepted, with a discoverable credential and user verification.
      - The public key must match the COSE key inside the authenticator data.
      - The invite is consumed in the same transaction that stores the key.
    - Nobody needs to know an earlier password. No password is created or stored anywhere.
+   - **WebAuthn checks use `@simplewebauthn/server` 14.1.0** (MIT, pinned exact), not hand-written parsing. It handles:
+     - CBOR attestation (`none`)
+     - the COSE public key (ES256 only, `supportedAlgorithmIDs: [-7]`)
+     - the signature, flags and counter
+     - origin and RP ID
+     - `requireUserVerification: true` on enrollment and every assertion; the browser also asks with `userVerification: "required"`.
+   - **The site is fixed by configuration, never by the request `Host`:**
+     - `COUPON_PASSKEY_ORIGIN`, else the origin of `MCP_RESOURCE_URL` (the origin of the approval links), else `RENDER_EXTERNAL_URL`
+     - https only
+     - With no site configured, passkeys are off. A request for another host is refused (`SITE_MISMATCH`).
+   - **Revocation:**
+     - An approval stores the passkey that made it (`actions.approval_credential`).
+     - Execute refuses an approval whose passkey was revoked. `revoke` reports how many such approvals it invalidated.
+     - Execute refuses an approval with no passkey record, which covers any STEP 07-C Basic approval.
    - **Device change or loss:**
      - Passkeys in iCloud Keychain follow the Apple account to a new Mac or iPhone, so nothing needs to be done.
      - For a lost or replaced device:
@@ -105,7 +119,9 @@ Now:
      - the operator session cookie
      - a signature from another site, origin or RP ID
    - With no enrolled passkey, nobody can approve, so writes stay blocked.
-3. **Approval page.** No password prompt. The page shows:
+3. **Approval page.** No password prompt.
+   - **GET** shows only a "패스키로 본인 확인" button. No terms, no member IDs, no request hash. The action URL alone reveals nothing.
+   - **The view check** is a passkey assertion over a one-use, 5-minute challenge bound to the action. After it, the page shows:
    - kind
    - coupon name and number
    - fixed or rate discount
@@ -123,17 +139,16 @@ Now:
 
    A value Cafe24 did not return shows "확인 불가". An issue, status or create preview whose coupon name, benefit value or period cannot be read is blocked (STEP 07-G).
 4. **Approval form (passkey, STEP 07-G).**
-   - The approver presses "Touch ID로 승인". The browser asks for Touch ID or the device PIN (`userVerification: required`).
-   - The passkey signs a challenge of `sha256("samplas-coupon-approval:v1" | actionId | requestHash | formToken)`.
-     - The signature approves only this action and this exact request hash.
-     - The form token is one use, stored hashed, and replaced on every page load. A replayed or stale signed form is refused.
-   - The server checks:
-     - the `clientDataJSON` type, challenge and origin (`https://<host>`, never cross-origin)
-     - the RP ID hash
-     - user presence and user verification flags
-     - the ES256 signature against the enrolled public key
-     - the signature counter (a counter that goes backwards means a cloned key; synced passkeys report 0)
+   - The approver presses "패스키로 승인". This is a second assertion; the browser asks for device user verification (Touch ID, device PIN, etc.).
+   - **The signed challenge** is `sha256(sha256("samplas-coupon-approval:v2" | actionId | requestHash | formToken) || evidence)`.
+     - For a release, `evidence` is the JSON of the admin check time, result, reference and confirmation exactly as submitted. For other kinds it is empty.
+     - The signature approves only this action, this exact request hash and this evidence.
+     - Changing the evidence after signing is refused.
+   - The form token is one use, stored hashed, and replaced on every terms view. A replayed or stale signed form is refused.
    - Same-origin POST only, `frame-ancestors 'none'`, and a nonce-based `script-src` (no other scripts, no fetch).
+   - **What the server proves (and does not):**
+     - It proves: an enrolled, non-revoked key signed this exact challenge, and the authenticator reported user verification (UV flag).
+     - It cannot prove that Touch ID specifically was used, or that the key lives in Apple hardware. Attestation is `none`.
    - The approval records the approver name, the passkey ID prefix (`via`), the time, a 10-minute expiry and the bound request hash.
 5. **Execute (MCP).** The approval is consumed atomically and works once. Execute refuses:
    - without an approval
@@ -152,7 +167,7 @@ Now:
 - A software or virtual authenticator could enroll if it had a valid invite. For example, a DevTools virtual authenticator in an automation browser.
 - The invite is therefore the trust anchor. It is created only in the server shell, shown once, and expires in 15 minutes.
 - Give it only to the approver, in person or by phone. Use it only in their own browser profile, never in an automation or agent profile.
-- After enrollment, each approval needs the enrolled key and user verification. An AI agent cannot press Touch ID.
+- After enrollment, each approval needs the enrolled key and an authenticator that reports user verification.
 - `COUPON_WRITES` is off by default.
 
 ### Approval auth diagnostics (STEP 07-F, passkey codes from 07-G)
@@ -168,6 +183,7 @@ Now:
   - `SIGNATURE_INVALID`, `COUNTER_REGRESSION`
   - `FLOW_<code>`: a stale form, expiry, conflict or missing evidence
   - enrollment only: `INVITE_INVALID`, `INVITE_USED`, `INVITE_EXPIRED`, `CHALLENGE_EXPIRED`, `PUBLIC_KEY_INVALID`, `ALGORITHM_UNSUPPORTED`, `CREDENTIAL_EXISTS`
+- More codes: `VIEW_OK` (terms shown after the view check), `SITE_MISMATCH`, `SITE_NOT_CONFIGURED`.
 - **Logged:** the approver name and the 12-character passkey ID prefix, once known.
 - **Never logged:** invite codes, challenges, signatures, `clientDataJSON`, form tokens, request bodies.
 - A test checks the log.
@@ -262,13 +278,18 @@ Now:
   - Implemented: issue, status and create previews are blocked when the name, benefit value or period is missing.
   - Live: check the page rows.
 - **Exact ledger match.**
-  - VERIFIED only when the ledger shows exactly one row for exactly this member and coupon, with an `issue_no`, an `issued_date` no earlier than the reservation (10-minute skew allowed), and a Cafe24 `count` of 1 when reported.
+  - VERIFIED only when the ledger shows exactly one row for exactly this member and coupon (a missing `coupon_no` stays uncertain), with a numeric `issue_no` (otherwise mismatch), an `issued_date` no earlier than the reservation (10-minute skew allowed), and a Cafe24 `count` of 1 when reported.
   - Rows for other members leave the item unresolved (filter ignored). A missing `issued_date` leaves it uncertain.
   - Live: compare the `issue_no` with the admin.
 - **Recovery of uncertain issues.**
   - Release needs 24 hours, an empty ledger and admin evidence. Nothing is resent.
   - The release changes a record only if it is still in the exact status and time it was checked in. A verify or a second release that got there first blocks it, and nothing is released.
   - Tested with a verify racing a release, and with two parallel releases.
+  - Every item update (execute, verify, release) names the action ID and the expected status (and, for verify and release, the `updated` time). A stale verify cannot change a record that was released and reused by a newer action.
+- **Period values.**
+  - FIXED needs readable begin and end, with end after begin. An ended period blocks an issue.
+  - DAYS_FROM_ISSUE needs a day count of 1 to 3650.
+  - Create specs were already validated: FIXED begin and end in KST, not past, at most 366 days; days 1-365.
 
 ## 8. STEP 06 remaining live checks (07-B TASK E; read only)
 
@@ -300,7 +321,9 @@ Now:
 - **Grade restriction.** The server now blocks other grades itself. Whether Cafe24 also enforces `issue_member_group_no` on manual issue is still unverified.
 - **Ledger filter.** If the issue-ledger `member_id` filter is ignored live, every issue preview is blocked (fails closed).
 - **Approver identity.** Approvers are personal passkeys with user verification. Enrollment trust rests on the shell-only invite (see §4, Limit). Writes stay blocked until a passkey is enrolled and `COUPON_WRITES` is on.
-- **Approval page without login.** GET shows the terms (including member IDs) to anyone holding the unguessable action URL, as the MCP caller already does. Every load replaces the form token. Approval itself needs the passkey.
+- **Two passkey prompts per approval.** One to view the terms, one to sign the approval.
+- **Link trackers.** ChatGPT appends `utm_source=chatgpt.com`. A query of only `utm_*`, `fbclid`, `gclid` or `msclkid` is redirected (303) to the clean path. Any other query is refused (400).
+- **Dependency pinning.** The repository has no `package-lock.json`, and Render runs `npm install`. `@simplewebauthn/server` is pinned exactly, but its sub-dependencies resolve at build time. Committing a lockfile is a separate decision.
 - **Render Shell access.** Enrollment needs Render Shell (or another shell on the service). Availability on the current plan is UNVERIFIED.
 - **Loopback on Render.** The 07-F log showed `PASSWORD_MISMATCH`, so the request passed the loopback check; Render's proxy is not loopback.
 - **Ledger lag has no documented bound.** Releases need 24 hours, an empty ledger re-read and recorded admin-history evidence. A lag longer than 24 hours that the admin screen also hides could still lead to a wrong release. The next issue still re-reads the ledger and needs a new personal approval.

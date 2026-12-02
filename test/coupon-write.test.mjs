@@ -72,9 +72,13 @@ function setup(t, options = {}, flowOptions = {}) {
 }
 const issueInput = (extra = {}) => ({ campaignId: "first-test", couponNo: COUPON, memberIds: ["goflvotus"], ...extra });
 // What the operator approval page does: GET (form token) then POST with the shown request hash.
+// The approval page records the approving passkey; here an enrolled credential row stands in for it (see coupon-passkey tests).
 function operatorApproves(s, actionId, approver = "samplas-operator", evidence) {
+  s.flow.db.prepare(`INSERT OR IGNORE INTO approver_credentials (id, approver, public_key, rp_id, origin, created, invite)
+    VALUES (?, ?, 'test', 'samplas.example', 'https://samplas.example', 0, 'test')`).run(`cred-${approver}`, approver);
   const view = approvalView(s.flow.db, actionId, { now: s.clock.now });
-  return recordApproval(s.flow.db, { actionId, requestHash: view.requestHash, formToken: view.formToken, approver, evidence, now: s.clock.now });
+  return recordApproval(s.flow.db, { actionId, requestHash: view.requestHash, formToken: view.formToken, approver, evidence, now: s.clock.now,
+    via: { method: "passkey", credential: `cred-${approver}` } });
 }
 const adminEvidence = (s, extra = {}) => ({ adminCheckedAt: kst(s.clock.now - MIN), adminResult: ADMIN_RESULT_NO_ISSUE, adminReference: "admin-issue-history-2026-12-04.png", confirm: "yes", ...extra });
 async function approved(s, kind = "issue", input = issueInput(), ctx = ALL) {

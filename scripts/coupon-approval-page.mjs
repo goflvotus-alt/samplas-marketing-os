@@ -1,24 +1,29 @@
 // COUPON DIRECTOR STEP 07-B/C/G: operator approval page for coupon write actions.
-// GET  /api/coupon-approvals/<actionId>  shows the fixed terms (kind, coupon name/number, discount, max discount, minimum
-//                                        purchase, products/categories, grade, period, per-member and per-order limits,
-//                                        SMS/e-mail/login alert, members and count, request hash) and a passkey approve button.
-// POST /api/coupon-approvals/<actionId>  records the approval: a WebAuthn assertion with user verification (Touch ID /
-//                                        device PIN) over a challenge bound to the action, its request hash and the one-use
-//                                        form token (10-minute expiry, one use; a release also records admin evidence).
-// GET/POST /api/coupon-approvals/passkeys/enroll  personal passkey enrollment with a one-time administrator invite
+// GET  /api/coupon-approvals/<actionId>  only a "check with passkey" step; no terms, no member IDs.
+// POST step=view                         passkey check (one-use view challenge) -> the fixed terms (kind, coupon, discount,
+//                                        limits, period, grade, notifications, members and count, request hash) and the
+//                                        approve form.
+// POST step=approve                      a second passkey assertion over a challenge bound to the action, its exact
+//                                        request hash, the one-use form token and (release) the admin evidence fields.
+// GET/POST /api/coupon-approvals/passkeys/enroll  passkey enrollment with a one-time administrator invite
 //                                        (scripts/coupon-passkey-admin.mjs on the server). No password is involved.
-// STEP 07-G replaces the STEP 07-C COUPON_APPROVERS password hashes; that variable is no longer read. Loopback callers
-// (the MCP server reaches this host over loopback) are refused, and no Basic, Bearer or MCP credential approves.
-// Every attempt is logged with a reason code only (no response data, key material or form secrets).
+// STEP 07-G replaces the STEP 07-C COUPON_APPROVERS password hashes; that variable is no longer read. The site (origin
+// and RP ID) is fixed by configuration. Loopback callers (the MCP server reaches this host over loopback) are refused,
+// and no Basic, Bearer or MCP credential approves. The server verifies the authenticator's user-verification flag; it
+// cannot prove which method (Touch ID, device PIN) was used. Logs hold reason codes only.
 import { randomBytes } from "node:crypto";
 import { ADMIN_RESULT_NO_ISSUE, approvalView, FlowError, recordApproval } from "./coupon-write-flow.mjs";
-import { approvalChallenge, b64u, finishEnrollment, PasskeyError, siteOf, startEnrollment, verifyApproval } from "./coupon-passkey.mjs";
+import { approvalChallenge, approvalChallengePrefix, b64u, evidenceText, finishEnrollment, issueViewChallenge, PasskeyError,
+  requestMatchesSite, startEnrollment, verifyAssertion } from "./coupon-passkey.mjs";
 
 export const COUPON_APPROVAL_PREFIX = "/api/coupon-approvals/";
 export const COUPON_PASSKEY_ENROLL_PATH = "/api/coupon-approvals/passkeys/enroll";
 const MAX_FORM = 8192;
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+// Link trackers that chat apps append (ChatGPT adds utm_source=chatgpt.com). Only these are dropped; anything else is refused.
+const TRACKING = /^(utm_[a-z_]{1,20}|fbclid|gclid|msclkid)$/;
+const onlyTracking = url => [...url.searchParams.keys()].every(k => TRACKING.test(k));
 
 function page(res, status, title, body, script = "") {
   const nonce = script ? randomBytes(16).toString("base64") : "";
@@ -34,22 +39,29 @@ pre{white-space:pre-wrap;word-break:break-all;background:#f4f4f4;padding:.75rem}
 // Browser side: base64url helpers, then the WebAuthn call. Results go into hidden fields of the same form (no fetch).
 const B64_JS = `const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");
 const unb64u=s=>Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
-const f=document.getElementById("passkey-form"),msg=document.getElementById("passkey-msg");`;
+const f=document.getElementById("passkey-form"),msg=document.getElementById("passkey-msg");
+const put=c=>{f.elements.credentialId.value=b64u(c.rawId);f.elements.clientDataJSON.value=b64u(c.response.clientDataJSON);
+f.elements.authenticatorData.value=b64u(c.response.authenticatorData);f.elements.signature.value=b64u(c.response.signature);};
+const assert=async ch=>navigator.credentials.get({publicKey:{challenge:ch,rpId:f.dataset.rp,userVerification:"required",timeout:120000}});`;
+const VIEW_JS = `${B64_JS}
+document.getElementById("passkey-button").addEventListener("click",async()=>{msg.textContent="패스키 확인을 진행하십시오 (Touch ID, 기기 암호 등).";
+try{put(await assert(unb64u(f.dataset.challenge)));f.submit();}catch(e){msg.textContent="확인하지 않았습니다 ("+e.name+"). 새로고침 후 다시 시도하십시오.";}});`;
+// The approve challenge is sha256(server prefix || evidence text); the server recomputes it from the posted fields.
 const APPROVE_JS = `${B64_JS}
-document.getElementById("passkey-button").addEventListener("click",async()=>{if(!f.reportValidity())return;msg.textContent="Touch ID 또는 기기 인증을 진행하십시오.";
-try{const c=await navigator.credentials.get({publicKey:{challenge:unb64u(f.dataset.challenge),rpId:f.dataset.rp,userVerification:"required",timeout:120000}});
-f.elements.credentialId.value=b64u(c.rawId);f.elements.clientDataJSON.value=b64u(c.response.clientDataJSON);
-f.elements.authenticatorData.value=b64u(c.response.authenticatorData);f.elements.signature.value=b64u(c.response.signature);f.submit();}
+const v=n=>f.elements[n]?(f.elements[n].type==="checkbox"?(f.elements[n].checked?f.elements[n].value:null):f.elements[n].value):null;
+document.getElementById("passkey-button").addEventListener("click",async()=>{if(!f.reportValidity())return;msg.textContent="패스키로 승인하십시오 (Touch ID, 기기 암호 등).";
+try{const ev=f.dataset.kind==="release"?JSON.stringify(["adminCheckedAt","adminResult","adminReference","confirm"].map(v)):"";
+const p=unb64u(f.dataset.prefix),t=new TextEncoder().encode(ev),b=new Uint8Array(p.length+t.length);b.set(p);b.set(t,p.length);
+put(await assert(new Uint8Array(await crypto.subtle.digest("SHA-256",b))));f.submit();}
 catch(e){msg.textContent="승인하지 않았습니다 ("+e.name+"). 다시 시도하거나 새로고침하십시오.";}});`;
 const ENROLL_JS = `${B64_JS}
-document.getElementById("passkey-button").addEventListener("click",async()=>{msg.textContent="Touch ID 또는 기기 인증으로 패스키를 만드십시오.";
+document.getElementById("passkey-button").addEventListener("click",async()=>{msg.textContent="패스키를 만드십시오 (Touch ID, 기기 암호 등).";
 try{const d=f.dataset;const c=await navigator.credentials.create({publicKey:{challenge:unb64u(d.challenge),rp:{id:d.rp,name:"SAMPLAS 쿠폰 승인"},
 user:{id:unb64u(d.user),name:d.name,displayName:d.name},pubKeyCredParams:[{type:"public-key",alg:-7}],
 excludeCredentials:JSON.parse(d.exclude).map(id=>({type:"public-key",id:unb64u(id)})),
 authenticatorSelection:{residentKey:"required",userVerification:"required"},attestation:"none",timeout:120000}});
-const k=c.response.getPublicKey();if(!k||c.response.getPublicKeyAlgorithm()!==-7)throw new Error("ES256 키가 필요합니다");
 f.elements.id.value=b64u(c.rawId);f.elements.clientDataJSON.value=b64u(c.response.clientDataJSON);
-f.elements.authenticatorData.value=b64u(c.response.getAuthenticatorData());f.elements.publicKey.value=b64u(k);f.elements.alg.value="-7";f.submit();}
+f.elements.attestationObject.value=b64u(c.response.attestationObject);f.submit();}
 catch(e){msg.textContent="등록하지 않았습니다 ("+(e.name||"Error")+"). 새로고침 후 코드를 다시 입력하십시오.";}});`;
 const hidden = names => names.map(n => `<input type="hidden" name="${n}">`).join("");
 
@@ -119,9 +131,10 @@ function sameOrigin(req) {
 
 // Reason codes for the server log. The HTTP answer is a page; the code never includes response data or secrets.
 const fromError = error => error instanceof PasskeyError ? error.reason : error instanceof FlowError ? `FLOW_${error.code}` : null;
+const ASSERTION_FIELDS = ["credentialId", "clientDataJSON", "authenticatorData", "signature"];
+const assertionOf = form => Object.fromEntries(ASSERTION_FIELDS.map(k => [k, form.get(k) ?? ""]));
 
-async function handleEnrollment(req, res, { store, now, log }) {
-  const site = siteOf(req);
+async function handleEnrollment(req, res, { store, site, now, log }) {
   if (req.method === "GET") {
     log({ event: "coupon_passkey_enroll", result: "FORM" });
     return page(res, 200, "쿠폰 승인 패스키 등록", `<p>관리자에게 받은 일회용 등록 코드를 입력하십시오. 자동화 브라우저가 아닌 본인 브라우저에서만 등록하십시오.</p>
@@ -137,13 +150,13 @@ async function handleEnrollment(req, res, { store, now, log }) {
     if (form.get("step") === "start") {
       const s = startEnrollment(db, { code: form.get("code"), site, now: now() });
       log({ event: "coupon_passkey_enroll", result: "CHALLENGE", approver: s.approver });
-      return page(res, 200, "쿠폰 승인 패스키 등록", `<p>승인자: <strong>${escape(s.approver)}</strong>. 아래 버튼을 누르고 Touch ID 또는 기기 인증으로 패스키를 만드십시오. 5분 안에 완료하십시오.</p>
+      return page(res, 200, "쿠폰 승인 패스키 등록", `<p>승인자: <strong>${escape(s.approver)}</strong>. 아래 버튼을 누르고 기기 인증(Touch ID, 기기 암호 등)으로 패스키를 만드십시오. 5분 안에 완료하십시오.</p>
 <form method="post" id="passkey-form" data-challenge="${escape(s.challenge)}" data-rp="${escape(s.rpId)}" data-user="${escape(s.userId)}" data-name="${escape(s.approver)}" data-exclude="${escape(JSON.stringify(s.exclude))}">
-<input type="hidden" name="step" value="finish"><input type="hidden" name="code" value="${escape(form.get("code"))}">${hidden(["id", "clientDataJSON", "authenticatorData", "publicKey", "alg"])}
+<input type="hidden" name="step" value="finish"><input type="hidden" name="code" value="${escape(form.get("code"))}">${hidden(["id", "clientDataJSON", "attestationObject"])}
 <button type="button" id="passkey-button">패스키 만들기</button></form><p id="passkey-msg"></p>`, ENROLL_JS);
     }
-    const credential = Object.fromEntries(["id", "clientDataJSON", "authenticatorData", "publicKey", "alg"].map(k => [k, form.get(k) ?? ""]));
-    const done = finishEnrollment(db, { code: form.get("code"), site, credential, now: now() });
+    const credential = Object.fromEntries(["id", "clientDataJSON", "attestationObject"].map(k => [k, form.get(k) ?? ""]));
+    const done = await finishEnrollment(db, { code: form.get("code"), site, credential, now: now() });
     log({ event: "coupon_passkey_enroll", result: "OK", approver: done.approver, credential: done.credential });
     return page(res, 200, "패스키 등록 완료", `<p>${escape(done.approver)} 승인자의 패스키를 등록했습니다 (${escape(done.credential)}…). 이 등록 코드는 다시 쓸 수 없습니다.</p>`);
   } catch (error) {
@@ -154,32 +167,48 @@ async function handleEnrollment(req, res, { store, now, log }) {
   }
 }
 
-export async function handleCouponApprovalRequest(req, res, url, { store, now = Date.now, log = () => {} }) {
-  const remote = LOOPBACK.has(req?.socket?.remoteAddress) ? "loopback" : "other";
-  if (remote === "loopback") {
+// The terms and the approve form, shown only after a passkey check.
+function termsPage(res, view, site) {
+  const title = `쿠폰 작업 승인: ${KIND_LABEL[view.kind] ?? view.kind}`;
+  if (view.state === "approved") return page(res, 200, title, termsTable(view) + `<p>승인됨: ${escape(view.approver)} (실행 만료 ${escape(view.approvalExpiresAt)})</p>`);
+  if (!view.formToken) return page(res, 200, title, termsTable(view) +
+    `<p class="warn">승인할 수 없는 상태입니다 (${escape(view.state)}${view.state === "previewed" ? ", 미리보기 만료" : ""}). 새 미리보기가 필요합니다.</p>`);
+  const prefix = b64u(approvalChallengePrefix({ actionId: view.actionId, requestHash: view.requestHash, formToken: view.formToken }));
+  const form = `<form method="post" id="passkey-form" data-prefix="${prefix}" data-rp="${escape(site.rpId)}" data-kind="${escape(view.kind)}">
+<input type="hidden" name="step" value="approve"><input type="hidden" name="requestHash" value="${escape(view.requestHash)}"><input type="hidden" name="formToken" value="${escape(view.formToken)}">
+${hidden(ASSERTION_FIELDS)}
+${view.kind === "release" ? EVIDENCE_FIELDS : ""}
+<p class="warn">승인하면 요청자가 10분 안에 한 번 실행할 수 있습니다. 이 화면의 내용과 다른 요청은 실행되지 않습니다. 패스키 서명은 이 요청 해시${view.kind === "release" ? "와 입력한 확인 내용" : ""}에만 유효합니다.</p>
+<button type="button" id="passkey-button">패스키로 승인</button></form><p id="passkey-msg"></p>`;
+  return page(res, 200, title, termsTable(view) + form, APPROVE_JS);
+}
+
+export async function handleCouponApprovalRequest(req, res, url, { store, site, now = Date.now, log = () => {} }) {
+  if (LOOPBACK.has(req?.socket?.remoteAddress)) {
     log({ event: "coupon_approval_auth", result: "LOOPBACK_DENIED", method: req.method });
     return page(res, 403, "승인 거부", "<p>내부(loopback) 요청은 승인 페이지를 쓸 수 없습니다.</p>");
   }
-  if (url.search) return page(res, 400, "잘못된 요청", "<p>쿼리 문자열은 허용되지 않습니다.</p>");
-  if (url.pathname === COUPON_PASSKEY_ENROLL_PATH) return handleEnrollment(req, res, { store, now, log });
+  if (url.search) {
+    if (!onlyTracking(url)) return page(res, 400, "잘못된 요청", "<p>쿼리 문자열은 허용되지 않습니다.</p>");
+    if (req.method === "GET") {
+      res.writeHead(303, { Location: url.pathname, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+      return res.end();
+    }
+  }
+  if (!site || !requestMatchesSite(req, site)) {
+    log({ event: "coupon_approval_auth", result: site ? "SITE_MISMATCH" : "SITE_NOT_CONFIGURED", method: req.method });
+    return page(res, 403, "승인 불가", `<p>${site ? `승인은 ${escape(site.origin)} 에서만 할 수 있습니다.` : "패스키 사이트가 설정되지 않았습니다."}</p>`);
+  }
+  if (url.pathname === COUPON_PASSKEY_ENROLL_PATH) return handleEnrollment(req, res, { store, site, now, log });
   const actionId = url.pathname.slice(COUPON_APPROVAL_PREFIX.length);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(actionId)) return page(res, 404, "작업 없음", "<p>해당 작업을 찾을 수 없습니다.</p>");
   const db = store();
-  const site = siteOf(req);
   if (req.method === "GET") {
-    const view = approvalView(db, actionId, { now: now() });
-    if (!view) return page(res, 404, "작업 없음", "<p>해당 작업을 찾을 수 없습니다.</p>");
-    if (view.state === "approved") return page(res, 200, `쿠폰 작업 승인: ${KIND_LABEL[view.kind] ?? view.kind}`, termsTable(view) +
-      `<p>승인됨: ${escape(view.approver)} (실행 만료 ${escape(view.approvalExpiresAt)})</p>`);
-    if (!view.formToken) return page(res, 200, `쿠폰 작업 승인: ${KIND_LABEL[view.kind] ?? view.kind}`, termsTable(view) +
-      `<p class="warn">승인할 수 없는 상태입니다 (${escape(view.state)}${view.state === "previewed" ? ", 미리보기 만료" : ""}). 새 미리보기가 필요합니다.</p>`);
-    const challenge = b64u(approvalChallenge({ actionId: view.actionId, requestHash: view.requestHash, formToken: view.formToken }));
-    const form = `<form method="post" id="passkey-form" data-challenge="${challenge}" data-rp="${escape(site?.rpId ?? "")}">
-<input type="hidden" name="requestHash" value="${escape(view.requestHash)}"><input type="hidden" name="formToken" value="${escape(view.formToken)}">
-${hidden(["credentialId", "clientDataJSON", "authenticatorData", "signature"])}
-${view.kind === "release" ? EVIDENCE_FIELDS : ""}
-<p class="warn">승인하면 요청자가 10분 안에 한 번 실행할 수 있습니다. 이 화면의 내용과 다른 요청은 실행되지 않습니다. 패스키 서명은 이 요청 해시에만 유효합니다.</p>
-<button type="button" id="passkey-button">Touch ID로 승인</button></form><p id="passkey-msg"></p>`;
-    return page(res, 200, `쿠폰 작업 승인: ${KIND_LABEL[view.kind] ?? view.kind}`, termsTable(view) + form, APPROVE_JS);
+    // No terms before the passkey check: an action URL alone shows nothing about the coupon or members.
+    const challenge = issueViewChallenge(db, { actionId, now: now() });
+    return page(res, 200, "쿠폰 작업 승인", `<p>작업 내용(쿠폰 조건, 대상 회원)은 등록된 승인자 패스키로 본인 확인을 한 뒤에 표시됩니다.</p>
+<form method="post" id="passkey-form" data-challenge="${challenge}" data-rp="${escape(site.rpId)}"><input type="hidden" name="step" value="view">${hidden(ASSERTION_FIELDS)}
+<button type="button" id="passkey-button">패스키로 본인 확인</button></form><p id="passkey-msg"></p>`, VIEW_JS);
   }
   if (req.method !== "POST") return page(res, 405, "허용되지 않는 요청", "<p>GET 또는 POST만 지원합니다.</p>");
   if (!sameOrigin(req)) {
@@ -188,20 +217,30 @@ ${view.kind === "release" ? EVIDENCE_FIELDS : ""}
   }
   const form = await readForm(req);
   if (!form) return page(res, 400, "잘못된 요청", "<p>양식이 너무 큽니다.</p>");
+  const step = form.get("step");
   let who = null;
   try {
+    if (step === "view") {
+      who = await verifyAssertion(db, { site, now: now(), expected: { viewOf: actionId }, assertion: assertionOf(form) });
+      const view = approvalView(db, actionId, { now: now() });
+      log({ event: "coupon_approval_auth", result: "VIEW_OK", approver: who.approver, credential: who.short, found: Boolean(view) });
+      if (!view) return page(res, 404, "작업 없음", "<p>해당 작업을 찾을 수 없습니다.</p>");
+      return termsPage(res, view, site);
+    }
+    if (step !== "approve") return page(res, 400, "잘못된 요청", "<p>알 수 없는 단계입니다.</p>");
     const formToken = String(form.get("formToken") ?? "");
     const requestHash = String(form.get("requestHash") ?? "");
-    who = verifyApproval(db, { site, now: now(), challenge: approvalChallenge({ actionId, requestHash, formToken }),
-      assertion: Object.fromEntries(["credentialId", "clientDataJSON", "authenticatorData", "signature"].map(k => [k, form.get(k) ?? ""])) });
+    const kind = db.prepare("SELECT kind FROM actions WHERE id = ?").get(actionId)?.kind;
+    const challenge = approvalChallenge({ actionId, requestHash, formToken }, evidenceText(kind, name => form.get(name)));
+    who = await verifyAssertion(db, { site, now: now(), expected: { challenge }, assertion: assertionOf(form) });
     const evidence = { adminCheckedAt: form.get("adminCheckedAt"), adminResult: form.get("adminResult"), adminReference: form.get("adminReference"), confirm: form.get("confirm") };
     const result = recordApproval(db, { actionId, requestHash, formToken, approver: who.approver, evidence, now: now(), via: { method: "passkey", credential: who.credential } });
-    log({ event: "coupon_approval_auth", result: "OK", method: "POST", approver: who.approver, credential: who.credential });
+    log({ event: "coupon_approval_auth", result: "OK", approver: who.approver, credential: who.short });
     return page(res, 200, "승인 완료", `<p>${escape(result.approver)} 승인. ${escape(result.expiresAt)}까지 한 번 실행할 수 있습니다.</p>`);
   } catch (error) {
     const reason = fromError(error);
     if (!reason) throw error;
-    log({ event: "coupon_approval_auth", result: reason, method: "POST", ...(who ? { approver: who.approver, credential: who.credential } : {}) });
+    log({ event: "coupon_approval_auth", result: reason, step: step === "view" ? "view" : "approve", ...(who ? { approver: who.approver, credential: who.short } : {}) });
     const status = error instanceof PasskeyError ? 403 : error.code === "NOT_FOUND" ? 404 : 409;
     return page(res, status, "승인 실패", `<p>${escape(error.message)}</p>`);
   }
