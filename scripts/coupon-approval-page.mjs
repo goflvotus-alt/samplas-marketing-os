@@ -76,7 +76,8 @@ export function checkCouponApprover(req, approvers) {
   if (!approvers.size) return fail("APPROVER_CONFIG_INVALID", { tokens: d.tokens, invalid: d.invalid, droppedAutomation: d.droppedAutomation.size });
   if (remote === "loopback") return fail("LOOPBACK_DENIED");
   const auth = String(req?.headers?.authorization || "");
-  if (!auth.startsWith("Basic ")) return fail("NO_CREDENTIALS", { scheme: auth ? auth.split(" ")[0].slice(0, 10) : "none" });
+  // Only fixed values are logged for the scheme; the header text itself never is.
+  if (!auth.startsWith("Basic ")) return fail("NO_CREDENTIALS", { scheme: !auth ? "none" : /^basic(\s|$)/i.test(auth) ? "Basic" : /^bearer(\s|$)/i.test(auth) ? "Bearer" : "other" });
   const decoded = Buffer.from(auth.slice(6), "base64").toString("utf8");
   const sep = decoded.indexOf(":");
   if (sep <= 0) return fail("NO_CREDENTIALS", { scheme: "Basic", malformed: true });

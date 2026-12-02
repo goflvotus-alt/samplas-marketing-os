@@ -556,3 +556,25 @@ test("STEP 07-F: approval auth failures are logged with a reason code, the answe
     assert.ok(!text.includes(secret), `log must not contain ${secret.slice(0, 6)}...`);
   }
 });
+
+test("STEP 07-F: NO_CREDENTIALS logs only a fixed scheme value, never header text", async t => {
+  const s = setup(t);
+  const p = await s.flow.preview("issue", issueInput(), ALL);
+  const logs = [];
+  const SECRET = "SuperSecretValue123";
+  const headers = [undefined, `Bearer ${SECRET}`, `bearer ${SECRET}`, `Basic`, `basic ${SECRET}`, `${SECRET}`, `${SECRET} ${SECRET}`, `Digest ${SECRET}`, `Token${SECRET}`, `Bearer${SECRET}`];
+  for (const authorization of headers) {
+    const req = { method: "GET", headers: { host: "samplas.example", ...(authorization === undefined ? {} : { authorization }) }, socket: { remoteAddress: "10.0.0.7" },
+      [Symbol.asyncIterator]: async function* () {} };
+    const res = { writeHead(st) { this.status = st; }, end() {} };
+    await handleCouponApprovalRequest(req, res, new URL(`/api/coupon-approvals/${p.actionId}`, "https://samplas.example"),
+      { approvers: parseApprovers(`kim:${sha256("kim-personal-password-2026")}`), store: () => s.flow.db, now: () => s.clock.now, log: e => logs.push(e) });
+    assert.equal(res.status, 401);
+  }
+  assert.deepEqual(logs.map(e => [e.result, e.scheme]), [["NO_CREDENTIALS", "none"], ["NO_CREDENTIALS", "Bearer"], ["NO_CREDENTIALS", "Bearer"],
+    ["NO_CREDENTIALS", "Basic"], ["NO_CREDENTIALS", "Basic"], ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"],
+    ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"]]);
+  assert.ok(logs.every(e => ["none", "Basic", "Bearer", "other"].includes(e.scheme)));
+  const text = JSON.stringify(logs);
+  for (const leak of [SECRET, "Secret", "Digest", "Token"]) assert.ok(!text.includes(leak), leak);
+});
