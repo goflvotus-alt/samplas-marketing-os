@@ -49,15 +49,23 @@ async function issuesUpTo(up, no, max = 500) {
   }
   return { rows, complete: false };
 }
-// ponytail: no ACTIVE/STOPPED rule yet. Cafe24 issue_status values have not been matched against the
-// admin screen, and is_stopped_issued_coupon = F was seen on a coupon the admin shows as 발급중지.
-// Add a rule here only for values verified live; unknown or missing values must stay UNVERIFIED.
-function issuanceStateOf(c) {
+// Verified 2026-12-02 against the Cafe24 admin screen: issue_status "active" = 발급중 (coupon 6086921361800001302),
+// "stopped" = 발급중지 (coupon 6079376797000000874, is_stopped_issued_coupon = F). Only these exact values map;
+// is_stopped_issued_coupon is never used for the state. Missing, unknown or conflicting values stay UNVERIFIED.
+const ISSUE_STATUS = { active: "ACTIVE", stopped: "STOPPED" };
+const isTrue = value => value === "T" || value === true;
+function pauseInEffect(c, now) {
+  const begin = Date.parse(c.pause_begin_datetime ?? ""), end = Date.parse(c.pause_end_datetime ?? "");
+  return Number.isFinite(begin) && begin <= now && (!Number.isFinite(end) || end > now);
+}
+export function issuanceStateOf(c, now = Date.now()) {
   const raw = c.issue_status;
-  const reason = raw === undefined || raw === null || raw === ""
-    ? "issue_status missing from Cafe24 response"
-    : "issue_status value not yet verified against the Cafe24 admin issuance state";
-  return { issuanceState: "UNVERIFIED", issuanceStateReason: reason };
+  if (raw === undefined || raw === null || raw === "") return { issuanceState: "UNVERIFIED", issuanceStateReason: "issue_status missing from Cafe24 response" };
+  const state = ISSUE_STATUS[raw];
+  if (!state) return { issuanceState: "UNVERIFIED", issuanceStateReason: `issue_status value "${raw}" not verified against the Cafe24 admin issuance state` };
+  if (state === "ACTIVE" && isTrue(c.deleted)) return { issuanceState: "UNVERIFIED", issuanceStateReason: "conflict: issue_status active but coupon deleted" };
+  if (state === "ACTIVE" && pauseInEffect(c, now)) return { issuanceState: "UNVERIFIED", issuanceStateReason: "conflict: issue_status active during a pause period" };
+  return { issuanceState: state, issuanceStateReason: `issue_status "${raw}" (verified against the Cafe24 admin screen 2026-12-02)` };
 }
 const rawOrNull = value => value === undefined || value === "" ? null : value;
 
@@ -68,7 +76,7 @@ function result(tool, data, completeness, notes = []) {
 export const COUPON_TOOLS = [
   {
     name: "list_coupon_campaigns", title: "Cafe24 coupon inventory",
-    description: "List real Cafe24 coupons, issued counts and raw issuance-status fields (issueStatus, pause period, reservation). issuanceState stays UNVERIFIED until Cafe24 values are matched to the admin screen; stopped is a raw flag, not the admin issuance state. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
+    description: "List real Cafe24 coupons, issued counts and raw issuance-status fields (issueStatus, pause period, reservation). issuanceState is ACTIVE (issue_status active) or STOPPED (issue_status stopped); missing, unknown or conflicting values are UNVERIFIED. stopped is a raw flag, not the admin issuance state. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
     input: strict({ limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }),
     requiredScopes: READ, annotations: read,
     async run({ limit, offset }, up) {
@@ -88,7 +96,7 @@ export const COUPON_TOOLS = [
         createdAt: c.created_date ?? null
       })), pageCount: rows.length }, statusOf(rows, limit, offset),
       [...notesFor(rows, limit, offset), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name.",
-        "Issuance state is issuanceState only. UNVERIFIED means the state is not known: never read stopped = F as actively issuing. stopped is the raw is_stopped_issued_coupon flag, not the admin issuance state."]);
+        "Issuance state is issuanceState only (ACTIVE / STOPPED / UNVERIFIED). UNVERIFIED means the state is not known: never read stopped = F as actively issuing. stopped is the raw is_stopped_issued_coupon flag, not the admin issuance state."]);
     }
   },
   {

@@ -116,6 +116,7 @@ export async function handleRpcMessage(message, upstream, tools = toolDescriptor
 export function mcpConfigFromEnv(env, port) {
   return {
     couponCredential: env.COUPON_READ_BASIC_AUTH || "",
+    memberCredential: env.MEMBER_READ_BASIC_AUTH || "",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
@@ -130,8 +131,8 @@ export function mcpConfigFromEnv(env, port) {
 }
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
-export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", timeoutMs = 20_000 }) {
-  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential });
+export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", timeoutMs = 20_000 }) {
+  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential });
   const auth = createMcpAuth(authConfig);
   const gate = createGate(MAX_CONCURRENT);
   const tools = toolDescriptors(auth.securitySchemes, !auth.noAuth && !auth.devNoAuth);

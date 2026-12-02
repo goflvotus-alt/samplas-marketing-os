@@ -24,7 +24,7 @@ const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "ben
   // Issuance state as Cafe24 sends it. is_stopped_issued_coupon did not match the admin "발급중지" state
   // (live check 2026-12-02), so the admin state is read from these raw fields once verified.
   "issue_status", "pause_begin_datetime", "pause_end_datetime", "issue_reserved", "issue_reserved_date"];
-const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
+export const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
   "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount",
   // Cafe24 names the order-time member group differently per endpoint: list /orders uses
   // group_no_when_ordering, single /orders/{order_id} uses customer_group_no_when_ordering (live check 2026-12-02).
@@ -35,8 +35,8 @@ const itemFields = ["order_item_code", "product_no", "variant_code", "quantity",
 const orderCouponFields = ["order_id", "order_item_code", "coupon_no", "coupon_code", "coupon_name",
   "coupon_percent", "coupon_value", "coupon_value_final"];
 
-const pick = (row, fields) => Object.fromEntries(fields.filter(field => row && Object.hasOwn(row, field)).map(field => [field, row[field]]));
-const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
+export const pick = (row, fields) => Object.fromEntries(fields.filter(field => row && Object.hasOwn(row, field)).map(field => [field, row[field]]));
+export const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
 
 const routes = [
   { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)) },
@@ -72,11 +72,12 @@ function send(res, status, body) {
 }
 
 // cafe24Get(path, params) -> Cafe24 body; throws with .status on failure. Only GET routes exist here.
-export async function handleCouponReadRequest(req, res, url, { credential, otherCredentials, cafe24Get }) {
+// prefix/routeTable let the member gateway (scripts/member-read-api.mjs) reuse this handler with its own credential.
+export async function handleCouponReadRequest(req, res, url, { credential, otherCredentials, cafe24Get, prefix = COUPON_READ_PREFIX, routeTable = routes }) {
   if (!isAuthorizedCouponRead(req, credential, otherCredentials)) return send(res, 401, { ok: false, error: "Unauthorized" });
   if (req.method !== "GET") return send(res, 405, { ok: false, error: "Method not allowed" });
-  const rest = url.pathname.slice(COUPON_READ_PREFIX.length);
-  const route = routes.find(candidate => candidate.pattern.test(rest));
+  const rest = url.pathname.slice(prefix.length);
+  const route = routeTable.find(candidate => candidate.pattern.test(rest));
   if (!route) return send(res, 404, { ok: false, error: "Not found" });
   const params = {};
   for (const [name, value] of url.searchParams) {
@@ -84,6 +85,8 @@ export async function handleCouponReadRequest(req, res, url, { credential, other
     params[name] = value;
   }
   if ((route.required || []).some(name => !Object.hasOwn(params, name))) return send(res, 400, { ok: false, error: "Missing parameter" });
+  const invalid = route.check?.(params);
+  if (invalid) return send(res, 400, { ok: false, error: invalid });
 
   let body;
   try {

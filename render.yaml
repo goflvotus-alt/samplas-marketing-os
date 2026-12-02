@@ -58,6 +58,8 @@ services:
         sync: false
       - key: COUPON_READ_BASIC_AUTH
         sync: false
+      - key: MEMBER_READ_BASIC_AUTH
+        sync: false
       - key: NAVER_ADS_API_KEY
         sync: false
       - key: NAVER_ADS_SECRET_KEY
