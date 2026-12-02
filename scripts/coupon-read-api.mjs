@@ -1,0 +1,98 @@
+// COUPON DIRECTOR read-only HTTP routes. Own credential (COUPON_READ_BASIC_AUTH); the generic /api
+// credentials (internal Basic, operator session, loopback) never open these routes.
+// Cafe24 docs 2026-09-01: /coupons and /coupons/{coupon_no}/issues need READ_PROMOTION;
+// /orders/{order_id} and /orders/coupons need READ_ORDER. Request limit 100 items, offset max 8000.
+import { createHash, timingSafeEqual } from "node:crypto";
+
+export const COUPON_READ_PREFIX = "/api/coupon-director/";
+
+const digits = /^\d{1,30}$/;
+const orderIdPattern = /^\d{8}-\d{7}$/;
+const paging = {
+  limit: value => /^\d{1,3}$/.test(value) && Number(value) >= 1 && Number(value) <= 100,
+  offset: value => /^\d{1,4}$/.test(value) && Number(value) <= 8000,
+  shop_no: value => /^\d{1,4}$/.test(value) && Number(value) >= 1
+};
+
+// Response projections: only fields the coupon reports need. No names, e-mail, phone, address or bank data.
+const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_date", "expiration_date",
+  "used_coupon", "used_date", "related_order_id"];
+const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "benefit_type", "benefit_text",
+  "benefit_percentage", "benefit_price", "issue_type", "issue_sub_type", "available_period_type",
+  "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count",
+  "issue_max_count_by_user", "deleted", "is_stopped_issued_coupon", "created_date"];
+const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
+  "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount"];
+const itemFields = ["order_item_code", "product_no", "variant_code", "quantity", "product_price", "option_price",
+  "additional_discount_price", "coupon_discount_price", "app_item_discount_amount", "payment_amount",
+  "order_status", "claim_code", "claim_quantity", "ordered_date", "cancel_date", "refund_date", "return_confirmed_date"];
+const orderCouponFields = ["order_id", "order_item_code", "coupon_no", "coupon_code", "coupon_name",
+  "coupon_percent", "coupon_value", "coupon_value_final"];
+
+const pick = (row, fields) => Object.fromEntries(fields.filter(field => row && Object.hasOwn(row, field)).map(field => [field, row[field]]));
+const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
+
+const routes = [
+  { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)) },
+    path: () => "/coupons", key: "coupons", project: body => pickAll(body.coupons, couponFields) },
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: paging,
+    path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
+  { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
+    path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },
+  { pattern: /^orders\/(\d{8}-\d{7})$/, query: { shop_no: paging.shop_no, embed: value => value === "items" },
+    path: ([orderId]) => `/orders/${orderId}`, key: "order",
+    project: body => body.order && typeof body.order === "object" ?
+      { ...pick(body.order, orderFields), ...(Array.isArray(body.order.items) ? { items: pickAll(body.order.items, itemFields) } : {}) } : null }
+];
+
+const digest = value => createHash("sha256").update(String(value)).digest();
+
+// Fails closed: no credential, a malformed one, or one shared with another /api credential opens nothing.
+export function isAuthorizedCouponRead(req, credential, otherCredentials = []) {
+  const expected = String(credential || "");
+  const separator = expected.indexOf(":");
+  if (separator <= 0 || expected.length - separator - 1 < 16) return false;
+  if (otherCredentials.some(other => other && String(other) === expected)) return false;
+  const supplied = String(req?.headers?.authorization || "");
+  return timingSafeEqual(digest(supplied), digest(`Basic ${Buffer.from(expected).toString("base64")}`));
+}
+
+const statusFor = status => [401, 403, 404, 429].includes(status) ? status : 502;
+const category = { 401: "auth_failed", 403: "denied", 404: "not_found", 429: "rate_limited", 502: "failed" };
+
+function send(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+// cafe24Get(path, params) -> Cafe24 body; throws with .status on failure. Only GET routes exist here.
+export async function handleCouponReadRequest(req, res, url, { credential, otherCredentials, cafe24Get }) {
+  if (!isAuthorizedCouponRead(req, credential, otherCredentials)) return send(res, 401, { ok: false, error: "Unauthorized" });
+  if (req.method !== "GET") return send(res, 405, { ok: false, error: "Method not allowed" });
+  const rest = url.pathname.slice(COUPON_READ_PREFIX.length);
+  const route = routes.find(candidate => candidate.pattern.test(rest));
+  if (!route) return send(res, 404, { ok: false, error: "Not found" });
+  const params = {};
+  for (const [name, value] of url.searchParams) {
+    if (!route.query[name]?.(value) || Object.hasOwn(params, name)) return send(res, 400, { ok: false, error: `Invalid parameter: ${name}` });
+    params[name] = value;
+  }
+  if ((route.required || []).some(name => !Object.hasOwn(params, name))) return send(res, 400, { ok: false, error: "Missing parameter" });
+
+  let body;
+  try {
+    body = await cafe24Get(route.path(route.pattern.exec(rest).slice(1)), params);
+  } catch (error) {
+    const status = statusFor(Number(error?.status));
+    return send(res, status, { ok: false, source: "cafe24", status: category[status], error: String(error?.message || "Cafe24 error").slice(0, 200) });
+  }
+  const data = route.project(body || {});
+  // A missing array/object is a failed read, never an empty result.
+  if (data === null) return send(res, 502, { ok: false, source: "cafe24", status: "failed", error: `Missing ${route.key}` });
+  // Raw Cafe24 field names (names only, never values) so the projection can be checked against the live schema.
+  const raw = body[route.key];
+  const rows = Array.isArray(raw) ? raw : [raw];
+  const names = list => [...new Set(list.flatMap(row => row && typeof row === "object" ? Object.keys(row) : []))].sort();
+  const cafe24Fields = { [route.key]: names(rows), ...(route.key === "order" ? { items: names(raw.items || []) } : {}) };
+  return send(res, 200, { ok: true, source: "cafe24", [route.key]: data, count: Array.isArray(data) ? data.length : 1, cafe24Fields });
+}
