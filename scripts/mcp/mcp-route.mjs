@@ -15,15 +15,25 @@ const SERVER_INFO = { name: "samplas-marketing-os", title: "SAMPLAS Marketing OS
 const INSTRUCTIONS = "Read-only SAMPLAS Marketing OS data. Always report meta.completeness and meta.notes; never present partial or unavailable data as complete, and never treat a null amount as 0.";
 
 export function toolDescriptors(securitySchemes = [{ type: "oauth2", scopes: [READ_SCOPE] }], oauthEnabled = true) {
-  return READ_TOOLS.filter((tool) => !tool.requiresOAuth || oauthEnabled).map((tool) => ({
+  return READ_TOOLS.filter((tool) => (!tool.requiresOAuth || oauthEnabled) && (!tool.requiredScopes || oauthEnabled)).map((tool) => ({
     name: tool.name,
     title: tool.title,
     description: tool.description,
     inputSchema: tool.input,
     annotations: { title: tool.title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    securitySchemes,
-    _meta: { securitySchemes }
+    securitySchemes: tool.requiredScopes ? [{ type: "oauth2", scopes: tool.requiredScopes }] : securitySchemes,
+    _meta: { securitySchemes: tool.requiredScopes ? [{ type: "oauth2", scopes: tool.requiredScopes }] : securitySchemes }
   }));
+}
+
+// No-auth mode preserves existing legacy reads but never allows coupon tools.
+export function visibleToolsForScopes(descriptors, scopes, allowLegacyNoAuth = false) {
+  const grants = new Set(scopes);
+  return descriptors.filter(tool => {
+    const definition = READ_TOOLS.find(t => t.name === tool.name);
+    if (!definition?.requiredScopes) return allowLegacyNoAuth || grants.has("samplas.read");
+    return definition.requiredScopes.every(scope => grants.has(scope));
+  });
 }
 
 // JSON-RPC error codes (JSON-RPC 2.0 spec).
@@ -105,6 +115,7 @@ export async function handleRpcMessage(message, upstream, tools = toolDescriptor
 
 export function mcpConfigFromEnv(env, port) {
   return {
+    couponCredential: env.COUPON_READ_BASIC_AUTH || "",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
@@ -119,11 +130,13 @@ export function mcpConfigFromEnv(env, port) {
 }
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
-export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, timeoutMs = 20_000 }) {
-  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs });
+export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", timeoutMs = 20_000 }) {
+  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential });
   const auth = createMcpAuth(authConfig);
   const gate = createGate(MAX_CONCURRENT);
   const tools = toolDescriptors(auth.securitySchemes, !auth.noAuth && !auth.devNoAuth);
+  // Require all role scopes for both tools/list and tools/call.
+  const toolsFor = who => visibleToolsForScopes(tools, who.scopes || [], auth.noAuth || auth.devNoAuth);
 
   return async function handleMcp(req, res, url) {
     if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
@@ -150,7 +163,7 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, timeoutMs = 
     if (parsed.tooLarge) return sendJson(res, 413, rpcError(null, INVALID_REQUEST, `Request body exceeds ${MAX_BODY_BYTES} bytes`)), true;
     if (parsed.invalid) return sendJson(res, 400, rpcError(null, PARSE_ERROR, "Parse error")), true;
 
-    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, tools));
+    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, toolsFor(who)));
     if (outcome.busy) return sendJson(res, 503, rpcError(parsed.body?.id, -32000, "MCP is busy; retry shortly"), { "Retry-After": "5" }), true;
     const { status, body } = outcome.value;
     if (body === null) {

@@ -38,17 +38,24 @@ function fakeUpstream(state) {
       if (state.hang) { state.active -= 1; return; }
       return setTimeout(() => done({ ok: true, generatedAt: "t", coverage: { totalItems: 14746 }, summary: {}, operations: {}, itemsTotal: 14746, items: [] }), state.delayMs || 0);
     }
+    if (u.pathname.startsWith("/api/coupon-director/")) {
+      state.couponAuth.push(req.headers.authorization || "");
+      const body = u.pathname.endsWith("/issues") ? { ok: true, issues: [{ coupon_no: "123", issue_no: "1", member_id: "private-member", used_coupon: "F" }] }
+        : { ok: true, coupons: [{ coupon_no: "123", issued_count: "1" }] };
+      return done(body);
+    }
+    if (state.legacyAuth) state.legacyAuth.push(req.headers.authorization || "");
     state.active -= 1;
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false, error: "Not found" }));
   };
 }
 
-async function setup({ authMode = "oauth", isRender = false, configured = true, timeoutMs = 2000 } = {}) {
+async function setup({ authMode = "oauth", isRender = false, configured = true, timeoutMs = 2000, couponCredential = "" } = {}) {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "RS256", use: "sig" };
   const jwks = await listen((req, res) => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ keys: [jwk] })); });
-  const state = { seen: [], active: 0, maxActive: 0 };
+  const state = { seen: [], active: 0, maxActive: 0, couponAuth: [] };
   const upstream = await listen(fakeUpstream(state));
   let resourceUrl;
   const handler = { fn: null };
@@ -60,6 +67,7 @@ async function setup({ authMode = "oauth", isRender = false, configured = true, 
   handler.fn = createMcpRoute({
     upstreamBaseUrl: upstream.base,
     timeoutMs,
+    couponCredential,
     auth: configured
       ? { resourceUrl, issuer: ISSUER, audience: resourceUrl, jwksUrl: `${jwks.base}/jwks.json`, allowedSubjects: [SUBJECT], mode: authMode, isRender }
       : { mode: authMode, isRender, allowedSubjects: [] }
@@ -111,13 +119,13 @@ test("auth: every invalid credential gets 401 + WWW-Authenticate; valid read tok
   } finally { await t.close(); }
 });
 
-test("protected resource metadata advertises only samplas.read", async () => {
+test("protected resource metadata advertises samplas.read and the three coupon scopes", async () => {
   const t = await setup();
   try {
     for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
       const res = await fetch(`${t.app.base}${path}`);
       assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { resource: t.resourceUrl, authorization_servers: [ISSUER], scopes_supported: ["samplas.read"], bearer_methods_supported: ["header"], resource_name: "SAMPLAS Marketing OS" });
+      assert.deepEqual(await res.json(), { resource: t.resourceUrl, authorization_servers: [ISSUER], scopes_supported: ["samplas.read", "coupon:read", "coupon:read_members", "coupon:read_orders"], bearer_methods_supported: ["header"], resource_name: "SAMPLAS Marketing OS" });
     }
   } finally { await t.close(); }
 });
@@ -320,4 +328,45 @@ test("mcpConfigFromEnv: unset mode means oauth; value passes through unmodified"
   assert.equal(mcpConfigFromEnv({}, 1).auth.mode, "oauth");
   assert.equal(mcpConfigFromEnv({ MCP_AUTH_MODE: "none" }, 1).auth.mode, "none");
   assert.equal(mcpConfigFromEnv({ MCP_AUTH_MODE: "None" }, 1).auth.mode, "None");
+});
+
+test("coupon roles over real HTTP + JWT: each scope set sees and calls only its tools; credential only on coupon paths", async () => {
+  const credential = "coupon-reader:0123456789abcdef-strong";
+  const t = await setup({ couponCredential: credential });
+  const names = async token => (await (await connect(t.resourceUrl, token)).listTools()).tools.map(tool => tool.name).filter(n => /coupon/.test(n)).sort();
+  try {
+    const readOnly = await t.sign({ scope: "openid coupon:read" });
+    assert.deepEqual(await names(readOnly), ["get_coupon_performance", "list_coupon_campaigns"]);
+    const readClient = await connect(t.resourceUrl, readOnly);
+    assert.equal((await readClient.listTools()).tools.some(tool => tool.name === "get_sales_summary"), false, "coupon-only token sees no business tools");
+    const denied = await readClient.callTool({ name: "get_coupon_usage", arguments: { couponNo: "123" } }).catch(error => error);
+    assert.match(String(denied?.message || JSON.stringify(denied)), /Unknown tool/);
+    const listed = await readClient.callTool({ name: "list_coupon_campaigns", arguments: {} });
+    assert.equal(listed.structuredContent.data.coupons[0].issuedCount, 1);
+    assert.ok(!JSON.stringify(listed).includes("private-member"));
+
+    const members = await t.sign({ scope: "openid coupon:read coupon:read_members" });
+    assert.deepEqual(await names(members), ["get_coupon_performance", "get_coupon_usage", "list_coupon_campaigns", "select_coupon_audience"]);
+    const orders = await t.sign({ scope: "openid coupon:read coupon:read_orders" });
+    assert.deepEqual(await names(orders), ["get_coupon_orders", "get_coupon_performance", "list_coupon_campaigns"]);
+    // A members or orders scope without coupon:read opens nothing coupon-related and fails the auth gate.
+    const orphan = await fetch(t.resourceUrl, { method: "POST", headers: { Authorization: `Bearer ${await t.sign({ scope: "openid coupon:read_members" })}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+    assert.equal(orphan.status, 401);
+    assert.match(String(orphan.headers.get("www-authenticate")), /insufficient_scope/);
+    assert.deepEqual(await names(await t.sign()), [], "samplas.read alone sees no coupon tools");
+
+    assert.ok(t.state.couponAuth.length > 0);
+    assert.ok(t.state.couponAuth.every(header => header === `Basic ${Buffer.from(credential).toString("base64")}`));
+  } finally { await t.close(); }
+});
+
+test("coupon tools fail closed without the gateway credential and never call upstream", async () => {
+  const t = await setup();
+  try {
+    const client = await connect(t.resourceUrl, await t.sign({ scope: "openid coupon:read" }));
+    const result = await client.callTool({ name: "list_coupon_campaigns", arguments: {} });
+    assert.equal(result.isError, true);
+    assert.equal(t.state.couponAuth.length, 0);
+  } finally { await t.close(); }
 });

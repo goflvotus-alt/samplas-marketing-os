@@ -7,6 +7,7 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 export const READ_SCOPE = "samplas.read";
+export const COUPON_SCOPES = ["coupon:read", "coupon:read_members", "coupon:read_orders"];
 const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 export const AUTH_MODES = new Set(["oauth", "none", "dev-noauth"]);
 
@@ -29,8 +30,8 @@ export function createMcpAuth({ resourceUrl, issuer, audience = resourceUrl, jwk
 
   async function authenticate(req) {
     if (!validMode) return { ok: false, status: 503, error: "invalid_auth_mode" };
-    if (noAuth) return { ok: true, subject: "anonymous" };
-    if (devNoAuth && LOOPBACK.has(req.socket?.remoteAddress)) return { ok: true, subject: "dev-noauth" };
+    if (noAuth) return { ok: true, subject: "anonymous", scopes: [] };
+    if (devNoAuth && LOOPBACK.has(req.socket?.remoteAddress)) return { ok: true, subject: "dev-noauth", scopes: [] };
     if (!configured) return { ok: false, status: 503, error: "not_configured" };
     const header = String(req.headers.authorization || "");
     if (!header) return deny(null, null);
@@ -43,16 +44,16 @@ export function createMcpAuth({ resourceUrl, issuer, audience = resourceUrl, jwk
       return deny("invalid_token", "Token is invalid or expired");
     }
     const scopes = new Set([...String(payload.scope || "").split(" "), ...(Array.isArray(payload.permissions) ? payload.permissions : [])]);
-    if (!scopes.has(READ_SCOPE)) return deny("insufficient_scope", `Requires ${READ_SCOPE}`);
+    if (!scopes.has(READ_SCOPE) && !scopes.has(COUPON_SCOPES[0])) return deny("insufficient_scope", `Requires ${READ_SCOPE} or coupon:read`);
     if (!subjects.has(payload.sub)) return deny("insufficient_scope", "Account is not allowed");
-    return { ok: true, subject: payload.sub };
+    return { ok: true, subject: payload.sub, scopes: [...scopes] };
   }
 
   function protectedResourceMetadata() {
     return {
       resource: resourceUrl,
       authorization_servers: [issuer],
-      scopes_supported: [READ_SCOPE],
+      scopes_supported: [READ_SCOPE, ...COUPON_SCOPES],
       bearer_methods_supported: ["header"],
       resource_name: "SAMPLAS Marketing OS"
     };
