@@ -35,6 +35,7 @@
   - single `/orders/{order_id}` uses `customer_group_no_when_ordering`.
 
   The route passes both names. `orderGroupLabel` in `scripts/coupon-cafe24-read.mjs` reads whichever is present. If the value is missing, non-positive, or the two names disagree, it returns `UNVERIFIED` and never a guessed grade.
+- Issuance state (2026-12-02): coupon `6079376797000000874` shows 발급중지 in the Cafe24 admin, but `/coupons` returned `is_stopped_issued_coupon = F`. That flag is therefore not the admin issuance state. The route also passes `issue_status`, `pause_begin_datetime`, `pause_end_datetime`, `issue_reserved` and `issue_reserved_date` unchanged. Their values have not yet been matched to the admin screen.
 - `/orders/coupons` answered with the `coupons` key, but every checked order had zero coupons. Its record fields stay unverified until the first coupon-applied order. The `coupon_no` filter on `/coupons` is also unconfirmed.
 
 ## Rollback
