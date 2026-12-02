@@ -128,6 +128,7 @@ import { classifyProductCategory } from "./scripts/category-classification-rules
 // "같은 경과일"로 정규화하는 순수 날짜 계산만 담당(판매 계산 로직 없음, docs/reports/
 // NEXT-CROSS-BRAND-PARTIAL-PERIOD-plan.md §6 그대로 구현).
 import { resolveCrossBrandPeriodCutoff } from "./scripts/cross-brand-period-cutoff.mjs";
+import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-read-api.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
@@ -254,6 +255,8 @@ const server = isMainModule ? createServer(async (req, res) => {
     }
     // SAMPLAS SESSION DIRECTOR has its own credentials and never accepts the generic /api ones below.
     if (url.pathname.startsWith(SESSION_API_PREFIX)) return handleSessionDirectorRequest(req, res, url, { env, mcp: serveSessionMcp });
+    // COUPON DIRECTOR read-only routes: own credential, never the generic /api ones (member IDs and orders).
+    if (url.pathname.startsWith(COUPON_READ_PREFIX)) return handleCouponReadRequest(req, res, url, { credential: env.COUPON_READ_BASIC_AUTH, otherCredentials: [env.CAFE24_PROXY_BASIC_AUTH, env.SAMPLAS_OPERATOR_BASIC_AUTH], cafe24Get: cafe24CouponGet });
     // Default deny for every /api/ route (2026-10-07): business data is private. Every /api request needs a
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.
     if (url.pathname.startsWith("/api/") && !isApiRequestAllowed(req, url.pathname)) {
@@ -3647,6 +3650,17 @@ async function fetchCafe24CategoryList() {
     if (page.length < pageSize) break;
   }
   return categories;
+}
+
+// COUPON DIRECTOR: direct Cafe24 GET through the existing token/refresh path (cafe24FetchJson). Proxy-mode
+// instances hold no token, so they refuse instead of reporting an empty result.
+async function cafe24CouponGet(path, params = {}) {
+  if (env.CAFE24_PROXY_BASE_URL || !env.CAFE24_MALL_ID) throw Object.assign(new Error("Coupon reads run on the token-holding instance only"), { status: 503 });
+  const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin${path}`);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  const body = await cafe24FetchJson(url);
+  if (body.error) throw body.error;
+  return body;
 }
 
 // PART B 지시대로 필드명을 추측해 normalization하지 않는다 — Cafe24가 실제로 반환하는
