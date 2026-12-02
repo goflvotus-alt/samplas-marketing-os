@@ -5,6 +5,9 @@
 // runtime (it cost 25-35 MB RSS); tests drive this handler with the real SDK client instead.
 import { READ_TOOLS, runReadTool } from "./read-tools.mjs";
 import { createUpstream } from "./upstream.mjs";
+import { couponWriteAdapter } from "./coupon-write-tools.mjs";
+import { findMember } from "./member-tools.mjs";
+import { openCouponWriteFlow } from "../coupon-write-flow.mjs";
 import { READ_SCOPE, createMcpAuth } from "./mcp-auth.mjs";
 
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -15,15 +18,20 @@ const SERVER_INFO = { name: "samplas-marketing-os", title: "SAMPLAS Marketing OS
 const INSTRUCTIONS = "Read-only SAMPLAS Marketing OS data. Always report meta.completeness and meta.notes; never present partial or unavailable data as complete, and never treat a null amount as 0.";
 
 export function toolDescriptors(securitySchemes = [{ type: "oauth2", scopes: [READ_SCOPE] }], oauthEnabled = true) {
-  return READ_TOOLS.filter((tool) => (!tool.requiresOAuth || oauthEnabled) && (!tool.requiredScopes || oauthEnabled)).map((tool) => ({
-    name: tool.name,
-    title: tool.title,
-    description: tool.description,
-    inputSchema: tool.input,
-    annotations: { title: tool.title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    securitySchemes: tool.requiredScopes ? [{ type: "oauth2", scopes: tool.requiredScopes }] : securitySchemes,
-    _meta: { securitySchemes: tool.requiredScopes ? [{ type: "oauth2", scopes: tool.requiredScopes }] : securitySchemes }
-  }));
+  return READ_TOOLS.filter((tool) => (!tool.requiresOAuth || oauthEnabled) && (!(tool.requiredScopes || tool.anyScopes) || oauthEnabled)).map((tool) => {
+    const scoped = tool.requiredScopes || tool.anyScopes;
+    const schemes = scoped ? [{ type: "oauth2", scopes: scoped }] : securitySchemes;
+    return {
+      name: tool.name,
+      title: tool.title,
+      description: tool.description,
+      inputSchema: tool.input,
+      // Write tools (STEP 07) carry their own non-read-only, destructive hints so clients ask the user first.
+      annotations: { title: tool.title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false, ...(tool.anyScopes || tool.annotations?.readOnlyHint === false ? tool.annotations : {}) },
+      securitySchemes: schemes,
+      _meta: { securitySchemes: schemes }
+    };
+  });
 }
 
 // No-auth mode preserves existing legacy reads but never allows coupon tools.
@@ -31,6 +39,7 @@ export function visibleToolsForScopes(descriptors, scopes, allowLegacyNoAuth = f
   const grants = new Set(scopes);
   return descriptors.filter(tool => {
     const definition = READ_TOOLS.find(t => t.name === tool.name);
+    if (definition?.anyScopes) return definition.anyScopes.some(scope => grants.has(scope));
     if (!definition?.requiredScopes) return allowLegacyNoAuth || grants.has("samplas.read");
     return definition.requiredScopes.every(scope => grants.has(scope));
   });
@@ -76,7 +85,7 @@ async function readBody(req) {
 }
 
 // Returns { status, body } for one JSON-RPC message. body === null means 202 with no content.
-export async function handleRpcMessage(message, upstream, tools = toolDescriptors()) {
+export async function handleRpcMessage(message, upstream, tools = toolDescriptors(), ctx = {}) {
   if (Array.isArray(message)) return { status: 400, body: rpcError(null, INVALID_REQUEST, "Batch requests are not supported") };
   if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") return { status: 400, body: rpcError(null, INVALID_REQUEST, "Invalid JSON-RPC 2.0 message") };
   const isNotification = !("id" in message);
@@ -105,7 +114,7 @@ export async function handleRpcMessage(message, upstream, tools = toolDescriptor
     case "tools/call": {
       if (typeof params.name !== "string") return { status: 200, body: rpcError(id, INVALID_PARAMS, "params.name must be a string") };
       if (!tools.some((t) => t.name === params.name)) return { status: 200, body: rpcError(id, INVALID_PARAMS, `Unknown tool: ${params.name.slice(0, 60)}`) };
-      const result = await runReadTool(params.name, params.arguments, upstream);
+      const result = await runReadTool(params.name, params.arguments, upstream, ctx);
       return { status: 200, body: rpcResult(id, { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, isError: !result.ok }) };
     }
     default:
@@ -117,6 +126,9 @@ export function mcpConfigFromEnv(env, port) {
   return {
     couponCredential: env.COUPON_READ_BASIC_AUTH || "",
     memberCredential: env.MEMBER_READ_BASIC_AUTH || "",
+    writeCredential: env.COUPON_WRITE_BASIC_AUTH || "",
+    // STEP 07-B: execute refuses before consuming anything unless COUPON_WRITES=on (the write gateway checks it again).
+    couponWritesEnabled: () => env.COUPON_WRITES === "on",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
@@ -131,8 +143,19 @@ export function mcpConfigFromEnv(env, port) {
 }
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
-export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", timeoutMs = 20_000 }) {
-  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential });
+export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
+  couponWritesEnabled = () => false, timeoutMs = 20_000 }) {
+  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential });
+  // STEP 07: the write flow store opens on first use only (no file for servers that never write).
+  let flow = null;
+  const writeFlow = () => {
+    if (!couponWriteDb || !writeCredential) return null;
+    let origin = "";
+    try { origin = new URL(authConfig?.resourceUrl || "").origin; } catch { /* relative approval paths */ }
+    flow ||= openCouponWriteFlow({ path: couponWriteDb, adapter: couponWriteAdapter(upstream, { findMember }), writesEnabled: couponWritesEnabled,
+      approvalPath: id => `${origin}/api/coupon-approvals/${id}` });
+    return flow;
+  };
   const auth = createMcpAuth(authConfig);
   const gate = createGate(MAX_CONCURRENT);
   const tools = toolDescriptors(auth.securitySchemes, !auth.noAuth && !auth.devNoAuth);
@@ -164,7 +187,7 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
     if (parsed.tooLarge) return sendJson(res, 413, rpcError(null, INVALID_REQUEST, `Request body exceeds ${MAX_BODY_BYTES} bytes`)), true;
     if (parsed.invalid) return sendJson(res, 400, rpcError(null, PARSE_ERROR, "Parse error")), true;
 
-    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, toolsFor(who)));
+    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, toolsFor(who), { subject: who.subject, scopes: who.scopes || [], writeFlow }));
     if (outcome.busy) return sendJson(res, 503, rpcError(parsed.body?.id, -32000, "MCP is busy; retry shortly"), { "Retry-After": "5" }), true;
     const { status, body } = outcome.value;
     if (body === null) {

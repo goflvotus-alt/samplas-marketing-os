@@ -15,7 +15,7 @@ const paging = {
 };
 
 // Response projections: only fields the coupon reports need. No names, e-mail, phone, address or bank data.
-const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_date", "expiration_date",
+export const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_date", "expiration_date",
   "used_coupon", "used_date", "related_order_id"];
 const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "benefit_type", "benefit_text",
   "benefit_percentage", "benefit_price", "issue_type", "issue_sub_type", "available_period_type",
@@ -39,9 +39,12 @@ export const pick = (row, fields) => Object.fromEntries(fields.filter(field => r
 export const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
 
 const routes = [
-  { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)) },
+  // start_date/end_date (created-date search, docs 2026-06-01) let STEP 07 find a coupon whose create response was lost.
+  { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)),
+    start_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value), end_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value) },
     path: () => "/coupons", key: "coupons", project: body => pickAll(body.coupons, couponFields) },
-  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: paging,
+  // member_id is a documented issue-ledger filter (docs 2026-06-01); STEP 07 uses it for the duplicate check.
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value) },
     path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
     path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },

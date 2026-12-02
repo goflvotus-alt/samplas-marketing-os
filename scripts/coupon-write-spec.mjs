@@ -1,0 +1,106 @@
+// COUPON DIRECTOR STEP 07: coupon create spec -> Cafe24 POST /coupons request, and before/after diffs.
+// Field names come from the Cafe24 docs (apidocs.cafe24.com, version 2026-06-01, POST /coupons, WRITE_PROMOTION).
+// Not live-verified: the first approved create checks every field against the re-read coupon.
+// Only manual target issue (issue_type M, issue_sub_type M) is supported; SMS, e-mail and login alerts are forced off.
+
+const ymdhm = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\+09:00$/;
+const productNo = /^\d{1,10}$/;
+
+export class SpecError extends Error {}
+const fail = message => { throw new SpecError(message); };
+const int = (value, min, max, label) => {
+  if (!Number.isInteger(value) || value < min || value > max) fail(`${label} must be an integer from ${min} to ${max}`);
+  return value;
+};
+
+// Requests the Cafe24 POST /coupons API has no documented field for: reported, never silently dropped.
+const UNSUPPORTED = {
+  stackWithOtherDiscounts: "No documented POST /coupons field controls stacking with other discounts; set it in the Cafe24 admin if needed.",
+  issuePeriod: "Manual target coupons are issued at the moment of the approved issue call; scheduled or automatic issue is not supported in STEP 07."
+};
+
+export function buildCreateRequest(spec, { now = Date.now() } = {}) {
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("spec must be an object");
+  const allowed = new Set(["name", "benefit", "availablePeriod", "minPurchase", "scope", "products", "categories",
+    "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported"]);
+  for (const key of Object.keys(spec)) if (!allowed.has(key)) fail(`unknown spec field: ${key}`);
+  const request = { issue_type: "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F" };
+
+  const name = typeof spec.name === "string" ? spec.name.trim() : "";
+  if (!name || name.length > 50) fail("name is required (1-50 characters)");
+  request.coupon_name = name;
+
+  const b = spec.benefit;
+  if (b?.type === "AMOUNT") {
+    request.benefit_type = "A";
+    request.benefit_price = int(b.amount, 100, 10_000_000, "benefit.amount");
+  } else if (b?.type === "RATE") {
+    request.benefit_type = "B";
+    request.benefit_percentage = int(b.percent, 1, 90, "benefit.percent");
+    if (b.maxDiscount !== undefined) request.benefit_percentage_max_price = int(b.maxDiscount, 100, 10_000_000, "benefit.maxDiscount");
+    if (b.roundUnit !== undefined) {
+      if (![1, 10, 100, 1000].includes(b.roundUnit)) fail("benefit.roundUnit must be 1, 10, 100 or 1000");
+      request.benefit_percentage_round_unit = b.roundUnit;
+    }
+  } else fail("benefit.type must be AMOUNT or RATE");
+
+  const p = spec.availablePeriod;
+  if (p?.type === "FIXED") {
+    if (!ymdhm.test(p.begin ?? "") || !ymdhm.test(p.end ?? "")) fail("availablePeriod begin/end must be KST ISO times (YYYY-MM-DDTHH:mm+09:00)");
+    const begin = Date.parse(p.begin), end = Date.parse(p.end);
+    if (!(end > begin)) fail("availablePeriod.end must be after begin");
+    if (end <= now) fail("availablePeriod.end is in the past");
+    if (end - begin > 366 * 86_400_000) fail("availablePeriod longer than 366 days");
+    Object.assign(request, { available_period_type: "F", available_begin_datetime: p.begin, available_end_datetime: p.end });
+  } else if (p?.type === "DAYS_FROM_ISSUE") {
+    Object.assign(request, { available_period_type: "R", available_day_from_issued: int(p.days, 1, 365, "availablePeriod.days") });
+  } else fail("availablePeriod.type must be FIXED or DAYS_FROM_ISSUE");
+
+  if (spec.minPurchase !== undefined && spec.minPurchase !== 0) {
+    Object.assign(request, { available_price_type: "O", available_order_price_type: "U", available_min_price: int(spec.minPurchase, 1, 100_000_000, "minPurchase") });
+  } else request.available_price_type = "U";
+  if (request.benefit_type === "A" && request.available_min_price !== undefined && request.available_min_price < request.benefit_price) {
+    fail("minPurchase must be at least the discount amount");
+  }
+
+  const scope = spec.scope ?? "ORDER";
+  if (!["ORDER", "PRODUCT"].includes(scope)) fail("scope must be ORDER or PRODUCT");
+  request.available_scope = scope === "ORDER" ? "O" : "P";
+  for (const [key, field, listField, pattern] of [["products", "available_product", "available_product_list", productNo],
+    ["categories", "available_category", "available_category_list", productNo]]) {
+    const rule = spec[key] ?? { mode: "ALL" };
+    if (rule.mode === "ALL") { request[field] = "U"; continue; }
+    if (!["INCLUDE", "EXCLUDE"].includes(rule.mode)) fail(`${key}.mode must be ALL, INCLUDE or EXCLUDE`);
+    const list = Array.isArray(rule.ids) ? rule.ids.map(String) : [];
+    if (!list.length || list.length > 100 || !list.every(id => pattern.test(id)) || new Set(list).size !== list.length) fail(`${key}.ids must be 1-100 distinct numbers`);
+    request[field] = rule.mode === "INCLUDE" ? "I" : "E";
+    request[listField] = list.map(Number);
+  }
+
+  // ponytail: grade limit is documented for POST /coupons, but its effect on manual (M) target issue is unverified.
+  if (spec.memberGradeNo !== undefined) request.issue_member_group_no = int(spec.memberGradeNo, 1, 999_999, "memberGradeNo");
+  request.issue_limit = "T";
+  request.same_user_reissue = spec.allowSameMemberReissue === true ? "T" : "F";
+  if (spec.maxIssueCount !== undefined) request.issue_max_count = int(spec.maxIssueCount, 1, 1_000_000, "maxIssueCount");
+  request.available_coupon_count_by_order = int(spec.maxUsesPerOrder ?? 1, 1, 10, "maxUsesPerOrder");
+
+  const unsupported = Object.entries(spec.unsupported ?? {}).filter(([, wanted]) => wanted).map(([key]) => {
+    if (!UNSUPPORTED[key]) fail(`unknown unsupported key: ${key}`);
+    return { request: key, reason: UNSUPPORTED[key] };
+  });
+  return { request, unsupported };
+}
+
+// Fields compared against an existing coupon (GET /coupons names) and re-checked after a create.
+export const COMPARED_FIELDS = ["coupon_name", "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price",
+  "benefit_percentage_round_unit", "available_period_type", "available_begin_datetime", "available_end_datetime",
+  "available_day_from_issued", "available_price_type", "available_min_price", "available_scope", "available_product",
+  "available_category", "issue_type", "issue_sub_type", "issue_member_group_no", "same_user_reissue", "issue_max_count",
+  "available_coupon_count_by_order"];
+const norm = value => value === undefined || value === null || value === "" ? null :
+  /^-?\d+(\.0+)?$/.test(String(value)) ? String(Number(value)) : String(value);
+
+export function diffFields(before, after, fields = COMPARED_FIELDS) {
+  return fields.filter(f => after[f] !== undefined && norm(before?.[f]) !== norm(after[f]))
+    .map(f => ({ field: f, before: before?.[f] ?? null, after: after[f] }));
+}

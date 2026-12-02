@@ -8,7 +8,7 @@
 // The docs' parameter and response tables could not be read (2026-12-02): every field name below is an allow-list
 // of candidates, UNVERIFIED until the first live read compares it with cafe24Fields. A name Cafe24 does not send is
 // simply absent; nothing is inferred.
-import { handleCouponReadRequest, orderFields, pickAll } from "./coupon-read-api.mjs";
+import { handleCouponReadRequest, issueFields, orderFields, pickAll } from "./coupon-read-api.mjs";
 
 export const MEMBER_READ_PREFIX = "/api/member-director/";
 
@@ -21,8 +21,9 @@ const paging = {
   offset: value => /^\d{1,4}$/.test(value) && Number(value) <= 8000,
   shop_no: shopNo
 };
-// ponytail: 92-day window is our own cap, not a documented Cafe24 limit; widen only after a live check.
-export const MAX_ORDER_DAYS = 92;
+// Cafe24 docs (GET /orders, 2026-06-01): "검색기간은 한 호출에 3개월 이상 검색 불가". Live 2026-12-02: 90 days PASS,
+// 92 days HTTP 502 (the Cafe24 refusal mapped by the gateway). 90 is the verified cap; longer reads are split by callers.
+export const MAX_ORDER_DAYS = 90;
 const days = (a, b) => (Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000;
 
 // No name, e-mail, phone, address, birthday, account or points-balance fields.
@@ -44,6 +45,9 @@ export const MEMBER_ROUTES = [
   // Not live-verified on the Render API version. A 404 is reported as UNAVAILABLE by the MCP layer, never as "no coupons".
   { pattern: /^customers\/([A-Za-z0-9][A-Za-z0-9_.@-]{1,59})\/coupons$/, query: paging,
     path: ([memberId]) => `/customers/${encodeURIComponent(memberId)}/coupons`, key: "coupons", project: body => pickAll(body.coupons, memberCouponFields) },
+  // Issue ledger rows for one member (READ_PROMOTION, documented member_id filter): used state by exact issue_no.
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => MEMBER_ID.test(value) }, required: ["member_id"],
+    path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders$/, query: { ...paging, member_id: value => MEMBER_ID.test(value), start_date: value => ymd.test(value), end_date: value => ymd.test(value) },
     required: ["start_date", "end_date"],
     check: ({ start_date: a, end_date: b }) => {
