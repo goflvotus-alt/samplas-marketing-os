@@ -15,11 +15,13 @@ const validRows = (body, key) => {
   if (!body?.ok || !Array.isArray(body[key])) throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway returned incomplete or invalid data");
   return body[key];
 };
-const totalIssued = (coupon) => Number.isInteger(coupon.issued_count) ? coupon.issued_count : null;
+// Cafe24 sends issued_count as a digit string (live check 2026-12-02); anything else stays null.
+const totalIssued = (coupon) => /^\d{1,15}$/.test(String(coupon.issued_count ?? "")) ? Number(coupon.issued_count) : null;
 const used = (i) => i.used_coupon === "T";
 const boolDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
-const statusOf = (rows, limit) => rows.length >= limit ? "PARTIAL" : "COMPLETE";
-const notesFor = (rows, limit) => rows.length >= limit
+// A page that starts after offset 0 or fills the limit is never the whole history.
+const statusOf = (rows, limit, offset = 0) => rows.length >= limit || offset > 0 ? "PARTIAL" : "COMPLETE";
+const notesFor = (rows, limit, offset = 0) => rows.length >= limit || offset > 0
   ? ["Only the first page is shown; do not use these counts as full campaign totals."]
   : [];
 const selectRows = (rows, status) => status === "all" ? rows : rows.filter(i => used(i) === (status === "used"));
@@ -66,8 +68,8 @@ export const COUPON_TOOLS = [
         classification: c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
         deleted: c.deleted ?? null, stopped: c.is_stopped_issued_coupon ?? null,
         createdAt: c.created_date ?? null
-      })), pageCount: rows.length }, statusOf(rows, limit),
-      [...notesFor(rows, limit), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name."]);
+      })), pageCount: rows.length }, statusOf(rows, limit, offset),
+      [...notesFor(rows, limit, offset), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name."]);
     }
   },
   {
@@ -79,7 +81,7 @@ export const COUPON_TOOLS = [
       const rows = await issues(up, no, limit, offset);
       const selected = selectRows(rows, status);
       return result("get_coupon_usage", { couponNo: no, pageCount: rows.length, matchingPageCount: selected.length, issues: selected.map(i => safeIssue(i, true)) },
-        statusOf(rows, limit), notesFor(rows, limit).concat(["Filtered counts refer to the fetched page, not the whole coupon history."]));
+        statusOf(rows, limit, offset), notesFor(rows, limit, offset).concat(["Filtered counts refer to the fetched page, not the whole coupon history."]));
     }
   },
   {
@@ -93,7 +95,7 @@ export const COUPON_TOOLS = [
       const ids = [...new Set(matches.map(i => i.member_id).filter(x => typeof x === "string" && x.length))];
       return result("select_coupon_audience", { selectionScope: "EXISTING_COUPON_RECIPIENTS_ONLY", couponNo: no, pageCount: rows.length,
         candidateCountOnPage: ids.length, candidateMemberIds: ids, saved: false },
-        statusOf(rows, limit), [...notesFor(rows, limit), "Not a full customer roster: purchase-based eligibility and current grades require separate complete customer/order sources."]);
+        statusOf(rows, limit, offset), [...notesFor(rows, limit, offset), "Not a full customer roster: purchase-based eligibility and current grades require separate complete customer/order sources."]);
     }
   },
   {
@@ -133,7 +135,7 @@ export const COUPON_TOOLS = [
       const batch = await issuesUpTo(up, no);
       const issued = batch.complete ? batch.rows.length : null;
       const usedCount = batch.complete ? batch.rows.filter(used).length : null;
-      return result("get_coupon_performance", { couponNo: no, issued, used: usedCount, usageRate: issued ? usedCount / issued : issued === 0 ? 0 : null,
+      return result("get_coupon_performance", { couponNo: no, issued, used: usedCount, usageRate: issued ? usedCount / issued : null,
         actualDiscountCost: null, couponOrderNetSales: null, contributionMargin: null, causalLift: null },
         batch.complete ? "PARTIAL" : "UNAVAILABLE",
         ["This is an issuance/use summary, NOT a complete financial performance report.",

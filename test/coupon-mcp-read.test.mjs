@@ -12,7 +12,7 @@ const fake = {
       { coupon_no: "123", issue_no: "1", member_id: "private-id", used_coupon: "T", related_order_id: "20261202-0000001", issued_date: "2026-12-02" },
       { coupon_no: "123", issue_no: "2", member_id: "private-id-2", used_coupon: "F", related_order_id: null, issued_date: "2026-12-02" }
     ] };
-    if (path.endsWith("/coupons")) return { ok: true, coupons: [{ coupon_no: "123", coupon_name: "Campaign", issued_count: 2 }] };
+    if (path.endsWith("/coupons")) return { ok: true, coupons: [{ coupon_no: "123", coupon_name: "Campaign", issued_count: "2" }] };
     if (path.endsWith("/20261202-0000001")) return { ok: true, order: {
       order_id: "20261202-0000001", member_id: "private-id", paid: "T", canceled: "F",
       customer_group_no_when_ordering: 3, items: [{ order_item_code: "A", coupon_discount_price: "5000", payment_amount: "45000", order_status: "N20" }]
@@ -89,4 +89,20 @@ test("role filtering denies coupon tools to samplas.read only, and keeps members
   const noauth = visibleToolsForScopes(toolDescriptors([{ type: "noauth" }], false), [], true).map(t => t.name);
   assert.ok(noauth.includes("get_sales_summary"));
   assert.ok(!noauth.includes("list_coupon_campaigns"));
+});
+
+test("issued_count as Cafe24 sends it (digit string) is counted; malformed stays null", async () => {
+  const shaped = value => ({ async getCouponJson() { return { ok: true, coupons: [{ coupon_no: "1", issued_count: value }] }; } });
+  for (const [raw, expected] of [["2", 2], [2, 2], ["0", 0], ["", null], [null, null], ["1.5", null], ["-1", null]]) {
+    const value = await runReadTool("list_coupon_campaigns", {}, shaped(raw));
+    assert.equal(value.data.coupons[0].issuedCount, expected, String(raw));
+  }
+});
+
+test("a page after offset 0 is PARTIAL, and no issues gives a null usage rate, not 0", async () => {
+  const later = await runReadTool("get_coupon_usage", { couponNo: "123", offset: 100 }, fake);
+  assert.equal(later.meta.completeness, "PARTIAL");
+  const none = { async getCouponJson() { return { ok: true, issues: [] }; } };
+  const perf = await runReadTool("get_coupon_performance", { couponNo: "123" }, none);
+  assert.deepEqual([perf.data.issued, perf.data.used, perf.data.usageRate], [0, 0, null]);
 });
