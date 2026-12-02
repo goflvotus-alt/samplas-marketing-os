@@ -41,19 +41,20 @@ const reportResult = (tool, out) => envelope(tool, out, { source, completeness: 
 
 const benefit = { type: "object", additionalProperties: false, required: ["type"], properties: {
   type: { type: "string", enum: ["AMOUNT", "RATE"] }, amount: { type: "integer", minimum: 100, maximum: 10_000_000 },
-  percent: { type: "integer", minimum: 1, maximum: 90 }, maxDiscount: { type: "integer", minimum: 100, maximum: 10_000_000 },
-  roundUnit: { type: "integer", enum: [1, 10, 100, 1000] } } };
+  percent: { type: "integer", minimum: 1, maximum: 90 }, maxDiscount: { type: "integer", minimum: 100, maximum: 10_000_000 } } };
 
 // Every field buildCreateRequest (scripts/coupon-write-spec.mjs) accepts, so a client can send a complete create spec.
 // The write flow validates the values again; this schema documents them for the AI client.
 const idRule = (label) => ({ type: "object", additionalProperties: false, required: ["mode"], description: `${label} limit (default ALL)`, properties: {
   mode: { type: "string", enum: ["ALL", "INCLUDE", "EXCLUDE"] },
   ids: { type: "array", minItems: 1, maxItems: 100, items: { type: "integer", minimum: 1, maximum: 9_999_999_999 }, description: `INCLUDE/EXCLUDE only: Cafe24 ${label} numbers` } } });
-const createSpec = { type: "object", additionalProperties: false, required: ["name", "benefit", "availablePeriod"],
+const createSpec = { type: "object", additionalProperties: false, required: ["name", "benefit", "availablePeriod", "sites", "maxIssueCount"],
   description: "Complete new-coupon spec. Manual target issue only; SMS, e-mail and login alerts are always off.",
   properties: {
     name: { type: "string", minLength: 1, maxLength: 50, description: "Coupon name shown to members" },
     benefit,
+    sites: { type: "array", minItems: 1, maxItems: 3, uniqueItems: true, items: { type: "string", enum: ["WEB", "MOBILE", "APP"] },
+      description: "Where the coupon can be used (Cafe24 available_site, required): WEB = PC web, MOBILE = mobile web, APP = brand app" },
     availablePeriod: { type: "object", additionalProperties: false, required: ["type"],
       description: "FIXED: begin and end (KST, YYYY-MM-DDTHH:mm+09:00, end after begin, not past, at most 366 days). DAYS_FROM_ISSUE: days 1-365.",
       properties: { type: { type: "string", enum: ["FIXED", "DAYS_FROM_ISSUE"] },
@@ -65,7 +66,7 @@ const createSpec = { type: "object", additionalProperties: false, required: ["na
     products: idRule("product"),
     categories: idRule("category"),
     memberGradeNo: { type: "integer", minimum: 1, maximum: 999_999, description: "Limit to one member grade (Cafe24 group_no)" },
-    maxIssueCount: { type: "integer", minimum: 1, maximum: 1_000_000, description: "Total issue limit" },
+    maxIssueCount: { type: "integer", minimum: 1, maximum: 999, description: "Total issue limit (Cafe24 issue_max_count, 1-999)" },
     allowSameMemberReissue: { type: "boolean", description: "Allow issuing again to the same member (default false)" },
     maxUsesPerOrder: { type: "integer", minimum: 1, maximum: 10, description: "Coupons usable per order (default 1)" },
     unsupported: { type: "object", additionalProperties: false, description: "Requests Cafe24 cannot do; reported in the preview, never sent",

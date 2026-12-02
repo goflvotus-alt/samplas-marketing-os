@@ -1,6 +1,12 @@
 // COUPON DIRECTOR STEP 07: coupon create spec -> Cafe24 POST /coupons request, and before/after diffs.
 // Field names come from the Cafe24 docs (apidocs.cafe24.com, version 2026-06-01, POST /coupons, WRITE_PROMOTION).
 // Not live-verified: the first approved create checks every field against the re-read coupon.
+// STEP 08-E: the docs page's own OpenAPI schema (read 2026-12-03) is the reference, not the field list:
+//   required: coupon_name, benefit_type, issue_type, available_period_type, available_site, available_coupon_count_by_order
+//   conditional: F needs begin/end, R needs available_day_from_issued, issue_limit T needs same_user_reissue
+//   available_site is an array of W/M/P; benefit values sit in objects discount_amount {benefit_price} and
+//   discount_rate {benefit_percentage, benefit_percentage_max_price}. GET /coupons returns them flat and
+//   available_site as a "W,M" string; flatCreate() and norm() compare the two forms.
 // Only manual target issue (issue_type M, issue_sub_type M) is supported; SMS, e-mail and login alerts are forced off.
 
 const ymdhm = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\+09:00$/;
@@ -21,7 +27,7 @@ const UNSUPPORTED = {
 
 export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("spec must be an object");
-  const allowed = new Set(["name", "benefit", "availablePeriod", "minPurchase", "scope", "products", "categories",
+  const allowed = new Set(["name", "benefit", "availablePeriod", "sites", "minPurchase", "scope", "products", "categories",
     "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported"]);
   for (const key of Object.keys(spec)) if (!allowed.has(key)) fail(`unknown spec field: ${key}`);
   const request = { issue_type: "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F" };
@@ -33,15 +39,13 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   const b = spec.benefit;
   if (b?.type === "AMOUNT") {
     request.benefit_type = "A";
-    request.benefit_price = int(b.amount, 100, 10_000_000, "benefit.amount");
+    request.discount_amount = { benefit_price: int(b.amount, 100, 10_000_000, "benefit.amount") };
   } else if (b?.type === "RATE") {
     request.benefit_type = "B";
-    request.benefit_percentage = int(b.percent, 1, 90, "benefit.percent");
-    if (b.maxDiscount !== undefined) request.benefit_percentage_max_price = int(b.maxDiscount, 100, 10_000_000, "benefit.maxDiscount");
-    if (b.roundUnit !== undefined) {
-      if (![1, 10, 100, 1000].includes(b.roundUnit)) fail("benefit.roundUnit must be 1, 10, 100 or 1000");
-      request.benefit_percentage_round_unit = b.roundUnit;
-    }
+    request.discount_rate = { benefit_percentage: int(b.percent, 1, 90, "benefit.percent") };
+    if (b.maxDiscount !== undefined) request.discount_rate.benefit_percentage_max_price = int(b.maxDiscount, 100, 10_000_000, "benefit.maxDiscount");
+    // The docs give no value list for benefit_percentage_round_unit (request: number, GET example "0.1"); not sent.
+    if (b.roundUnit !== undefined) fail("benefit.roundUnit is not supported: Cafe24 documents no values for it");
   } else fail("benefit.type must be AMOUNT or RATE");
 
   const p = spec.availablePeriod;
@@ -58,10 +62,15 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
     Object.assign(request, { available_period_type: "R", available_day_from_issued: int(p.days, 1, 365, "availablePeriod.days") });
   } else fail("availablePeriod.type must be FIXED or DAYS_FROM_ISSUE");
 
+  const SITE = { WEB: "W", MOBILE: "M", APP: "P" };
+  const sites = Array.isArray(spec.sites) ? spec.sites : [];
+  if (!sites.length || sites.some(x => !SITE[x]) || new Set(sites).size !== sites.length) fail("sites is required: 1-3 distinct of WEB, MOBILE, APP");
+  request.available_site = Object.keys(SITE).filter(k => sites.includes(k)).map(k => SITE[k]);
+
   if (spec.minPurchase !== undefined && spec.minPurchase !== 0) {
     Object.assign(request, { available_price_type: "O", available_order_price_type: "U", available_min_price: int(spec.minPurchase, 1, 100_000_000, "minPurchase") });
   } else request.available_price_type = "U";
-  if (request.benefit_type === "A" && request.available_min_price !== undefined && request.available_min_price < request.benefit_price) {
+  if (request.benefit_type === "A" && request.available_min_price !== undefined && request.available_min_price < request.discount_amount.benefit_price) {
     fail("minPurchase must be at least the discount amount");
   }
 
@@ -83,7 +92,8 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   if (spec.memberGradeNo !== undefined) request.issue_member_group_no = int(spec.memberGradeNo, 1, 999_999, "memberGradeNo");
   request.issue_limit = "T";
   request.same_user_reissue = spec.allowSameMemberReissue === true ? "T" : "F";
-  if (spec.maxIssueCount !== undefined) request.issue_max_count = int(spec.maxIssueCount, 1, 1_000_000, "maxIssueCount");
+  // issue_limit T is always sent (same_user_reissue depends on it), so its count is required too; docs maximum 999.
+  request.issue_max_count = int(spec.maxIssueCount, 1, 999, "maxIssueCount");
   request.available_coupon_count_by_order = int(spec.maxUsesPerOrder ?? 1, 1, 10, "maxUsesPerOrder");
 
   const unsupported = Object.entries(spec.unsupported ?? {}).filter(([, wanted]) => wanted).map(([key]) => {
@@ -96,14 +106,20 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
 // Fields compared against an existing coupon (GET /coupons names) and re-checked after a create: every field
 // buildCreateRequest can send, including the safety values (STEP 07-C).
 export const COMPARED_FIELDS = ["coupon_name", "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price",
-  "benefit_percentage_round_unit", "available_period_type", "available_begin_datetime", "available_end_datetime",
+  "benefit_percentage_round_unit", "available_site", "available_period_type", "available_begin_datetime", "available_end_datetime",
   "available_day_from_issued", "available_price_type", "available_order_price_type", "available_min_price", "available_scope",
   "available_product", "available_product_list", "available_category", "available_category_list", "issue_type", "issue_sub_type",
   "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count", "available_coupon_count_by_order",
   "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login"];
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)$/;
 // ponytail: Cafe24's list shape for available_product_list is unverified; numbers or {product_no|category_no} rows are accepted.
+// A create request with its benefit objects opened, so it reads like a GET /coupons row.
+export const flatCreate = r => r ? { ...r, ...(r.discount_amount ?? {}), ...(r.discount_rate ?? {}) } : r;
+const SITE_LIST = /^[WMP](,[WMP]){0,2}$/;
 const norm = value => {
+  // available_site: request ["W","M"], GET "W,M".
+  if (Array.isArray(value) && value.length && value.every(v => /^[WMP]$/.test(v))) return [...value].sort().join(",");
+  if (typeof value === "string" && SITE_LIST.test(value)) return value.split(",").sort().join(",");
   if (Array.isArray(value)) return value.map(v => v && typeof v === "object" ? (v.product_no ?? v.category_no ?? JSON.stringify(v)) : v)
     .map(v => String(Number(v))).sort((x, y) => Number(x) - Number(y)).join(",") || null;
   if (value === undefined || value === null || value === "") return null;
@@ -112,6 +128,7 @@ const norm = value => {
 };
 
 export function diffFields(before, after, fields = COMPARED_FIELDS) {
+  after = flatCreate(after);
   return fields.filter(f => after[f] !== undefined && norm(before?.[f]) !== norm(after[f]))
     .map(f => ({ field: f, before: before?.[f] ?? null, after: after[f] }));
 }
@@ -119,6 +136,7 @@ export function diffFields(before, after, fields = COMPARED_FIELDS) {
 // Re-read check after a create: a requested field the re-read row does not carry cannot be compared, so it is
 // "missing" (never VERIFIED), separate from a value that differs.
 export function verifyFields(row, request, fields = COMPARED_FIELDS) {
+  request = flatCreate(request);
   const asked = fields.filter(f => request[f] !== undefined);
   const missing = asked.filter(f => !row || !Object.hasOwn(row, f));
   return { missing, diff: diffFields(row, request, asked.filter(f => !missing.includes(f))) };
