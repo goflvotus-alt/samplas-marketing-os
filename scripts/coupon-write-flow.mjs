@@ -113,11 +113,27 @@ function transaction(db, action) {
   try { const r = action(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; }
 }
 
+// Whether the action's operator approval may still be used for a Cafe24 call (STEP 07-G): within its 10-minute expiry
+// and made with a passkey that is still enrolled. Returns null or the reason. Release actions never dispatch.
+export function approvalUsable(db, actionId, now = Date.now()) {
+  const a = db.prepare("SELECT approval_expires, approval_credential FROM actions WHERE id = ?").get(String(actionId));
+  if (!a) return "action not found";
+  if (!(a.approval_expires > now)) return "approval expired before the Cafe24 call";
+  if (!a.approval_credential) return "approval has no passkey record";
+  if (!credentialIsActive(db, a.approval_credential)) return "approving passkey revoked before the Cafe24 call";
+  return null;
+}
+
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
-// only for the exact method/path/body that was reserved. A replay, a second process or a changed body gets false.
-export function claimDispatch(db, key, hash) {
-  return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
-    .run(Date.now(), key, hash).changes === 1;
+// only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
+// passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
+export function claimDispatch(db, key, hash, now = Date.now()) {
+  return transaction(db, () => {
+    const item = db.prepare("SELECT action_id FROM items WHERE key = ? AND status = 'reserved' AND payload_hash = ?").get(key, hash);
+    if (!item || approvalUsable(db, item.action_id, now)) return false;
+    return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
+      .run(now, key, hash).changes === 1;
+  });
 }
 
 // ---- operator approval (used only by the approval page; MCP has no path to these) ----
@@ -448,7 +464,15 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     let stop = false;
     for (const it of items) {
-      if (stop) { setItem(it.key, a.id, ["reserved"], "not_sent", { reason: "stopped after an earlier uncertain or failed write" }); continue; }
+      if (stop) { setItem(it.key, a.id, ["reserved"], "not_sent", { reason: stop === true ? "stopped after an earlier uncertain or failed write" : stop }); continue; }
+      // Right before each call: the approval must still be within its expiry and its passkey still enrolled.
+      const unusable = approvalUsable(db, a.id, now());
+      if (unusable) {
+        stop = unusable;
+        setItem(it.key, a.id, ["reserved"], "not_sent", { reason: unusable });
+        audit(actorOf(ctx), a.id, "dispatch_refused", { key: it.key, reason: unusable });
+        continue;
+      }
       const outcome = await adapter.dispatch({ key: it.key, method: it.method, path: it.path, body: it.body });
       // submitted: Cafe24 answered 2xx. rejected: a definite error answer, still kept as a hold. Anything else is uncertain.
       const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";

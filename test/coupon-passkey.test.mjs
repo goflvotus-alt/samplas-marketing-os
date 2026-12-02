@@ -96,9 +96,9 @@ function setup(t, options = {}) {
   t.after(() => flow.close());
   const logs = [];
   // One HTTP request to the approval handler, as Render forwards it.
-  const http = async (path, { method = "GET", form, remote = "10.0.0.7", origin = ORIGIN, host = HOST, site = SITE } = {}) => {
+  const http = async (path, { method = "GET", form, remote = "10.0.0.7", origin = ORIGIN, host = HOST, site = SITE, fetchSite } = {}) => {
     const body = form ? new URLSearchParams(form).toString() : "";
-    const req = { method, headers: { host, ...(origin ? { origin } : {}) }, socket: { remoteAddress: remote }, [Symbol.asyncIterator]: async function* () { yield Buffer.from(body); } };
+    const req = { method, headers: { host, ...(origin ? { origin } : {}), ...(fetchSite ? { "sec-fetch-site": fetchSite } : {}) }, socket: { remoteAddress: remote }, [Symbol.asyncIterator]: async function* () { yield Buffer.from(body); } };
     const res = { writeHead(st, h) { this.status = st; this.headers = h; }, end(text) { this.body = text ?? ""; } };
     await handleCouponApprovalRequest(req, res, new URL(path, ORIGIN), { store: () => flow.db, site, now: () => clock.now, log: e => logs.push(e) });
     return res;
@@ -503,4 +503,27 @@ test("two releases racing for the same uncertain record: exactly one releases", 
   const results = await Promise.allSettled(ids.map(id => s.flow.execute(id, ALL)));
   assert.deepEqual(results.map(r => r.status).sort(), ["fulfilled", "rejected"]);
   assert.equal(s.flow.db.prepare("SELECT count(*) n FROM items WHERE status = 'released'").get().n, 1);
+});
+
+test("CSRF origin check: exact configured https origin only; null, missing, other scheme or site refused with a logged reason", async t => {
+  const s = setup(t);
+  const mac = authenticator();
+  const page = await s.http(COUPON_PASSKEY_ENROLL_PATH);
+  assert.equal(page.headers["Referrer-Policy"], "same-origin", "no-referrer made Chrome send Origin: null on the page's own POST");
+  const { code } = createInvite(s.flow.db, { approver: "kim", createdBy: "owner", now: s.clock.now });
+  const post = opts => s.http(COUPON_PASSKEY_ENROLL_PATH, { method: "POST", form: { step: "start", code }, ...opts });
+  for (const [opts, reason] of [[{ origin: "null" }, "ORIGIN_NULL"], [{ origin: "" }, "ORIGIN_MISSING"], [{ origin: `http://${HOST}` }, "ORIGIN_MISMATCH"],
+    [{ origin: `${ORIGIN}:8443` }, "ORIGIN_MISMATCH"], [{ origin: "https://evil.example" }, "ORIGIN_MISMATCH"],
+    [{ fetchSite: "cross-site" }, "FETCH_SITE_CROSS_SITE"], [{ fetchSite: "same-site" }, "FETCH_SITE_SAME_SITE"], [{ fetchSite: "none" }, "FETCH_SITE_NONE"]]) {
+    const res = await post(opts);
+    assert.equal(res.status, 403, JSON.stringify(opts));
+    assert.deepEqual([s.logs.at(-1).result, s.logs.at(-1).reason], ["CROSS_ORIGIN", reason], JSON.stringify(opts));
+  }
+  assert.equal((await post({ fetchSite: "same-origin" })).status, 200, "exact origin with same-origin fetch metadata is accepted");
+  const p = await s.flow.preview("issue", issueInput(), ALL);
+  const gate = await s.http(`/api/coupon-approvals/${p.actionId}`);
+  assert.equal(gate.headers["Referrer-Policy"], "same-origin");
+  const res = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", origin: "null", form: { step: "view", ...mac.get(attr(gate.body, "data-challenge")) } });
+  assert.deepEqual([res.status, s.logs.at(-1).reason], [403, "ORIGIN_NULL"]);
+  assert.ok(!JSON.stringify(s.logs).includes(code), "codes are never logged");
 });
