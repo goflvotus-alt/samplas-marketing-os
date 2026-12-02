@@ -4,7 +4,8 @@ services:
     runtime: node
     plan: free
     region: oregon
-    buildCommand: npm install
+    # STEP 08-A: install exactly package-lock.json (fails instead of resolving new versions when the lock is out of sync).
+    buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /healthz
     disk:
@@ -64,6 +65,8 @@ services:
         sync: false
       - key: COUPON_WRITES
         sync: false
+      # Deprecated (STEP 07-G): no code reads it since passkey approvers. Delete it in the dashboard (separate approval),
+      # then remove this entry.
       - key: COUPON_APPROVERS
         sync: false
       - key: NAVER_ADS_API_KEY
