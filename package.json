@@ -12,6 +12,7 @@
     "render:upload-cafe24": "node scripts/upload-cafe24-csv-to-render.mjs"
   },
   "dependencies": {
+    "@simplewebauthn/server": "14.1.0",
     "exceljs": "^4.4.0",
     "jose": "6.2.12"
   },

@@ -1,4 +1,4 @@
-# COUPON DIRECTOR STEP 07 / 07-B / 07-C: coupon create, status change and issue
+# COUPON DIRECTOR STEP 07 / 07-B / 07-C / 07-G: coupon create, status change and issue
 
 Status: local code and mock tests only. No Cafe24 write has been sent. A mock pass is not a live success.
 
@@ -31,7 +31,8 @@ API version (STEP 07-B TASK F, recorded only; no version is changed):
 
 - `scripts/coupon-write-spec.mjs`: coupon spec validation, the exact `POST /coupons` request, before/after diffs.
 - `scripts/coupon-write-flow.mjs`: PREVIEW, OPERATOR APPROVAL, RESERVE, ISSUE, VERIFY and RELEASE on SQLite (`node:sqlite`). It is ported from the backend mock `scripts/coupon-issuance.mjs`. The mock holdings are replaced by an adapter that reads Cafe24 and writes through the write gateway.
-- `scripts/coupon-approval-page.mjs` (07-B, 07-C): the approval page `/api/coupon-approvals/<actionId>` for personal coupon approvers.
+- `scripts/coupon-approval-page.mjs` (07-B, 07-C, 07-G): the approval page `/api/coupon-approvals/<actionId>` and passkey enrollment `/api/coupon-approvals/passkeys/enroll`.
+- `scripts/coupon-passkey.mjs`, `scripts/coupon-passkey-admin.mjs` (07-G): WebAuthn checks with `node:crypto` only, invites, revocation, and the shell CLI.
 - `scripts/coupon-write-api.mjs`: the write gateway `/api/coupon-writer/*`.
 - `scripts/mcp/coupon-write-tools.mjs`: six MCP tools. None of them can approve.
 - `server.mjs`: wiring, plus one no-retry Cafe24 write (`cafe24CouponWrite`).
@@ -81,16 +82,46 @@ Problem in 07-B: approval used `SAMPLAS_OPERATOR_BASIC_AUTH`. That credential is
 Now:
 
 1. **Preview (MCP).** Stores the action, its fixed terms and a `requestHash`, and returns `approvalPath` (`https://<host>/api/coupon-approvals/<actionId>`). It returns no code or secret.
-2. **Approver credentials.** `COUPON_APPROVERS` holds personal entries, `name:sha256(password)`, separated by spaces or newlines.
-   - The server stores only password hashes. Neither the environment nor any process that reads it can approve.
-   - An entry whose hash equals the password of any automation or gateway credential is dropped. Those credentials are `SAMPLAS_OPERATOR_BASIC_AUTH`, `COUPON_WRITE/READ`, `MEMBER_READ`, `CAFE24_PROXY` and both `INSTAGRAM_*` credentials.
+2. **Approvers are personal passkeys (STEP 07-G).** `COUPON_APPROVERS` (07-C password hashes) is no longer read.
+   - **Enrollment needs a one-time invite from an administrator with server shell access.** For the live service this is Render Shell, behind the owner's Render login.
+     ```
+     node scripts/coupon-passkey-admin.mjs invite <approver> --by <admin>
+     ```
+     - Prints a 160-bit code, valid 15 minutes, usable once, stored only as a hash.
+     - The approver opens `/api/coupon-approvals/passkeys/enroll` in their own browser, enters the code and creates a passkey with device user verification (Touch ID, device PIN, etc.).
+     - Only ES256 (P-256) keys are accepted, with a discoverable credential and user verification.
+     - The public key must match the COSE key inside the authenticator data.
+     - The invite is consumed in the same transaction that stores the key.
+   - Nobody needs to know an earlier password. No password is created or stored anywhere.
+   - **WebAuthn checks use `@simplewebauthn/server` 14.1.0** (MIT, pinned exact), not hand-written parsing. It handles:
+     - CBOR attestation (`none`)
+     - the COSE public key (ES256 only, `supportedAlgorithmIDs: [-7]`)
+     - the signature, flags and counter
+     - origin and RP ID
+     - `requireUserVerification: true` on enrollment and every assertion; the browser also asks with `userVerification: "required"`.
+   - **The site is fixed by configuration, never by the request `Host`:**
+     - `COUPON_PASSKEY_ORIGIN`, else the origin of `MCP_RESOURCE_URL` (the origin of the approval links), else `RENDER_EXTERNAL_URL`
+     - https only
+     - With no site configured, passkeys are off. A request for another host is refused (`SITE_MISMATCH`).
+   - **Revocation:**
+     - An approval stores the passkey that made it (`actions.approval_credential`).
+     - Execute refuses an approval whose passkey was revoked. `revoke` reports how many such approvals it invalidated.
+     - Execute refuses an approval with no passkey record, which covers any STEP 07-C Basic approval.
+   - **Device change or loss:**
+     - Passkeys in iCloud Keychain follow the Apple account to a new Mac or iPhone, so nothing needs to be done.
+     - For a lost or replaced device:
+       - `revoke <approver>` or `revoke-key <prefix>` (prefix from `list`)
+       - then a new `invite`
+     - Every invite, enrollment and revocation is written to `approver_events`.
    - **Refused:**
-     - `SAMPLAS_OPERATOR_BASIC_AUTH` itself, and every other automation credential
      - loopback callers (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`), because the MCP server reaches this host over loopback
-     - any `Bearer` token, including the MCP OAuth token
+     - every Basic and Bearer credential, including the MCP OAuth token
      - the operator session cookie
-   - Unset or malformed `COUPON_APPROVERS` means nobody can approve, so writes stay blocked.
-3. **Approval page.** The approver signs in with their own name and password through the browser Basic prompt. The page shows:
+     - a signature from another site, origin or RP ID
+   - With no enrolled passkey, nobody can approve, so writes stay blocked.
+3. **Approval page.** No password prompt.
+   - **GET** shows only a "패스키로 본인 확인" button. No terms, no member IDs, no request hash. The action URL alone reveals nothing.
+   - **The view check** is a passkey assertion over a one-use, 5-minute challenge bound to the action. After it, the page shows:
    - kind
    - coupon name and number
    - fixed or rate discount
@@ -106,12 +137,19 @@ Now:
    - target members and count
    - request hash, requester and expiry
 
-   A value Cafe24 did not return shows "확인 불가". An issue preview whose coupon name, benefit value or period cannot be read is blocked.
-4. **Approval form.**
-   - A one-use form token, stored hashed.
-   - Same-origin POST only (`Origin` host equals `Host`; `Sec-Fetch-Site` same-origin when present).
-   - `frame-ancestors 'none'`.
-   - The approval records the approver's personal name, the time, a 10-minute expiry and the bound request hash.
+   A value Cafe24 did not return shows "확인 불가". An issue, status or create preview whose coupon name, benefit value or period cannot be read is blocked (STEP 07-G).
+4. **Approval form (passkey, STEP 07-G).**
+   - The approver presses "패스키로 승인". This is a second assertion; the browser asks for device user verification (Touch ID, device PIN, etc.).
+   - **The signed challenge** is `sha256(sha256("samplas-coupon-approval:v2" | actionId | requestHash | formToken) || evidence)`.
+     - For a release, `evidence` is the JSON of the admin check time, result, reference and confirmation exactly as submitted. For other kinds it is empty.
+     - The signature approves only this action, this exact request hash and this evidence.
+     - Changing the evidence after signing is refused.
+   - The form token is one use, stored hashed, and replaced on every terms view. A replayed or stale signed form is refused.
+   - Same-origin POST only, `frame-ancestors 'none'`, and a nonce-based `script-src` (no other scripts, no fetch).
+   - **What the server proves (and does not):**
+     - It proves: an enrolled, non-revoked key signed this exact challenge, and the authenticator reported user verification (UV flag).
+     - It cannot prove that Touch ID specifically was used, or that the key lives in Apple hardware. Attestation is `none`.
+   - The approval records the approver name, the passkey ID prefix (`via`), the time, a 10-minute expiry and the bound request hash.
 5. **Execute (MCP).** The approval is consumed atomically and works once. Execute refuses:
    - without an approval
    - after expiry or a second use
@@ -125,33 +163,30 @@ Now:
 
    What the approver saw is what executes; anything changed after approval blocks execution.
 
-**Limit (stated, not solved).** A personal password typed in a browser shows that someone holding it approved. It cannot prove that a human, not a script, typed it. If a person stores the password where automation or an AI agent can read it, that agent could approve. The controls are:
+**Limit (stated, not solved).** Attestation is `none`, so the server cannot prove the authenticator model.
+- A software or virtual authenticator could enroll if it had a valid invite. For example, a DevTools virtual authenticator in an automation browser.
+- The invite is therefore the trust anchor. It is created only in the server shell, shown once, and expires in 15 minutes.
+- Give it only to the approver, in person or by phone. Use it only in their own browser profile, never in an automation or agent profile.
+- After enrollment, each approval needs the enrolled key and an authenticator that reports user verification.
+- `COUPON_WRITES` is off by default.
 
-- personal passwords that are never put in an automation environment
-- hashes only on the server
-- loopback, Bearer and automation credentials refused
-- `COUPON_WRITES` off by default
+### Approval auth diagnostics (STEP 07-F, passkey codes from 07-G)
 
-Writes stay blocked (`COUPON_WRITES` unset, `COUPON_APPROVERS` unset) until the owner accepts this limit and sets both.
-
-### Approval auth diagnostics (STEP 07-F)
-
-Every request to `/api/coupon-approvals/*` writes one Render log line: `[coupon-approval-auth] {"event":"coupon_approval_auth","result":...}`. The HTTP answer stays a plain 401 for every failure.
-
-| `result` | Meaning | Safe detail logged |
-| --- | --- | --- |
-| `APPROVER_CONFIG_MISSING` | `COUPON_APPROVERS` empty or not loaded (for example saved without a redeploy) | — |
-| `APPROVER_CONFIG_INVALID` | No valid entry | token count; per token one of `NAME_UPPERCASE`, `NAME_FORMAT`, `HASH_UPPERCASE`, `HASH_LENGTH_n`, `QUOTED`, `COMMA_OR_SEMICOLON`, `NO_SEPARATOR`, `EXTRA_SEPARATOR`; dropped-automation count |
-| `LOOPBACK_DENIED` | Socket peer is loopback | `remote` class |
-| `NO_CREDENTIALS` | No Basic header, which is normal on the first prompt, or a Bearer/malformed header | auth scheme name only |
-| `AUTOMATION_CREDENTIAL_DENIED` | Credential or password equals an automation or gateway credential, or the name's entry was dropped for that reason | — |
-| `USERNAME_MISMATCH` | Typed name is not a valid entry | `caseDiffers`, `nameInInvalidToken`, `nameHasNonAscii`, invalid token categories |
-| `PASSWORD_MISMATCH` | Name found, password hash differs | approver name (registered); `hint`: `HASH_HAS_TRAILING_NEWLINE`, `PASSWORD_HAS_SURROUNDING_SPACES`, `PASSWORD_ENCODING_LATIN1` or `NONE`; `passwordHasNonAscii` |
-| `OK` | Approver authenticated | approver name |
-
-- Every entry also has `method` and `remote`, one of `loopback`, `private`, `public` or `unknown`. The address itself is not logged.
-- **Never logged:** passwords, hashes, the `Authorization` header, cookies, tokens, unregistered typed names.
-- A test checks that none of these appear in the log entries.
+- Every POST to `/api/coupon-approvals/*`, every enrollment step and every loopback attempt writes one Render log line:
+  `[coupon-approval-auth] {"event":...,"result":...}`.
+- **Codes:**
+  - `OK`
+  - `LOOPBACK_DENIED`, `CROSS_ORIGIN`
+  - `PASSKEY_NOT_ENROLLED`, `CREDENTIAL_UNKNOWN`, `CREDENTIAL_REVOKED`
+  - `ASSERTION_MISSING`, `CLIENT_DATA_INVALID`, `ORIGIN_MISMATCH`, `CHALLENGE_MISMATCH`, `RP_ID_MISMATCH`
+  - `USER_NOT_PRESENT`, `USER_NOT_VERIFIED`
+  - `SIGNATURE_INVALID`, `COUNTER_REGRESSION`
+  - `FLOW_<code>`: a stale form, expiry, conflict or missing evidence
+  - enrollment only: `INVITE_INVALID`, `INVITE_USED`, `INVITE_EXPIRED`, `CHALLENGE_EXPIRED`, `PUBLIC_KEY_INVALID`, `ALGORITHM_UNSUPPORTED`, `CREDENTIAL_EXISTS`
+- More codes: `VIEW_OK` (terms shown after the view check), `SITE_MISMATCH`, `SITE_NOT_CONFIGURED`.
+- **Logged:** the approver name and the 12-character passkey ID prefix, once known.
+- **Never logged:** invite codes, challenges, signatures, `clientDataJSON`, form tokens, request bodies.
+- A test checks the log.
 
 ## 5. Duplicate prevention and recovery (07-B TASK A, B)
 
@@ -214,9 +249,9 @@ Every request to `/api/coupon-approvals/*` writes one Render log line: `[coupon-
 
 1. Deploy with `COUPON_WRITES` unset. Check:
    - `POST /api/coupon-writer/...` returns 503 (or 401 without a credential)
-   - `/api/coupon-approvals/<random uuid>` returns 401 without a personal approver credential, and also with `SAMPLAS_OPERATOR_BASIC_AUTH`
+   - `/api/coupon-approvals/<random uuid>` returns 404, and a POST without a passkey is refused (`PASSKEY_NOT_ENROLLED` in the log)
    - reads are unchanged
-2. Set a new `COUPON_WRITE_BASIC_AUTH`. Set `COUPON_APPROVERS` with personal entries, `name:sha256(password)`. Generate each hash on the person's own machine, and keep the passwords out of every automation or agent environment. Add Auth0 permissions `coupon:create`, `coupon:update` and `coupon:issue` to a dedicated role. Reconnect ChatGPT.
+2. Already done live: `COUPON_WRITE_BASIC_AUTH`, the Auth0 write permissions and the ChatGPT connection. New for 07-G: run `node scripts/coupon-passkey-admin.mjs invite <name> --by <admin>` in Render Shell. The approver enrolls on `/api/coupon-approvals/passkeys/enroll` in their own browser with Touch ID. `list` then shows one passkey.
 3. Read-only checks (writes still off):
    1. The issue ledger `member_id` filter returns only that member.
    2. `get_member_coupons goflvotus` gives `ledger.state` MATCHED with `used` false.
@@ -233,12 +268,28 @@ Every request to `/api/coupon-approvals/*` writes one Render log line: `[coupon-
 6. Pause the test coupon (`preview_coupon_status`, approval, execute). Expect VERIFIED (STOPPED).
 7. Set `COUPON_WRITES` back to off.
 
-### Open checks before `COUPON_WRITES=on` (kept from STEP 07-D/E)
+### Pre-write checks (STEP 07-G: implemented and tested locally; live confirmation still needed)
 
-- **Grade restriction.** Whether `issue_member_group_no` restricts a manual (M) issue, and what a member of another grade gets.
-- **Missing required approval terms.** On the live approval page, every row must show a real value, not "확인 불가". A coupon with unreadable name, benefit or period must stay blocked.
-- **Exact ledger match.** The issue ledger must return only the target `member_id`, and the verified `issue_no` must equal the admin issue history entry.
-- **Recovery of uncertain issues.** The hold must survive a restart. Release needs 24 hours, an empty ledger and admin evidence; nothing is resent automatically.
+- **Grade restriction.**
+  - Implemented: a coupon with `issue_member_group_no` issues only to members whose `group_no` equals it.
+  - Blocked: another grade, an unreadable member grade, or a coupon row without the field.
+  - Live: confirm the field is present in the coupon read.
+- **Missing required approval terms.**
+  - Implemented: issue, status and create previews are blocked when the name, benefit value or period is missing.
+  - Live: check the page rows.
+- **Exact ledger match.**
+  - VERIFIED only when the ledger shows exactly one row for exactly this member and coupon (a missing `coupon_no` stays uncertain), with a numeric `issue_no` (otherwise mismatch), an `issued_date` no earlier than the reservation (10-minute skew allowed), and a Cafe24 `count` of 1 when reported.
+  - Rows for other members leave the item unresolved (filter ignored). A missing `issued_date` leaves it uncertain.
+  - Live: compare the `issue_no` with the admin.
+- **Recovery of uncertain issues.**
+  - Release needs 24 hours, an empty ledger and admin evidence. Nothing is resent.
+  - The release changes a record only if it is still in the exact status and time it was checked in. A verify or a second release that got there first blocks it, and nothing is released.
+  - Tested with a verify racing a release, and with two parallel releases.
+  - Every item update (execute, verify, release) names the action ID and the expected status (and, for verify and release, the `updated` time). A stale verify cannot change a record that was released and reused by a newer action.
+- **Period values.**
+  - FIXED needs readable begin and end, with end after begin. An ended period blocks an issue.
+  - DAYS_FROM_ISSUE needs a day count of 1 to 3650.
+  - Create specs were already validated: FIXED begin and end in KST, not past, at most 366 days; days 1-365.
 
 ## 8. STEP 06 remaining live checks (07-B TASK E; read only)
 
@@ -267,10 +318,14 @@ Every request to `/api/coupon-approvals/*` writes one Render log line: `[coupon-
 - **Create response.** The shape is unverified. Without a `coupon_no`, the result depends on the before/after list; more than 3,000 coupons blocks every create.
 - **Several members per call.** `member_id` as a list is unverified. One call per member is used.
 - **Pause mapping.** Whether `status: pause` reads back as `issue_status` stopped is unverified. If it does not, the action shows `mismatch`.
-- **Grade restriction.** The effect of `issue_member_group_no` on manual issue is unverified.
+- **Grade restriction.** The server now blocks other grades itself. Whether Cafe24 also enforces `issue_member_group_no` on manual issue is still unverified.
 - **Ledger filter.** If the issue-ledger `member_id` filter is ignored live, every issue preview is blocked (fails closed).
-- **Approver identity.** Approvers are personal, and the server stores only hashes. A password still cannot prove a human typed it (see §4, Limit). Writes stay blocked until the owner sets `COUPON_APPROVERS` and `COUPON_WRITES`.
-- **Loopback on Render.** The approval page refuses loopback callers. If Render's proxy ever connected over loopback, every approval would fail closed. UNVERIFIED until the first page load after deploy.
+- **Approver identity.** Approvers are personal passkeys with user verification. Enrollment trust rests on the shell-only invite (see §4, Limit). Writes stay blocked until a passkey is enrolled and `COUPON_WRITES` is on.
+- **Two passkey prompts per approval.** One to view the terms, one to sign the approval.
+- **Link trackers.** ChatGPT appends `utm_source=chatgpt.com`. A query of only `utm_*`, `fbclid`, `gclid` or `msclkid` is redirected (303) to the clean path. Any other query is refused (400).
+- **Dependency pinning.** The repository has no `package-lock.json`, and Render runs `npm install`. `@simplewebauthn/server` is pinned exactly, but its sub-dependencies resolve at build time. Committing a lockfile is a separate decision.
+- **Render Shell access.** Enrollment needs Render Shell (or another shell on the service). Availability on the current plan is UNVERIFIED.
+- **Loopback on Render.** The 07-F log showed `PASSWORD_MISMATCH`, so the request passed the loopback check; Render's proxy is not loopback.
 - **Ledger lag has no documented bound.** Releases need 24 hours, an empty ledger re-read and recorded admin-history evidence. A lag longer than 24 hours that the admin screen also hides could still lead to a wrong release. The next issue still re-reads the ledger and needs a new personal approval.
 - **Create comparison depends on GET fields.** If GET /coupons does not return a requested field, a successful create stays `uncertain`, which fails safe. The owner then confirms in the admin and runs verify again; there is no auto-retry.
 - **`node:sqlite`.** Used on Node 24 (Render `NODE_VERSION` 24). It may print an experimental warning.

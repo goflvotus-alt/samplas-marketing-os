@@ -31,5 +31,13 @@ test("MCP runtime does not load the MCP SDK or a schema library (memory gate)", 
     assert.doesNotMatch(source, /from "(@modelcontextprotocol\/|zod|ajv|hono)/, file);
   }
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
-  assert.deepEqual(Object.keys(pkg.dependencies).sort(), ["exceljs", "jose"]);
+  // STEP 07-G: @simplewebauthn/server is allowed only as a lazy import for the coupon approval page (never at start-up).
+  assert.deepEqual(Object.keys(pkg.dependencies).sort(), ["@simplewebauthn/server", "exceljs", "jose"]);
+  assert.match(pkg.dependencies["@simplewebauthn/server"], /^\d+\.\d+\.\d+$/, "pinned exactly");
+  for (const file of (await readdir(new URL("../scripts/", import.meta.url), { recursive: true })).filter((f) => f.endsWith(".mjs"))) {
+    const source = await readFile(new URL(`../scripts/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /from "@simplewebauthn\//, `${file}: static import of the WebAuthn library`);
+  }
+  const server = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(server, /from "@simplewebauthn\//);
 });

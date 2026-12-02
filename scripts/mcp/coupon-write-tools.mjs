@@ -1,7 +1,7 @@
 // COUPON DIRECTOR STEP 07 / 07-B: coupon write tools. Separate Auth0 permissions (coupon:create, coupon:update, coupon:issue);
 // read-only permissions never list or call these tools. Every write is PREVIEW -> OPERATOR APPROVAL -> EXECUTE (reserve,
 // one dispatch, verify) through scripts/coupon-write-flow.mjs. There is no MCP approve tool: a personal approver
-// (COUPON_APPROVERS) approves on /api/coupon-approvals/<actionId>; the MCP server holds no such credential.
+// (passkey, STEP 07-G) approves on /api/coupon-approvals/<actionId>; the MCP server holds no such credential.
 import { ToolError, envelope } from "./upstream.mjs";
 import { FlowError, KIND_SCOPE } from "../coupon-write-flow.mjs";
 
@@ -44,12 +44,38 @@ const benefit = { type: "object", additionalProperties: false, required: ["type"
   percent: { type: "integer", minimum: 1, maximum: 90 }, maxDiscount: { type: "integer", minimum: 100, maximum: 10_000_000 },
   roundUnit: { type: "integer", enum: [1, 10, 100, 1000] } } };
 
+// Every field buildCreateRequest (scripts/coupon-write-spec.mjs) accepts, so a client can send a complete create spec.
+// The write flow validates the values again; this schema documents them for the AI client.
+const idRule = (label) => ({ type: "object", additionalProperties: false, required: ["mode"], description: `${label} limit (default ALL)`, properties: {
+  mode: { type: "string", enum: ["ALL", "INCLUDE", "EXCLUDE"] },
+  ids: { type: "array", minItems: 1, maxItems: 100, items: { type: "integer", minimum: 1, maximum: 9_999_999_999 }, description: `INCLUDE/EXCLUDE only: Cafe24 ${label} numbers` } } });
+const createSpec = { type: "object", additionalProperties: false, required: ["name", "benefit", "availablePeriod"],
+  description: "Complete new-coupon spec. Manual target issue only; SMS, e-mail and login alerts are always off.",
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 50, description: "Coupon name shown to members" },
+    benefit,
+    availablePeriod: { type: "object", additionalProperties: false, required: ["type"],
+      description: "FIXED: begin and end (KST, YYYY-MM-DDTHH:mm+09:00, end after begin, not past, at most 366 days). DAYS_FROM_ISSUE: days 1-365.",
+      properties: { type: { type: "string", enum: ["FIXED", "DAYS_FROM_ISSUE"] },
+        begin: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2})?\\+09:00$" },
+        end: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2})?\\+09:00$" },
+        days: { type: "integer", minimum: 1, maximum: 365 } } },
+    minPurchase: { type: "integer", minimum: 0, maximum: 100_000_000, description: "Minimum order amount in KRW (0 or omitted = none; AMOUNT coupons need at least the discount)" },
+    scope: { type: "string", enum: ["ORDER", "PRODUCT"], description: "ORDER (order coupon, default) or PRODUCT (product coupon)" },
+    products: idRule("product"),
+    categories: idRule("category"),
+    memberGradeNo: { type: "integer", minimum: 1, maximum: 999_999, description: "Limit to one member grade (Cafe24 group_no)" },
+    maxIssueCount: { type: "integer", minimum: 1, maximum: 1_000_000, description: "Total issue limit" },
+    allowSameMemberReissue: { type: "boolean", description: "Allow issuing again to the same member (default false)" },
+    maxUsesPerOrder: { type: "integer", minimum: 1, maximum: 10, description: "Coupons usable per order (default 1)" },
+    unsupported: { type: "object", additionalProperties: false, description: "Requests Cafe24 cannot do; reported in the preview, never sent",
+      properties: { stackWithOtherDiscounts: { type: "boolean" }, issuePeriod: { type: "boolean" } } } } };
+
 export const COUPON_WRITE_TOOLS = [
   {
     name: "preview_coupon_create", title: "Preview a new Cafe24 coupon",
     description: "Validate a new manual-target coupon (name, AMOUNT or RATE benefit, max discount, period, minimum purchase, products/categories, grade, per-member reissue, uses per order) and show the exact Cafe24 request. With replacesCouponNo, shows the before/after difference (Cafe24 cannot edit coupon conditions; the old coupon must be paused separately). Writes nothing.",
-    input: strict({ campaignId, spec: { type: "object", description: "name, benefit {type, amount|percent, maxDiscount, roundUnit}, availablePeriod {type FIXED begin/end KST | DAYS_FROM_ISSUE days}, minPurchase, scope ORDER|PRODUCT, products/categories {mode ALL|INCLUDE|EXCLUDE, ids}, memberGradeNo, maxIssueCount, allowSameMemberReissue, maxUsesPerOrder, unsupported {stackWithOtherDiscounts, issuePeriod}",
-      properties: { benefit } }, replacesCouponNo: couponNo }, ["campaignId", "spec"]),
+    input: strict({ campaignId, spec: createSpec, replacesCouponNo: couponNo }, ["campaignId", "spec"]),
     requiredScopes: ["coupon:create"], annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_create", async () => previewResult("preview_coupon_create", await flowOf(ctx).preview("create", args, ctx)))
   },
