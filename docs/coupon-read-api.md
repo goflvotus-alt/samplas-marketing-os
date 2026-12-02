@@ -36,6 +36,7 @@
 
   The route passes both names. `orderGroupLabel` in `scripts/coupon-cafe24-read.mjs` reads whichever is present. If the value is missing, non-positive, or the two names disagree, it returns `UNVERIFIED` and never a guessed grade.
 - Issuance state (2026-12-02): coupon `6079376797000000874` shows 발급중지 in the Cafe24 admin, but `/coupons` returned `is_stopped_issued_coupon = F`. That flag is therefore not the admin issuance state. The route also passes `issue_status`, `pause_begin_datetime`, `pause_end_datetime`, `issue_reserved` and `issue_reserved_date` unchanged. Their values have not yet been matched to the admin screen.
+- Admin match (2026-12-02, STEP 05): coupon `6086921361800001302` (admin 발급중) returns `issue_status = active`, `is_stopped_issued_coupon = F`. Coupon `6079376797000000874` (admin 발급중지) returns `issue_status = stopped`, `is_stopped_issued_coupon = F`, `pause_begin_datetime = 2024-07-11T12:06:00+09:00`, `pause_end_datetime = null`. The MCP layer maps only `active`/`stopped`; this route still passes the raw values unchanged.
 - `/orders/coupons` answered with the `coupons` key, but every checked order had zero coupons. Its record fields stay unverified until the first coupon-applied order. The `coupon_no` filter on `/coupons` is also unconfirmed.
 
 ## Rollback

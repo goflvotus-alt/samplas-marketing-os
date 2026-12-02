@@ -107,11 +107,11 @@ test("a page after offset 0 is PARTIAL, and no issues gives a null usage rate, n
   assert.deepEqual([perf.data.issued, perf.data.used, perf.data.usageRate], [0, 0, null]);
 });
 
-test("issuance status: raw fields pass through and issuanceState is never inferred", async () => {
+test("issuance status: raw fields pass through; only verified issue_status values map to a state", async () => {
   const listed = async coupon => (await runReadTool("list_coupon_campaigns", {},
     { async getCouponJson() { return { ok: true, coupons: [{ coupon_no: "1", ...coupon }] }; } })).data.coupons[0];
 
-  // stopped: F alone (the 2026-12-02 case: admin shows 발급중지) must not read as active.
+  // stopped: F alone must not read as active, and issue_status missing is UNVERIFIED.
   const flagOnly = await listed({ is_stopped_issued_coupon: "F", deleted: "F" });
   assert.equal(flagOnly.stopped, "F");
   assert.equal(flagOnly.issuanceState, "UNVERIFIED");
@@ -120,20 +120,40 @@ test("issuance status: raw fields pass through and issuanceState is never inferr
   assert.deepEqual(flagOnly.pausePeriod, { begin: null, end: null });
   assert.deepEqual(flagOnly.issueReservation, { reserved: null, reservedDate: null });
 
-  // Any issue_status value, known-looking or not, stays UNVERIFIED until matched to the admin screen.
-  for (const value of ["A", "S", "T", "F", "unknown-value"]) {
+  // Live 2026-12-02 cases checked against the Cafe24 admin screen.
+  const garage = await listed({ coupon_no: "6086921361800001302", issue_status: "active", is_stopped_issued_coupon: "F", deleted: "F" });
+  assert.equal(garage.issuanceState, "ACTIVE");
+  const signup = await listed({ coupon_no: "6079376797000000874", issue_status: "stopped", is_stopped_issued_coupon: "F", deleted: "F",
+    pause_begin_datetime: "2024-07-11T12:06:00+09:00", pause_end_datetime: null });
+  assert.equal(signup.issuanceState, "STOPPED");
+  assert.equal(signup.stopped, "F"); // raw flag unchanged and not used for the state
+  assert.deepEqual(signup.pausePeriod, { begin: "2024-07-11T12:06:00+09:00", end: null });
+
+  // The stopped flag never changes the state in either direction.
+  assert.equal((await listed({ issue_status: "active", is_stopped_issued_coupon: "T" })).issuanceState, "ACTIVE");
+  assert.equal((await listed({ issue_status: "stopped", is_stopped_issued_coupon: "F" })).issuanceState, "STOPPED");
+
+  // Unknown values, other spellings and old guesses stay UNVERIFIED.
+  for (const value of ["A", "S", "T", "F", "Active", "STOPPED", "paused", "unknown-value"]) {
     const row = await listed({ issue_status: value, is_stopped_issued_coupon: "F" });
     assert.equal(row.issueStatus, value);
     assert.equal(row.issuanceState, "UNVERIFIED", value);
-    assert.match(row.issuanceStateReason, /not yet verified/);
+    assert.match(row.issuanceStateReason, /not verified/);
   }
 
-  const paused = await listed({ issue_status: "S", pause_begin_datetime: "2026-12-01T00:00:00+09:00", pause_end_datetime: "2026-12-31T23:59:59+09:00",
-    issue_reserved: "T", issue_reserved_date: "2027-01-01T09:00:00+09:00" });
-  assert.deepEqual(paused.pausePeriod, { begin: "2026-12-01T00:00:00+09:00", end: "2026-12-31T23:59:59+09:00" });
-  assert.deepEqual(paused.issueReservation, { reserved: "T", reservedDate: "2027-01-01T09:00:00+09:00" });
-  assert.equal(paused.issuanceState, "UNVERIFIED");
-  assert.ok(!Object.values(paused).includes("ACTIVE") && !Object.values(paused).includes("STOPPED"));
+  // Conflicting signals stay UNVERIFIED.
+  const deletedActive = await listed({ issue_status: "active", deleted: "T" });
+  assert.equal(deletedActive.issuanceState, "UNVERIFIED");
+  assert.match(deletedActive.issuanceStateReason, /conflict/);
+  const pausedActive = await listed({ issue_status: "active", pause_begin_datetime: "2020-01-01T00:00:00+09:00", pause_end_datetime: null });
+  assert.equal(pausedActive.issuanceState, "UNVERIFIED");
+  assert.match(pausedActive.issuanceStateReason, /pause period/);
+  const pastPause = await listed({ issue_status: "active", pause_begin_datetime: "2020-01-01T00:00:00+09:00", pause_end_datetime: "2020-02-01T00:00:00+09:00" });
+  assert.equal(pastPause.issuanceState, "ACTIVE");
+
+  const reserved = await listed({ issue_status: "stopped", issue_reserved: "T", issue_reserved_date: "2027-01-01T09:00:00+09:00" });
+  assert.deepEqual(reserved.issueReservation, { reserved: "T", reservedDate: "2027-01-01T09:00:00+09:00" });
+  assert.equal(reserved.issuanceState, "STOPPED");
 });
 
 test("list_coupon_campaigns notes tell the client not to read stopped as the issuance state", async () => {
