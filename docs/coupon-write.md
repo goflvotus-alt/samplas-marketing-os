@@ -302,6 +302,75 @@ Now:
   - DAYS_FROM_ISSUE needs a day count of 1 to 3650.
   - Create specs were already validated: FIXED begin and end in KST, not past, at most 366 days; days 1-365.
 
+### STEP 08-A: last checks before `COUPON_WRITES=on` (2026-12-03)
+
+**Reproducible install**
+- `package-lock.json` (lockfile v3) now pins all 292 packages.
+  - Every package resolves from `registry.npmjs.org` and has an integrity hash.
+  - Versions in force: `exceljs` 4.4.0, `jose` 6.2.12, `@simplewebauthn/server` 14.1.0 (dev: `@modelcontextprotocol/sdk` 1.32.1, `zod` 4.6.5).
+- `render.yaml` `buildCommand` is now `npm ci`.
+  - `npm ci` installs the lock exactly. If the lock and `package.json` disagree, it fails the build, and the running instance stays live.
+  - If the service is not Blueprint-synced, change the dashboard Build Command to `npm ci` too. Even with `npm install`, a committed lock is honoured.
+- **Impact checked in a clean copy:**
+  - `npm ci`: 292 packages, 0 differences from the lock, and the lock was unchanged.
+  - Full suite: the same 81 known failures as main.
+  - `node server.mjs`: `/healthz` returned 200, about 107 MB RSS at start.
+  - The persistent disk (`/var/data`: coupon write DB, passkeys, Cafe24 tokens) is mounted at runtime only. `npm ci` touches only `./node_modules`, and no schema changed.
+
+**`COUPON_APPROVERS` cleanup**
+- No code reads it since STEP 07-G. `render.yaml` marks the entry deprecated.
+- Safe to delete in the Render dashboard (an environment change, so it needs separate approval). Then remove the entry from `render.yaml`.
+- It holds only obsolete password hashes; deleting it affects no passkey or approval.
+
+**`COUPON_WRITE_BASIC_AUTH` rotation** (an environment change, so it needs separate approval)
+- **Readers.** Two places read it, both in the same process, once at start: the write gateway (`server.mjs`) and the MCP write upstream (`mcp-route.mjs`). One change plus one deploy switches both together. No other client, script or DB holds it.
+- **Steps:**
+  1. Run the rotation while `COUPON_WRITES` is off, so no write is in flight.
+  2. Generate a new value on the owner's machine:
+     ```
+     printf 'coupon-writer:%s\n' "$(openssl rand -base64 33 | tr '+/' '-_')"
+     ```
+     - It must differ from every other credential; the gateway refuses a value equal to `COUPON_READ`, `MEMBER_READ`, `CAFE24_PROXY` or `SAMPLAS_OPERATOR`.
+     - Do not paste it into a chat or a file.
+  3. Render: replace `COUPON_WRITE_BASIC_AUTH`, then use "Save, rebuild and deploy".
+  4. Check without printing the value. Enter the old, then the new value:
+     ```
+     read -s C; curl -s -o /dev/null -w '%{http_code}\n' -u "$C" -X POST https://<host>/api/coupon-writer/coupons -H 'content-type: application/json' -d '{}'; unset C
+     ```
+     - Old value: expect 401.
+     - New value: expect 503 (authorized; writes off).
+  5. MCP: `preview_*` still works, and `execute_coupon_action` returns `WRITES_DISABLED`.
+- Passkeys, approvals and holds do not depend on this credential.
+- **Rollback:** restore the old value the same way.
+
+**Cafe24 compatibility (docs 2026-06-01, read 2026-12-03 from each page's published field list)**
+- **POST /coupons:**
+  - All 28 fields the gateway can send are documented.
+  - Every enumerated value sent is a documented value:
+    - `issue_type`/`issue_sub_type` M/M
+    - `benefit_type` A/B
+    - `available_period_type` F/R
+    - `available_price_type` U/O
+    - `available_order_price_type` U
+    - `available_scope` O/P
+    - `available_product`/`available_category` U/I/E
+    - `issue_limit` T
+    - `same_user_reissue` T/F
+    - SMS, e-mail and login alert F
+  - The documented conditional requirements are met: `F` needs begin and end, `R` needs days, and `issue_limit=T` needs `same_user_reissue`.
+  - Begin and end are now sent as full ISO 8601 with seconds, for example `2026-12-04T00:00:00+09:00`.
+- **POST /coupons/{no}/issues:** `issued_member_scope` M, `member_id`, `send_sms_for_issue` F, `allow_duplication` F and `single_issue_per_once` T are all documented values.
+- **PUT /coupons/{no}:** `status` pause/restart is documented.
+- `test/coupon-step08a.test.mjs` runs a full test coupon through the real gateway (MCP create → approval → execute → issue). It checks every Cafe24 request against these documented lists. Both actions end VERIFIED by re-read.
+- **Still UNVERIFIED** (the docs render these client-side, or they need a live call):
+  - which fields are required
+  - number vs string types
+  - the values of `benefit_percentage_round_unit` (1/10/100/1000 assumed)
+  - the create response shape (`coupon` or `coupons[0]`)
+  - whether the mall accepts version `2026-06-01` writes
+
+  The first approved live create checks these; verification fails safe (uncertain or mismatch).
+
 ## 8. STEP 06 remaining live checks (07-B TASK E; read only)
 
 1. **Order history over 90 days.**

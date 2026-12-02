@@ -51,7 +51,9 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
     if (!(end > begin)) fail("availablePeriod.end must be after begin");
     if (end <= now) fail("availablePeriod.end is in the past");
     if (end - begin > 366 * 86_400_000) fail("availablePeriod longer than 366 days");
-    Object.assign(request, { available_period_type: "F", available_begin_datetime: p.begin, available_end_datetime: p.end });
+    // Sent as full ISO 8601 with seconds (the form Cafe24 returns), whatever form was given.
+    const full = t => /:\d{2}:\d{2}\+/.test(t) ? t : t.replace("+09:00", ":00+09:00");
+    Object.assign(request, { available_period_type: "F", available_begin_datetime: full(p.begin), available_end_datetime: full(p.end) });
   } else if (p?.type === "DAYS_FROM_ISSUE") {
     Object.assign(request, { available_period_type: "R", available_day_from_issued: int(p.days, 1, 365, "availablePeriod.days") });
   } else fail("availablePeriod.type must be FIXED or DAYS_FROM_ISSUE");

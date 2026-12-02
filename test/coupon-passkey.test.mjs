@@ -354,7 +354,7 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
     request.available_begin_datetime, request.available_end_datetime, request.available_min_price, request.available_scope, request.available_product,
     request.available_product_list, request.available_category, request.issue_member_group_no, request.issue_max_count, request.same_user_reissue,
     request.available_coupon_count_by_order, request.send_sms_for_issue],
-    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00+09:00", "2026-12-31T23:59+09:00", 50000, "P", "I", [12, 34], "E", 2, 100, "F", 1, "F"]);
+    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00:00+09:00", "2026-12-31T23:59:00+09:00", 50000, "P", "I", [12, 34], "E", 2, 100, "F", 1, "F"]);
   assert.match(out.data.blocked.join(), /unsupported: stackWithOtherDiscounts/, "unsupported requests are reported and block");
   const clean = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined } }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(clean.data.approvable, true, JSON.stringify(clean.data.blocked));
