@@ -1,0 +1,145 @@
+// STEP 6: coupon-only read tools. No issue/create/edit/send code and no customer-base inference.
+// Every tool uses the dedicated internal coupon GET gateway, never the external API client.
+import { ToolError, envelope } from "./upstream.mjs";
+
+const read = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const strict = (properties, required = []) => ({ type: "object", additionalProperties: false, properties, required });
+const couponNo = { type: "string", pattern: "^\\d{1,30}$", description: "Exact Cafe24 coupon_no" };
+const statusRule = { type: "string", enum: ["all", "used", "unused"], default: "all" };
+const integer = (min, max, defaultValue) => ({ type: "integer", minimum: min, maximum: max, ...(defaultValue === undefined ? {} : { default: defaultValue }) });
+const READ = ["coupon:read"];
+const MEMBERS = ["coupon:read", "coupon:read_members"];
+const ORDERS = ["coupon:read", "coupon:read_orders"];
+const source = "/api/coupon-director (Cafe24 GET only)";
+const validRows = (body, key) => {
+  if (!body?.ok || !Array.isArray(body[key])) throw new ToolError("UPSTREAM_UNAVAILABLE", "Coupon gateway returned incomplete or invalid data");
+  return body[key];
+};
+const totalIssued = (coupon) => Number.isInteger(coupon.issued_count) ? coupon.issued_count : null;
+const used = (i) => i.used_coupon === "T";
+const boolDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
+const statusOf = (rows, limit) => rows.length >= limit ? "PARTIAL" : "COMPLETE";
+const notesFor = (rows, limit) => rows.length >= limit
+  ? ["Only the first page is shown; do not use these counts as full campaign totals."]
+  : [];
+const selectRows = (rows, status) => status === "all" ? rows : rows.filter(i => used(i) === (status === "used"));
+const safeIssue = (i, showMember = false) => ({
+  issueNo: String(i.issue_no ?? ""),
+  couponNo: String(i.coupon_no ?? ""),
+  issuedDate: i.issued_date ?? null,
+  expirationDate: i.expiration_date ?? null,
+  used: used(i),
+  usedDate: i.used_date ?? null,
+  ...(showMember ? { memberId: i.member_id ?? null } : {})
+});
+async function coupons(up, limit = 100, offset = 0) {
+  return validRows(await up.getCouponJson("/api/coupon-director/coupons", { shop_no: 1, limit, offset }), "coupons");
+}
+async function issues(up, no, limit = 100, offset = 0) {
+  return validRows(await up.getCouponJson(`/api/coupon-director/coupons/${no}/issues`, { shop_no: 1, limit, offset }), "issues");
+}
+async function issuesUpTo(up, no, max = 500) {
+  const rows = [];
+  while (rows.length < max) {
+    const next = await issues(up, no, 100, rows.length);
+    rows.push(...next);
+    if (next.length < 100) return { rows, complete: true };
+  }
+  return { rows, complete: false };
+}
+function result(tool, data, completeness, notes = []) {
+  return envelope(tool, data, { source, completeness, notes });
+}
+
+export const COUPON_TOOLS = [
+  {
+    name: "list_coupon_campaigns", title: "Cafe24 coupon inventory",
+    description: "List real Cafe24 coupons and issued counts. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
+    input: strict({ limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }),
+    requiredScopes: READ, annotations: read,
+    async run({ limit, offset }, up) {
+      const rows = await coupons(up, limit, offset);
+      return result("list_coupon_campaigns", { coupons: rows.map(c => ({
+        couponNo: String(c.coupon_no),
+        name: c.coupon_name ?? null, issuedCount: totalIssued(c),
+        issueType: c.issue_type ?? null, issueSubtype: c.issue_sub_type ?? null,
+        classification: c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
+        deleted: c.deleted ?? null, stopped: c.is_stopped_issued_coupon ?? null,
+        createdAt: c.created_date ?? null
+      })), pageCount: rows.length }, statusOf(rows, limit),
+      [...notesFor(rows, limit), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name."]);
+    }
+  },
+  {
+    name: "get_coupon_usage", title: "Coupon issuance and use",
+    description: "Read a coupon's issuance, redemption and expiry rows, including member IDs. Requires the member-details permission and never sends coupons.",
+    input: strict({ couponNo, status: statusRule, limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }, ["couponNo"]),
+    requiredScopes: MEMBERS, annotations: read,
+    async run({ couponNo: no, status, limit, offset }, up) {
+      const rows = await issues(up, no, limit, offset);
+      const selected = selectRows(rows, status);
+      return result("get_coupon_usage", { couponNo: no, pageCount: rows.length, matchingPageCount: selected.length, issues: selected.map(i => safeIssue(i, true)) },
+        statusOf(rows, limit), notesFor(rows, limit).concat(["Filtered counts refer to the fetched page, not the whole coupon history."]));
+    }
+  },
+  {
+    name: "select_coupon_audience", title: "Existing coupon-recipient candidates",
+    description: "Preview only existing coupon recipients by used/unused state. Not the complete member population and NOT a purchase-amount/date/grade-based audience. Does not save, issue or notify.",
+    input: strict({ couponNo, status: statusRule, limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }, ["couponNo"]),
+    requiredScopes: MEMBERS, annotations: read,
+    async run({ couponNo: no, status, limit, offset }, up) {
+      const rows = await issues(up, no, limit, offset);
+      const matches = selectRows(rows, status);
+      const ids = [...new Set(matches.map(i => i.member_id).filter(x => typeof x === "string" && x.length))];
+      return result("select_coupon_audience", { selectionScope: "EXISTING_COUPON_RECIPIENTS_ONLY", couponNo: no, pageCount: rows.length,
+        candidateCountOnPage: ids.length, candidateMemberIds: ids, saved: false },
+        statusOf(rows, limit), [...notesFor(rows, limit), "Not a full customer roster: purchase-based eligibility and current grades require separate complete customer/order sources."]);
+    }
+  },
+  {
+    name: "get_coupon_orders", title: "Orders linked to coupon issues",
+    description: "Read at most ten real orders linked to redeemed issues, omitting member IDs and personal data. Only confirmed issue-to-order links; no unverified matches.",
+    input: strict({ couponNo, limit: integer(1, 10, 10) }, ["couponNo"]),
+    requiredScopes: ORDERS, annotations: read,
+    async run({ couponNo: no, limit }, up) {
+      const readPage = await issues(up, no, 100, 0);
+      const linkedIds = [...new Set(readPage.filter(used).map(i => i.related_order_id).filter(id => /^\d{8}-\d{7}$/.test(String(id))))];
+      const selected = linkedIds.slice(0, limit);
+      const orders = [];
+      for (const orderId of selected) {
+        const body = await up.getCouponJson(`/api/coupon-director/orders/${orderId}`, { shop_no: 1, embed: "items" });
+        if (!body?.ok || !body.order || !Array.isArray(body.order.items)) throw new ToolError("UPSTREAM_UNAVAILABLE", "Linked order missing or incomplete; do not report as zero");
+        const o = body.order;
+        orders.push({ orderId: String(o.order_id), orderDate: o.order_date ?? null, paid: o.paid ?? null, canceled: o.canceled ?? null,
+          orderTimeGroup: o.customer_group_no_when_ordering ?? o.group_no_when_ordering ?? null,
+          initialOrderAmount: o.initial_order_amount ?? null,
+          items: o.items.map(i => ({
+            orderItemCode: i.order_item_code ?? null, couponDiscountPrice: i.coupon_discount_price ?? null,
+            paymentAmount: i.payment_amount ?? null, status: i.order_status ?? null,
+            cancelDate: i.cancel_date ?? null, refundDate: i.refund_date ?? null
+          })) });
+      }
+      const complete = readPage.length < 100 && linkedIds.length <= limit;
+      return result("get_coupon_orders", { couponNo: no, orders, returned: orders.length },
+        complete ? "COMPLETE" : "PARTIAL", complete ? [] : ["Orders were capped or issue history may have more pages. Linked orders beyond these rows have not been checked."]);
+    }
+  },
+  {
+    name: "get_coupon_performance", title: "Verified coupon issue and redemption coverage",
+    description: "Aggregate issue/use counts only when all issue pages are available. Actual cost, net sales, contribution margin and causal lift remain UNVERIFIED until validated coupon-using orders and cost inputs exist.",
+    input: strict({ couponNo }, ["couponNo"]),
+    requiredScopes: READ, annotations: read,
+    async run({ couponNo: no }, up) {
+      const batch = await issuesUpTo(up, no);
+      const issued = batch.complete ? batch.rows.length : null;
+      const usedCount = batch.complete ? batch.rows.filter(used).length : null;
+      return result("get_coupon_performance", { couponNo: no, issued, used: usedCount, usageRate: issued ? usedCount / issued : issued === 0 ? 0 : null,
+        actualDiscountCost: null, couponOrderNetSales: null, contributionMargin: null, causalLift: null },
+        batch.complete ? "PARTIAL" : "UNAVAILABLE",
+        ["This is an issuance/use summary, NOT a complete financial performance report.",
+          "Financial metrics remain UNVERIFIED: the first true coupon order and refund allocation must be verified; COGS, VAT, consignment and PG inputs are missing.",
+          ...(batch.complete ? [] : ["Issue history exceeded 500 rows; issuance and usage totals are unavailable."]),
+          "Historical automatic signup coupons and test issues are not attributed to a marketing campaign without explicit metadata."]);
+    }
+  }
+];
