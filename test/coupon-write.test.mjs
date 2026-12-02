@@ -511,3 +511,70 @@ test("Cafe24 API version: coupon writes send 2026-06-01 (or COUPON_WRITE_API_VER
   assert.match(source, /return env\.CAFE24_API_VERSION \|\| env\.CAFE24_ADMIN_API_VERSION \|\| "2025-06-01";/);
   assert.equal((source.match(/couponWriteApiVersion\(env\)/g) || []).length, 1, "only cafe24CouponWrite uses the coupon write version");
 });
+
+test("STEP 07-F: approval auth failures are logged with a reason code, the answer stays 401, and no secret is logged", async t => {
+  const s = setup(t);
+  const p = await s.flow.preview("issue", issueInput(), ALL);
+  const PW = "kim-personal-password-2026";
+  const automation = ["samplas-operator:operator-password-shared", "ig-registration:automation-password-1234"];
+  const logs = [];
+  const call = async (config, { auth, bearer, remote = "10.0.0.7" } = {}) => {
+    const headers = { host: "samplas.example", ...(auth ? { authorization: `Basic ${Buffer.from(auth).toString("base64")}` } : {}), ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) };
+    const req = { method: "GET", headers, socket: { remoteAddress: remote }, [Symbol.asyncIterator]: async function* () {} };
+    const res = { writeHead(st) { this.status = st; }, end(text) { this.body = text; } };
+    await handleCouponApprovalRequest(req, res, new URL(`/api/coupon-approvals/${p.actionId}`, "https://samplas.example"),
+      { approvers: parseApprovers(config, automation), store: () => s.flow.db, now: () => s.clock.now, log: e => logs.push(e) });
+    return { status: res.status, entry: logs.at(-1) };
+  };
+  const good = `kim:${sha256(PW)}`;
+  const cases = [
+    ["", { auth: `kim:${PW}` }, "APPROVER_CONFIG_MISSING"],
+    [`Kim:${sha256(PW)} lee:${sha256(PW).toUpperCase()} "park:${sha256(PW)}" choi:${PW}`, { auth: `kim:${PW}` }, "APPROVER_CONFIG_INVALID"],
+    [good, { auth: `kim:${PW}`, remote: "::ffff:127.0.0.1" }, "LOOPBACK_DENIED"],
+    [good, {}, "NO_CREDENTIALS"],
+    [good, { bearer: "eyJhbGciOiJSUzI1NiJ9.mcp.sig" }, "NO_CREDENTIALS"],
+    [good, { auth: automation[0] }, "AUTOMATION_CREDENTIAL_DENIED"],
+    [`${good} robot:${sha256("automation-password-1234")}`, { auth: "robot:automation-password-1234" }, "AUTOMATION_CREDENTIAL_DENIED"],
+    [good, { auth: `KIM:${PW}` }, "USERNAME_MISMATCH"],
+    [good, { auth: `kim:${PW}x` }, "PASSWORD_MISMATCH"],
+    [`kim:${sha256(`${PW}\n`)}`, { auth: `kim:${PW}` }, "PASSWORD_MISMATCH"]
+  ];
+  for (const [config, options, reason] of cases) {
+    const { status, entry } = await call(config, options);
+    assert.deepEqual([status, entry.result], [401, reason], `${reason}: ${JSON.stringify(entry)}`);
+  }
+  const invalid = logs[1];
+  assert.deepEqual(invalid.invalid.map(i => i.problems), [["NAME_UPPERCASE"], ["HASH_UPPERCASE"], ["QUOTED"], ["HASH_LENGTH_26"]]);
+  assert.equal(logs.find(e => e.result === "USERNAME_MISMATCH").caseDiffers, true);
+  assert.equal(logs.at(-1).hint, "HASH_HAS_TRAILING_NEWLINE");
+  assert.equal(logs.at(-2).hint, "NONE");
+  assert.equal(logs[2].remote, "loopback");
+  const ok = await call(good, { auth: `kim:${PW}` });
+  assert.deepEqual([ok.status, ok.entry.result, ok.entry.approver], [200, "OK", "kim"]);
+  const text = JSON.stringify(logs);
+  for (const secret of [PW, sha256(PW), sha256(`${PW}\n`), Buffer.from(`kim:${PW}`).toString("base64"), "operator-password-shared", "automation-password-1234", "eyJhbGciOiJSUzI1NiJ9", "Basic ", "Bearer "]) {
+    assert.ok(!text.includes(secret), `log must not contain ${secret.slice(0, 6)}...`);
+  }
+});
+
+test("STEP 07-F: NO_CREDENTIALS logs only a fixed scheme value, never header text", async t => {
+  const s = setup(t);
+  const p = await s.flow.preview("issue", issueInput(), ALL);
+  const logs = [];
+  const SECRET = "SuperSecretValue123";
+  const headers = [undefined, `Bearer ${SECRET}`, `bearer ${SECRET}`, `Basic`, `basic ${SECRET}`, `${SECRET}`, `${SECRET} ${SECRET}`, `Digest ${SECRET}`, `Token${SECRET}`, `Bearer${SECRET}`];
+  for (const authorization of headers) {
+    const req = { method: "GET", headers: { host: "samplas.example", ...(authorization === undefined ? {} : { authorization }) }, socket: { remoteAddress: "10.0.0.7" },
+      [Symbol.asyncIterator]: async function* () {} };
+    const res = { writeHead(st) { this.status = st; }, end() {} };
+    await handleCouponApprovalRequest(req, res, new URL(`/api/coupon-approvals/${p.actionId}`, "https://samplas.example"),
+      { approvers: parseApprovers(`kim:${sha256("kim-personal-password-2026")}`), store: () => s.flow.db, now: () => s.clock.now, log: e => logs.push(e) });
+    assert.equal(res.status, 401);
+  }
+  assert.deepEqual(logs.map(e => [e.result, e.scheme]), [["NO_CREDENTIALS", "none"], ["NO_CREDENTIALS", "Bearer"], ["NO_CREDENTIALS", "Bearer"],
+    ["NO_CREDENTIALS", "Basic"], ["NO_CREDENTIALS", "Basic"], ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"],
+    ["NO_CREDENTIALS", "other"], ["NO_CREDENTIALS", "other"]]);
+  assert.ok(logs.every(e => ["none", "Basic", "Bearer", "other"].includes(e.scheme)));
+  const text = JSON.stringify(logs);
+  for (const leak of [SECRET, "Secret", "Digest", "Token"]) assert.ok(!text.includes(leak), leak);
+});

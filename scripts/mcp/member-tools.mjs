@@ -13,9 +13,10 @@ const integer = (min, max, defaultValue) => ({ type: "integer", minimum: min, ma
 const MEMBER = ["member:read"];
 const MEMBER_ORDERS = ["member:read", "member:read_orders"];
 const source = "/api/member-director (Cafe24 GET only)";
-// One Cafe24 /orders call covers at most 3 months (docs); 90 days is the live-verified window (92 failed, 2026-12-02).
-const MAX_DAYS = 90;
-const MAX_HISTORY_DAYS = 365;
+// One Cafe24 /orders call must stay under 3 calendar months (docs). Live 2026-12-03: 2025-12-03..2026-03-03 failed (502),
+// ..2026-03-02 passed. 89 days including the start date is always under 3 calendar months (shortest: Feb 1..Apr 30).
+export const WINDOW_DAYS = 89;
+const MAX_HISTORY_DAYS = 366; // until at most 365 days after since
 const PAGE = 100;
 
 const rowsOf = (body, key) => {
@@ -29,17 +30,18 @@ const missing = (body, key, expected) => {
 const yn = value => value === "T" ? true : value === "F" ? false : null;
 const day = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
 const money = v => { const n = Number(v); return v !== null && v !== undefined && v !== "" && Number.isFinite(n) ? Math.round(n) : null; };
-function checkWindow(since, until, max = MAX_DAYS) {
+// maxDays counts calendar days including the start date.
+function checkWindow(since, until, maxDays = WINDOW_DAYS) {
   const span = (Date.parse(until) - Date.parse(since)) / 86_400_000;
   if (!(span >= 0)) throw new ToolError("VALIDATION_FAILED", "since must be on or before until");
-  if (span > max) throw new ToolError("VALIDATION_FAILED", `period longer than ${max} days; split it`);
+  if (span + 1 > maxDays) throw new ToolError("VALIDATION_FAILED", `period longer than ${maxDays} days (start date included); split it`);
 }
-// Splits [since, until] into back-to-back windows of at most MAX_DAYS (end - start), no gap and no overlap.
+// Splits [since, until] into back-to-back windows of at most WINDOW_DAYS days (start date included): no gap, no overlap.
 export function splitWindows(since, until) {
   const out = [];
   const iso = t => new Date(t).toISOString().slice(0, 10);
-  for (let start = Date.parse(since), end = Date.parse(until); start <= end; start += (MAX_DAYS + 1) * 86_400_000) {
-    out.push({ since: iso(start), until: iso(Math.min(start + MAX_DAYS * 86_400_000, end)) });
+  for (let start = Date.parse(since), end = Date.parse(until); start <= end; start += WINDOW_DAYS * 86_400_000) {
+    out.push({ since: iso(start), until: iso(Math.min(start + (WINDOW_DAYS - 1) * 86_400_000, end)) });
   }
   return out;
 }
@@ -211,7 +213,7 @@ export const MEMBER_TOOLS = [
   },
   {
     name: "get_member_orders", title: "One member's purchase history",
-    description: "Read one member's orders over at most 365 days (split into Cafe24 calls of at most 90 days, duplicate order IDs removed): amounts, paid/canceled, grade at order time. No product names, recipients or contact data.",
+    description: "Read one member's orders over at most 365 days (split into Cafe24 calls of at most 89 days including the start date, duplicate order IDs removed): amounts, paid/canceled, grade at order time. No product names, recipients or contact data.",
     input: strict({ memberId, since: date("Start date (KST)"), until: date("End date (KST), at most 365 days after since") }, ["memberId", "since", "until"]),
     requiredScopes: MEMBER_ORDERS, annotations: read,
     async run({ memberId: id, since, until }, up) {
@@ -234,7 +236,7 @@ export const MEMBER_TOOLS = [
         { source, completeness: complete ? "COMPLETE" : "PARTIAL",
           notes: [AMOUNT_NOTE, "Zero orders means none in this window only, not 'never purchased'.",
             "An unknown or withdrawn member also returns zero orders; confirm with get_member_profile.",
-            ...(complete ? [] : ["More than 500 orders in one 90-day window; totals withheld."])] });
+            ...(complete ? [] : ["More than 500 orders in one 89-day window; totals withheld."])] });
     }
   },
   {
@@ -274,8 +276,8 @@ export const MEMBER_TOOLS = [
   },
   {
     name: "preview_member_segment", title: "Customer segment preview (orders in a window)",
-    description: "Preview members who ordered in a window of at most 90 days, filtered by order count, paid amount, last order date or grade at last order. Counts plus at most 20 member IDs; saves, issues and sends nothing. Members without orders in the window are not visible.",
-    input: strict({ since: date("Window start"), until: date("Window end, at most 90 days after since"),
+    description: "Preview members who ordered in a window of at most 89 days (start date included), filtered by order count, paid amount, last order date or grade at last order. Counts plus at most 20 member IDs; saves, issues and sends nothing. Members without orders in the window are not visible.",
+    input: strict({ since: date("Window start"), until: date("Window end, at most 88 days after since (89 days including since)"),
       minOrders: integer(1, 1000, 1), minPaidAmount: integer(0, 1_000_000_000, 0),
       lastOrderBefore: date("Keep members whose latest order in the window is before this date"),
       gradeNo: { type: "string", pattern: "^[1-9]\\d{0,5}$", description: "Grade (group_no) at the member's latest order" } }, ["since", "until"]),

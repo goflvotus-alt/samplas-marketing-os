@@ -16,7 +16,7 @@ Code: `scripts/member-read-api.mjs`. It reuses the coupon gateway handler (`scri
 | `/api/member-director/customers` | `/customers` | READ_CUSTOMER | `member_id` (required, exactly one), `shop_no` |
 | `/api/member-director/customergroups` | `/customergroups` | READ_CUSTOMER | `shop_no` |
 | `/api/member-director/customers/{member_id}/coupons` | `/customers/{member_id}/coupons` | READ_PROMOTION (documented, docs version 2026-06-01, request limit 100) | `shop_no, limit, offset` |
-| `/api/member-director/orders` | `/orders` | READ_ORDER | `start_date`, `end_date` (required, at most 90 days), `member_id`, `shop_no, limit, offset` |
+| `/api/member-director/orders` | `/orders` | READ_ORDER | `start_date`, `end_date` (required, at most 89 days including the start date), `member_id`, `shop_no, limit, offset` |
 
 Docs facts (apidocs.cafe24.com, version 2026-09-01, read 2026-12-02):
 
@@ -26,7 +26,11 @@ Docs facts (apidocs.cafe24.com, version 2026-09-01, read 2026-12-02):
 - `/customers/{member_id}/coupons` is documented in docs version 2026-06-01 (`get-customers-by-member-id-coupons`) with READ_PROMOTION and a 100-item request limit. The live token has READ_PROMOTION.
 - **API version.** Render sends `X-Cafe24-Api-Version` from `CAFE24_API_VERSION` (default `2025-06-01`; orders use at least `2025-07-01`). The Render value was not read. Whether each endpoint behaves the same on that version as in the docs is live-verified only by section 6.
 - Rate limit: 40-request bucket that drains 2 per second, plus 3,000 calls per 10 minutes, per access token. A 429 comes back as `RATE_LIMITED` (retryable). Back off; never retry at once.
-- Order window: the docs say one `/orders` call cannot search 3 months or more. Live 2026-12-02: 90 days passed, 92 days returned HTTP 502 (a Cafe24 refusal mapped to 502). The gateway caps one call at 90 days; `get_member_orders` reads up to 365 days by splitting into back-to-back 90-day windows and counting each order ID once.
+- **Order window.** The docs say one `/orders` call cannot search 3 calendar months or more.
+  - Live result on 2026-12-03: 2025-12-03..2026-03-02 passed; 2025-12-03..2026-03-03, exactly 3 calendar months, returned HTTP 502.
+  - The shortest 3-month span is 90 days including the start date (Feb 1..May 1 in a common year). So the gateway caps one call at 89 days including the start date.
+  - `get_member_orders` reads up to 365 days. It splits the period into back-to-back windows of at most 89 days, with no gap and no overlap, and counts each order ID once.
+  - A test checks every start day from 2024 to 2027 against the calendar rule.
 - Held coupons: `/customers/{id}/coupons` has no used field (docs). `get_member_coupons` reads the issue ledger (`/api/member-director/coupons/{no}/issues?member_id=`) and takes `used` only from the row with the same `issue_no` (`ledger.state` MATCHED); otherwise `used` is null with NOT_IN_LEDGER or UNVERIFIED.
 
 ## 2. Authentication
@@ -44,7 +48,7 @@ All five are read only. They also need the member credential on the MCP side (`m
 | `get_member_profile` | `member:read` | `memberId` | `status` (FOUND / NOT_FOUND_OR_WITHDRAWN / UNVERIFIED), `grade` {state, groupNo, name, configuredBenefits}, `joinedAt`, `smsConsent` (OPTED_IN / OPTED_OUT / UNVERIFIED), `blacklisted`, `fieldsMissing` |
 | `list_member_grades` | `member:read` | none | `grades[]` with raw benefit settings, `fieldsMissing` |
 | `get_member_coupons` | `member:read` | `memberId`, optional `couponNo` | `coupons[]` {couponNo, issueNo, name, issuedDate, expirationDate, used, usedDate}, `count`, `couponListComplete`, `targetCoupon` {state: HELD_IN_LIST / NOT_IN_HELD_LIST / UNVERIFIED, reason} |
-| `get_member_orders` | `member:read` + `member:read_orders` | `memberId`, `since`, `until` (at most 365 days, read in 90-day windows) | `orders[]` {orderId, orderDate, paid, canceled, paymentAmount, gradeAtOrder, firstOrder}, `paidOrderCount`, `paidAmount` |
+| `get_member_orders` | `member:read` + `member:read_orders` | `memberId`, `since`, `until` (at most 365 days, read in windows of at most 89 days including the start date) | `orders[]` {orderId, orderDate, paid, canceled, paymentAmount, gradeAtOrder, firstOrder}, `paidOrderCount`, `paidAmount` |
 | `preview_member_segment` | `member:read` + `member:read_orders` | `since`, `until`, `minOrders`, `minPaidAmount`, `lastOrderBefore`, `gradeNo` | `scope: BUYERS_IN_WINDOW_ONLY`, `buyersInWindow`, `matchedCount`, at most 20 `sampleMemberIds`, `saved: false` |
 
 Rules:
