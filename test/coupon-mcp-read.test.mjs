@@ -106,3 +106,37 @@ test("a page after offset 0 is PARTIAL, and no issues gives a null usage rate, n
   const perf = await runReadTool("get_coupon_performance", { couponNo: "123" }, none);
   assert.deepEqual([perf.data.issued, perf.data.used, perf.data.usageRate], [0, 0, null]);
 });
+
+test("issuance status: raw fields pass through and issuanceState is never inferred", async () => {
+  const listed = async coupon => (await runReadTool("list_coupon_campaigns", {},
+    { async getCouponJson() { return { ok: true, coupons: [{ coupon_no: "1", ...coupon }] }; } })).data.coupons[0];
+
+  // stopped: F alone (the 2026-12-02 case: admin shows 발급중지) must not read as active.
+  const flagOnly = await listed({ is_stopped_issued_coupon: "F", deleted: "F" });
+  assert.equal(flagOnly.stopped, "F");
+  assert.equal(flagOnly.issuanceState, "UNVERIFIED");
+  assert.match(flagOnly.issuanceStateReason, /issue_status missing/);
+  assert.equal(flagOnly.issueStatus, null);
+  assert.deepEqual(flagOnly.pausePeriod, { begin: null, end: null });
+  assert.deepEqual(flagOnly.issueReservation, { reserved: null, reservedDate: null });
+
+  // Any issue_status value, known-looking or not, stays UNVERIFIED until matched to the admin screen.
+  for (const value of ["A", "S", "T", "F", "unknown-value"]) {
+    const row = await listed({ issue_status: value, is_stopped_issued_coupon: "F" });
+    assert.equal(row.issueStatus, value);
+    assert.equal(row.issuanceState, "UNVERIFIED", value);
+    assert.match(row.issuanceStateReason, /not yet verified/);
+  }
+
+  const paused = await listed({ issue_status: "S", pause_begin_datetime: "2026-12-01T00:00:00+09:00", pause_end_datetime: "2026-12-31T23:59:59+09:00",
+    issue_reserved: "T", issue_reserved_date: "2027-01-01T09:00:00+09:00" });
+  assert.deepEqual(paused.pausePeriod, { begin: "2026-12-01T00:00:00+09:00", end: "2026-12-31T23:59:59+09:00" });
+  assert.deepEqual(paused.issueReservation, { reserved: "T", reservedDate: "2027-01-01T09:00:00+09:00" });
+  assert.equal(paused.issuanceState, "UNVERIFIED");
+  assert.ok(!Object.values(paused).includes("ACTIVE") && !Object.values(paused).includes("STOPPED"));
+});
+
+test("list_coupon_campaigns notes tell the client not to read stopped as the issuance state", async () => {
+  const value = await runReadTool("list_coupon_campaigns", {}, fake);
+  assert.ok(value.meta.notes.some(note => /never read stopped = F as actively issuing/.test(note)));
+});

@@ -151,3 +151,16 @@ test("issued_count and both order-time group field names pass through; the rest 
   });
   assert.equal(listStyle.body.order.group_no_when_ordering, 1);
 });
+
+test("coupon route passes the raw issuance-status fields and keeps the response shape", async () => {
+  const raw = { coupon_no: couponNo, is_stopped_issued_coupon: "F", issue_status: "S", pause_begin_datetime: "2026-12-01T00:00:00+09:00",
+    pause_end_datetime: null, issue_reserved: "F", issue_reserved_date: null, admin_memo: "x" };
+  const result = await call("/api/coupon-director/coupons", { cafe24Get: async () => ({ coupons: [raw] }) });
+  assert.equal(result.status, 200);
+  assert.deepEqual(Object.keys(result.body), ["ok", "source", "coupons", "count", "cafe24Fields"]);
+  const { admin_memo, ...expected } = raw;
+  assert.deepEqual(result.body.coupons[0], expected);
+  // Missing status fields stay absent; nothing is defaulted.
+  const bare = await call("/api/coupon-director/coupons", { cafe24Get: async () => ({ coupons: [{ coupon_no: couponNo }] }) });
+  assert.deepEqual(bare.body.coupons[0], { coupon_no: couponNo });
+});

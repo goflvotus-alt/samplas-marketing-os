@@ -49,6 +49,18 @@ async function issuesUpTo(up, no, max = 500) {
   }
   return { rows, complete: false };
 }
+// ponytail: no ACTIVE/STOPPED rule yet. Cafe24 issue_status values have not been matched against the
+// admin screen, and is_stopped_issued_coupon = F was seen on a coupon the admin shows as 발급중지.
+// Add a rule here only for values verified live; unknown or missing values must stay UNVERIFIED.
+function issuanceStateOf(c) {
+  const raw = c.issue_status;
+  const reason = raw === undefined || raw === null || raw === ""
+    ? "issue_status missing from Cafe24 response"
+    : "issue_status value not yet verified against the Cafe24 admin issuance state";
+  return { issuanceState: "UNVERIFIED", issuanceStateReason: reason };
+}
+const rawOrNull = value => value === undefined || value === "" ? null : value;
+
 function result(tool, data, completeness, notes = []) {
   return envelope(tool, data, { source, completeness, notes });
 }
@@ -56,7 +68,7 @@ function result(tool, data, completeness, notes = []) {
 export const COUPON_TOOLS = [
   {
     name: "list_coupon_campaigns", title: "Cafe24 coupon inventory",
-    description: "List real Cafe24 coupons and issued counts. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
+    description: "List real Cafe24 coupons, issued counts and raw issuance-status fields (issueStatus, pause period, reservation). issuanceState stays UNVERIFIED until Cafe24 values are matched to the admin screen; stopped is a raw flag, not the admin issuance state. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
     input: strict({ limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }),
     requiredScopes: READ, annotations: read,
     async run({ limit, offset }, up) {
@@ -66,10 +78,17 @@ export const COUPON_TOOLS = [
         name: c.coupon_name ?? null, issuedCount: totalIssued(c),
         issueType: c.issue_type ?? null, issueSubtype: c.issue_sub_type ?? null,
         classification: c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
-        deleted: c.deleted ?? null, stopped: c.is_stopped_issued_coupon ?? null,
+        deleted: c.deleted ?? null,
+        // Kept for compatibility: raw is_stopped_issued_coupon, NOT the admin issuance state.
+        stopped: c.is_stopped_issued_coupon ?? null,
+        issueStatus: rawOrNull(c.issue_status),
+        pausePeriod: { begin: rawOrNull(c.pause_begin_datetime), end: rawOrNull(c.pause_end_datetime) },
+        issueReservation: { reserved: rawOrNull(c.issue_reserved), reservedDate: rawOrNull(c.issue_reserved_date) },
+        ...issuanceStateOf(c),
         createdAt: c.created_date ?? null
       })), pageCount: rows.length }, statusOf(rows, limit, offset),
-      [...notesFor(rows, limit, offset), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name."]);
+      [...notesFor(rows, limit, offset), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name.",
+        "Issuance state is issuanceState only. UNVERIFIED means the state is not known: never read stopped = F as actively issuing. stopped is the raw is_stopped_issued_coupon flag, not the admin issuance state."]);
     }
   },
   {

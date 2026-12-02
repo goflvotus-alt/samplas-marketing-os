@@ -20,7 +20,10 @@ const issueFields = ["coupon_no", "issue_no", "member_id", "group_no", "issued_d
 const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "benefit_type", "benefit_text",
   "benefit_percentage", "benefit_price", "issue_type", "issue_sub_type", "available_period_type",
   "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count",
-  "issue_max_count_by_user", "issued_count", "deleted", "is_stopped_issued_coupon", "created_date"];
+  "issue_max_count_by_user", "issued_count", "deleted", "is_stopped_issued_coupon", "created_date",
+  // Issuance state as Cafe24 sends it. is_stopped_issued_coupon did not match the admin "발급중지" state
+  // (live check 2026-12-02), so the admin state is read from these raw fields once verified.
+  "issue_status", "pause_begin_datetime", "pause_end_datetime", "issue_reserved", "issue_reserved_date"];
 const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
   "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount",
   // Cafe24 names the order-time member group differently per endpoint: list /orders uses
