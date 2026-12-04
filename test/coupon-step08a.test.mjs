@@ -49,7 +49,7 @@ export const DOC_CREATE = {
     available_site: S("array", { items: E("W", "M", "P") }), available_scope: E("P", "O"), available_product: E("U", "I", "E"),
     available_category: E("U", "I", "E"), available_amount_type: E("E", "I"), available_coupon_count_by_order: S("integer", { minimum: 1, maximum: 999 }),
     available_begin_datetime: S("date-time"), available_end_datetime: S("date-time"), available_day_from_issued: S("integer", { minimum: 1, maximum: 999 }),
-    issue_limit: E("T", "F"), same_user_reissue: E("T", "F"), issue_reserved: E("T", "F"), available_product_list: S("array"), available_category_list: S("array"),
+    issue_limit: E("T", "F"), same_user_reissue: E("T", "F"), issue_reserved: E("T", "F"), issue_reserved_date: S("date-time"), show_product_detail: E("T", "F"), available_product_list: S("array"), available_category_list: S("array"),
     available_price_type: E("U", "O", "P"), available_order_price_type: E("U", "I"), available_min_price: S("number", { minimum: 0.01, maximum: 999999999 }),
     issue_max_count: S("integer", { minimum: 1, maximum: 999 }), issue_max_count_by_user: S("integer", { minimum: 0, maximum: 999 }),
     issue_member_group_no: S("integer", { minimum: 1 }),

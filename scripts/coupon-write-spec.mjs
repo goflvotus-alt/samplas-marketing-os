@@ -7,13 +7,24 @@
 //   available_site is an array of W/M/P; benefit values sit in objects discount_amount {benefit_price} and
 //   discount_rate {benefit_percentage, benefit_percentage_max_price}. GET /coupons returns them flat and
 //   available_site as a "W,M" string; flatCreate() and norm() compare the two forms.
-// Only manual target issue (issue_type M, issue_sub_type M) is supported; SMS, e-mail and login alerts are forced off.
+// M/M manual target and D/M member download creation are supported; SMS, e-mail and login alerts are forced off.
 
 const ymdhm = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\+09:00$/;
 const productNo = /^\d{1,10}$/;
 
 const manualCreateLimits = new Set(["issue_limit", "issue_max_count", "same_user_reissue"]);
 export const isManualMemberCoupon = row => row?.issue_type === "M" && row?.issue_sub_type === "M";
+export const isDownloadMemberCoupon = row => row?.issue_type === "D" && row?.issue_sub_type === "M";
+export const DOWNLOAD_CREATE_FIELDS = ["show_product_detail", "issue_limit", "issue_max_count",
+  "same_user_reissue", "issue_max_count_by_user", "issue_reserved"];
+export function validDownloadControls(request) {
+  const total = request.issue_max_count;
+  const perUser = request.issue_max_count_by_user;
+  return ["T", "F"].includes(request.show_product_detail) && request.issue_reserved === "F" &&
+    request.issue_limit === "T" && Number.isInteger(total) && total >= 1 && total <= 999 &&
+    (request.same_user_reissue === "T" ? Number.isInteger(perUser) && perUser >= 1 && perUser <= total
+      : request.same_user_reissue === "F" && perUser === undefined);
+}
 export const legacyManualApprovalFields = request => isManualMemberCoupon(request) ?
   [...manualCreateLimits].filter(field => Object.hasOwn(request, field)) : [];
 // Old M/M action bodies carry the generic create limits. Keep the stored body intact for audit and approval hashes.
@@ -32,19 +43,34 @@ const int = (value, min, max, label) => {
 // Requests the Cafe24 POST /coupons API has no documented field for: reported, never silently dropped.
 const UNSUPPORTED = {
   stackWithOtherDiscounts: "No documented POST /coupons field controls stacking with other discounts; set it in the Cafe24 admin if needed.",
-  issuePeriod: "Manual target coupons are issued at the moment of the approved issue call; scheduled or automatic issue is not supported in STEP 07."
+  issuePeriod: "Manual target coupons are issued at the moment of the approved issue call; scheduled or automatic issue is not supported."
 };
 
 export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("spec must be an object");
   const allowed = new Set(["name", "benefit", "availablePeriod", "sites", "minPurchase", "scope", "products", "categories",
-    "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported"]);
+    "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported",
+    "issuanceType", "showProductDetail", "maxIssueCountByUser"]);
   for (const key of Object.keys(spec)) if (!allowed.has(key)) fail(`unknown spec field: ${key}`);
-  if (spec.maxIssueCount !== undefined) fail("A total issuance limit is not supported for M/M coupons");
-  if (spec.allowSameMemberReissue !== undefined && spec.allowSameMemberReissue !== false) {
-    fail("Same-member reissue is not supported in the M/M flow");
+  const issuanceType = spec.issuanceType === undefined ? "MANUAL" : spec.issuanceType;
+  if (!["MANUAL", "DOWNLOAD"].includes(issuanceType)) fail("issuanceType must be MANUAL or DOWNLOAD");
+  const download = issuanceType === "DOWNLOAD";
+  const request = { issue_type: download ? "D" : "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F" };
+  if (download) {
+    if (typeof spec.showProductDetail !== "boolean") fail("showProductDetail must explicitly be true or false for D/M");
+    if (typeof spec.allowSameMemberReissue !== "boolean") fail("allowSameMemberReissue must explicitly be true or false for D/M");
+    Object.assign(request, { show_product_detail: spec.showProductDetail ? "T" : "F", issue_reserved: "F", issue_limit: "T",
+      issue_max_count: int(spec.maxIssueCount, 1, 999, "maxIssueCount"), same_user_reissue: spec.allowSameMemberReissue ? "T" : "F" });
+    if (spec.allowSameMemberReissue) {
+      request.issue_max_count_by_user = int(spec.maxIssueCountByUser, 1, request.issue_max_count, "maxIssueCountByUser");
+    } else if (spec.maxIssueCountByUser !== undefined) fail("maxIssueCountByUser requires allowSameMemberReissue");
+  } else {
+    if (spec.maxIssueCount !== undefined) fail("A total issuance limit is not supported for M/M coupons");
+    if (spec.allowSameMemberReissue !== undefined && spec.allowSameMemberReissue !== false) {
+      fail("Same-member reissue is not supported in the M/M flow");
+    }
+    if (spec.showProductDetail !== undefined || spec.maxIssueCountByUser !== undefined) fail("Download options are only supported for D/M");
   }
-  const request = { issue_type: "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F" };
 
   const name = typeof spec.name === "string" ? spec.name.trim() : "";
   if (!name || name.length > 50) fail("name is required (1-50 characters)");
@@ -52,6 +78,7 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
 
   const b = spec.benefit;
   if (b?.type === "AMOUNT") {
+    if (download && b.maxDiscount !== undefined) fail("benefit.maxDiscount applies to RATE only");
     request.benefit_type = "A";
     request.discount_amount = { benefit_price: int(b.amount, 100, 10_000_000, "benefit.amount") };
   } else if (b?.type === "RATE") {
@@ -99,7 +126,8 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
     const list = Array.isArray(rule.ids) ? rule.ids.map(String) : [];
     if (!list.length || list.length > 100 || !list.every(id => pattern.test(id)) || new Set(list).size !== list.length) fail(`${key}.ids must be 1-100 distinct numbers`);
     request[field] = rule.mode === "INCLUDE" ? "I" : "E";
-    request[listField] = list.map(Number);
+    if (download && list.some(id => !/^[1-9]\d{0,9}$/.test(id))) fail(`${key}.ids must be positive identifiers without leading zeroes`);
+    request[listField] = download ? list : list.map(Number);
   }
 
   // ponytail: grade limit is documented for POST /coupons, but its effect on manual (M) target issue is unverified.
@@ -120,7 +148,8 @@ export const COMPARED_FIELDS = ["coupon_name", "benefit_type", "benefit_price", 
   "available_day_from_issued", "available_price_type", "available_order_price_type", "available_min_price", "available_scope",
   "available_product", "available_product_list", "available_category", "available_category_list", "issue_type", "issue_sub_type",
   "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count", "available_coupon_count_by_order",
-  "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login"];
+  "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login",
+  "show_product_detail", "issue_reserved", "issue_max_count_by_user"];
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)$/;
 // ponytail: Cafe24's list shape for available_product_list is unverified; numbers or {product_no|category_no} rows are accepted.
 // A create request with its benefit objects opened, so it reads like a GET /coupons row.
@@ -139,7 +168,10 @@ const norm = value => {
 
 export function diffFields(before, after, fields = COMPARED_FIELDS) {
   after = flatCreate(applicableCreateFields(after));
-  return fields.filter(f => after[f] !== undefined && norm(before?.[f]) !== norm(after[f]))
+  return fields.filter(f => after[f] !== undefined && (
+    (isDownloadMemberCoupon(after) && before?.[f] != null && (
+      Array.isArray(after[f]) ? !Array.isArray(before[f]) && f !== "available_site" : typeof before[f] === "object"
+    )) || norm(before?.[f]) !== norm(after[f])))
     .map(f => ({ field: f, before: before?.[f] ?? null, after: after[f] }));
 }
 
@@ -148,6 +180,7 @@ export function diffFields(before, after, fields = COMPARED_FIELDS) {
 export function verifyFields(row, request, fields = COMPARED_FIELDS) {
   request = flatCreate(applicableCreateFields(request));
   const asked = fields.filter(f => request[f] !== undefined);
-  const missing = asked.filter(f => !row || !Object.hasOwn(row, f));
+  const download = isDownloadMemberCoupon(request);
+  const missing = asked.filter(f => !row || !Object.hasOwn(row, f) || (download && row[f] == null));
   return { missing, diff: diffFields(row, request, asked.filter(f => !missing.includes(f))) };
 }

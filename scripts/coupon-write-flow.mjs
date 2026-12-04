@@ -14,7 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
-import { applicableCreateFields, isManualMemberCoupon, legacyManualApprovalFields, buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
+import { applicableCreateFields, isDownloadMemberCoupon, isManualMemberCoupon, legacyManualApprovalFields, buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
 import { credentialIsActive, ensurePasskeyTables } from "./coupon-passkey.mjs";
 
 export const TTL_MS = 10 * 60 * 1000;
@@ -62,6 +62,7 @@ export function couponTermsOf(c) {
     memberGrade: { no: v("issue_member_group_no"), name: v("issue_member_group_name") },
     period: { type: v("available_period_type"), begin: v("available_begin_datetime"), end: v("available_end_datetime"), daysFromIssue: v("available_day_from_issued") },
     perMember: isManualMemberCoupon(c) ? { totalLimitSupported: false } : { issueLimit: v("issue_limit"), sameUserReissue: v("same_user_reissue"), maxIssueCount: v("issue_max_count"), maxIssueCountByUser: v("issue_max_count_by_user") },
+    ...(isDownloadMemberCoupon(c) ? { download: { showProductDetail: v("show_product_detail") } } : {}),
     perOrder: v("available_coupon_count_by_order"),
     notifications: { sms: v("send_sms_for_issue"), email: v("send_email_for_issue"), loginAlert: v("use_notification_when_login") } };
 }
@@ -171,7 +172,7 @@ export function claimDispatch(db, key, hash, now = Date.now()) {
     if (issueCouponNo) {
       // The approved snapshot already carries the coupon name for reservations made by earlier versions.
       const terms = JSON.parse(item.terms);
-      if (hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+      if (terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
     }
     return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
       .run(now, key, hash).changes === 1;
@@ -566,6 +567,14 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       const unresolved = legacyManualApprovalFields(request).map(field => ({
         field, approved: request[field], observed: coupon[field] ?? null, present: Object.hasOwn(coupon, field)
       }));
+      // With multiple grades, GET can report only the smallest number in the scalar field.
+      const grades = coupon.issue_member_group_no_list;
+      if (isDownloadMemberCoupon(request) && grades != null &&
+          (!Array.isArray(grades) || (grades.length > 0 &&
+            (grades.length !== 1 || String(grades[0]) !== String(request.issue_member_group_no))))) {
+        diff.push({ field: "issue_member_group_no_list", before: coupon.issue_member_group_no_list,
+          after: request.issue_member_group_no === undefined ? [] : [request.issue_member_group_no] });
+      }
       const evidence = { couponNo: String(coupon.coupon_no), basis, diff, missingFields: missing,
         ...(unresolved.length ? { unresolvedApprovalConditions: unresolved } : {}) };
       const next = diff.length || (unresolved.length && row.status === "mismatch") ||

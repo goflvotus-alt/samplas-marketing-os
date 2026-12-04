@@ -91,6 +91,12 @@ function couponRows(c, legacyManual = false) {
     ...(legacyManual || c.perMember.totalLimitSupported === false ?
       [["전체 발급 수 제한", "M/M 쿠폰 생성에서 지원하지 않음"]] :
       [["발급 제한", `발급수 제한 ${YN[c.perMember.issueLimit] ?? show(c.perMember.issueLimit)}, 동일회원 재발급 ${YN[c.perMember.sameUserReissue] ?? show(c.perMember.sameUserReissue)}, 최대 ${show(c.perMember.maxIssueCount)}건`]]),
+    ...(c.download ? [
+      ["발급 방식", "D/M 고객 직접 다운로드"],
+      ["상품 상세페이지 노출", { T: "노출", F: "미노출" }[c.download.showProductDetail] ?? "확인 불가"],
+      ["동일 회원 재발급 최대 수량", c.perMember.sameUserReissue === "F" ? "재발급 불가" : show(c.perMember.maxIssueCountByUser)],
+      ["고객 노출", "생성 직후 다운로드 가능 상태가 될 수 있습니다. 상세페이지 미노출 설정만으로 다른 노출이나 직접 접근을 차단할 수 없습니다."]
+    ] : []),
     ["주문당 사용 제한", show(c.perOrder)],
     ["SMS 발송", YN[c.notifications.sms] ?? show(c.notifications.sms)], ["이메일 발송", YN[c.notifications.email] ?? show(c.notifications.email)],
     ["로그인 알림", YN[c.notifications.loginAlert] ?? show(c.notifications.loginAlert)]
