@@ -72,7 +72,7 @@ const YN = { T: "예", F: "아니오" };
 const MODE = { U: "전체", I: "지정 포함", E: "지정 제외" };
 const SITE = { W: "PC 웹", M: "모바일 웹", P: "브랜드앱" };
 const show = value => value === null || value === undefined || value === "" ? "확인 불가 (Cafe24 응답에 없음)" : String(value);
-function couponRows(c) {
+function couponRows(c, legacyManual = false) {
   if (!c) return [["쿠폰", "확인 불가"]];
   const b = c.benefit;
   const benefit = b.type === "A" ? `정액 ${show(b.amount)}원` : b.type === "B" ? `정률 ${show(b.percent)}%` : `유형 ${show(b.type)}`;
@@ -88,7 +88,9 @@ function couponRows(c) {
     ["적용 상품", list(c.products, "상품번호")], ["적용 카테고리", list(c.categories, "카테고리번호")],
     ["회원등급 제한", c.memberGrade.no ? `${c.memberGrade.no}${c.memberGrade.name ? ` (${c.memberGrade.name})` : ""}` : "없음"],
     ["사용 가능 기간", period],
-    ["회원별 발급 제한", `발급수 제한 ${YN[c.perMember.issueLimit] ?? show(c.perMember.issueLimit)}, 동일회원 재발급 ${YN[c.perMember.sameUserReissue] ?? show(c.perMember.sameUserReissue)}, 최대 ${show(c.perMember.maxIssueCount)}건`],
+    ...(legacyManual || c.perMember.totalLimitSupported === false ?
+      [["전체 발급 수 제한", "M/M 쿠폰 생성에서 지원하지 않음"]] :
+      [["발급 제한", `발급수 제한 ${YN[c.perMember.issueLimit] ?? show(c.perMember.issueLimit)}, 동일회원 재발급 ${YN[c.perMember.sameUserReissue] ?? show(c.perMember.sameUserReissue)}, 최대 ${show(c.perMember.maxIssueCount)}건`]]),
     ["주문당 사용 제한", show(c.perOrder)],
     ["SMS 발송", YN[c.notifications.sms] ?? show(c.notifications.sms)], ["이메일 발송", YN[c.notifications.email] ?? show(c.notifications.email)],
     ["로그인 알림", YN[c.notifications.loginAlert] ?? show(c.notifications.loginAlert)]
@@ -97,7 +99,9 @@ function couponRows(c) {
 function termsTable(view) {
   const t = view.terms;
   const rows = [["작업 종류", KIND_LABEL[view.kind] ?? view.kind], ["캠페인", view.campaignId], ["요청자 (MCP)", view.requester]];
-  if (t.coupon !== undefined) rows.push(...couponRows(t.coupon));
+  if (t.coupon !== undefined) rows.push(...couponRows(t.coupon, view.kind === "issue" ||
+    (t.request?.issue_type === "M" && t.request?.issue_sub_type === "M")));
+  if (view.kind === "issue") rows.push(["동일 회원 발급", "기존 발급 이력 확인 및 중복 발급 차단"]);
   if (t.memberIds) rows.push(["발급 대상 회원", t.memberIds.join(", ")], ["발급 수량", `${t.issueCount}건 (이번 발급 요청은 SMS 발송 안 함)`]);
   if (t.change) rows.push(["변경", `${t.change.before} → ${t.change.after}`]);
   if (t.replaces) rows.push(["기존 쿠폰 대비 변경", `<pre>${escape(JSON.stringify(t.replaces, null, 2))}</pre>`]);

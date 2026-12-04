@@ -296,26 +296,26 @@ test("restart: a fresh process cannot reuse a consumed approval, and the coupon-
 });
 
 test("create spec: validation, exact Cafe24 request, unsupported requests reported, before/after diff", () => {
-  const ok = buildCreateRequest({ name: "WINTER 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"], maxIssueCount: 10,
+  const ok = buildCreateRequest({ name: "WINTER 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-05T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000,
     products: { mode: "INCLUDE", ids: [12, 34] } }, { now: NOW });
-  assert.deepEqual([ok.request.benefit_type, ok.request.send_sms_for_issue, ok.request.same_user_reissue], ["B", "F", "F"]);
+  assert.deepEqual([ok.request.benefit_type, ok.request.send_sms_for_issue, ok.request.same_user_reissue], ["B", "F", undefined]);
   assert.ok(Object.keys(ok.request).every(k => CREATE_FIELDS.has(k)), "gateway allow-list covers every produced field");
-  const base = { name: "x", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB"], maxIssueCount: 1 };
+  const base = { name: "x", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB"] };
   const bad = [{}, { name: "x" }, { ...base, benefit: { type: "RATE", percent: 0 } }, { ...base, benefit: { type: "RATE", percent: 95 } },
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-09T00:00+09:00" } },
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-01-01T00:00+09:00", end: "2026-01-31T00:00+09:00" } },
     { ...base, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 0 } }, { ...base, minPurchase: 1000 },
     { ...base, products: { mode: "INCLUDE", ids: [] } }, { ...base, sms: true },
     { ...base, sites: undefined }, { ...base, sites: [] }, { ...base, sites: ["WEB", "WEB"] }, { ...base, sites: ["PC"] },
-    { ...base, maxIssueCount: undefined }, { ...base, maxIssueCount: 1000 }, { ...base, benefit: { type: "RATE", percent: 10, roundUnit: 10 } }];
+    { ...base, maxIssueCount: 1000 }, { ...base, benefit: { type: "RATE", percent: 10, roundUnit: 10 } }];
   for (const spec of bad) assert.throws(() => buildCreateRequest(spec, { now: NOW }), undefined, JSON.stringify(spec));
   assert.equal(buildCreateRequest({ ...base, unsupported: { stackWithOtherDiscounts: true } }, { now: NOW }).unsupported[0].request, "stackWithOtherDiscounts");
   assert.deepEqual(diffFields({ coupon_name: "OLD", benefit_percentage: "10.00" }, { coupon_name: "NEW", benefit_percentage: 10 }),
     [{ field: "coupon_name", before: "OLD", after: "NEW" }]);
 });
 
-const spec = { name: "TEST 5000", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB", "MOBILE"], maxIssueCount: 5 };
+const spec = { name: "TEST 5000", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB", "MOBILE"] };
 const create = (campaignId = "create-test", extra = {}) => ({ campaignId, spec, ...extra });
 test("create: verified only as a new coupon in the before/after list with matching conditions; never resent", async t => {
   const s = setup(t, { others: [{ coupon_no: "500", ...cafe24Row(buildCreateRequest(spec, { now: NOW }).request) }] });
@@ -424,7 +424,7 @@ test("MCP: no approve tool; read-only permissions never list or call write tools
 
 const fullSpec = { name: "FULL 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 14 },
   minPurchase: 50000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxUsesPerOrder: 1,
-  sites: ["WEB", "MOBILE", "APP"], maxIssueCount: 50 };
+  sites: ["WEB", "MOBILE", "APP"] };
 // Creates the coupon with one field changed (or removed) in what Cafe24 would read back.
 const createWith = async (t, change) => {
   const s = setup(t, { onDispatch: async (item, state) => {
@@ -441,8 +441,8 @@ test("create verify compares every requested condition: products, categories, mi
   assert.equal(same.status, "verified", JSON.stringify(same.result.verification));
   for (const [field, value] of [["available_product_list", [12, 99]], ["available_category_list", [6]], ["available_product", "E"],
     ["available_min_price", "40000"], ["send_sms_for_issue", "T"], ["send_email_for_issue", "T"], ["use_notification_when_login", "T"],
-    ["issue_member_group_no", "3"], ["available_coupon_count_by_order", "2"], ["same_user_reissue", "T"], ["issue_limit", "F"], ["benefit_percentage_max_price", "50000"],
-    ["available_site", "W,M"], ["issue_max_count", "49"], ["benefit_percentage", "11"]]) {
+    ["issue_member_group_no", "3"], ["available_coupon_count_by_order", "2"], ["benefit_percentage_max_price", "50000"],
+    ["available_site", "W,M"], ["benefit_percentage", "11"]]) {
     const item = await createWith(t, row => { row[field] = value; });
     assert.equal(item.status, "mismatch", `${field}: ${JSON.stringify(item.result.verification)}`);
     assert.ok(item.result.verification.diff.some(d => d.field === field), field);
@@ -532,4 +532,152 @@ test("dispatch-time recheck: the gateway claim and execute refuse an approval th
   const report2 = await s2.flow.execute(id2, ALL);
   assert.equal(s2.fake.state.dispatched.length, 0);
   assert.match(JSON.stringify(report2.items[0].result), /expired before the Cafe24 call/);
+});
+
+test("STEP 1-A builds M/M without create limits and rejects a requested total cap", () => {
+  const manual = spec;
+  const { request } = buildCreateRequest(manual, { now: NOW });
+  assert.deepEqual([request.issue_type, request.issue_sub_type], ["M", "M"]);
+  for (const field of ["issue_limit", "issue_max_count", "same_user_reissue"]) assert.ok(!Object.hasOwn(request, field), field);
+  assert.throws(() => buildCreateRequest({ ...manual, maxIssueCount: 1 }, { now: NOW }), /total.*not supported/i);
+  assert.throws(() => buildCreateRequest({ ...manual, allowSameMemberReissue: true }, { now: NOW }), /reissue.*not supported/i);
+});
+
+test("final review leaves a legacy M/M cap mismatch unresolved and blocks issue without altering approval", async t => {
+  const s = setup(t);
+  const manual = spec;
+  const request = { ...buildCreateRequest(spec, { now: NOW }).request };
+  Object.assign(request, { issue_limit: "T", issue_max_count: 1, same_user_reissue: "F" });
+  const id = await approved(s, "create", create());
+  const action = s.flow.db.prepare("SELECT input, terms FROM actions WHERE id = ?").get(id);
+  const input = JSON.parse(action.input);
+  input.spec.maxIssueCount = 1;
+  const terms = JSON.parse(action.terms);
+  terms.request = request;
+  s.flow.db.prepare("UPDATE actions SET input = ?, terms = ? WHERE id = ?")
+    .run(JSON.stringify(input), JSON.stringify(terms), id);
+  const original = s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id);
+  const initialAudit = s.flow.auditLog(id);
+  const originalMismatch = { couponNo: "800", diff: [{ field: "issue_limit", before: "F", after: "T" }] };
+  const body = JSON.stringify({ request });
+  const legacyKey = `create:${sha256(JSON.stringify(request))}`;
+  s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated, result)
+    VALUES (?, ?, 0, ?, 'POST', '/api/coupon-writer/coupons', ?, 'legacy', 'mismatch', ?, ?)`)
+    .run(legacyKey, id, JSON.stringify({ before: [] }), body, NOW, JSON.stringify({ couponNo: "800", verification: originalMismatch }));
+  const coupon = { ...cafe24Row(request), coupon_no: "800", issue_status: "active", issue_member_group_no: null, issue_limit: "F", issue_max_count: null, same_user_reissue: null };
+  s.fake.state.created.push({ ...coupon, benefit_price: "9999" });
+  const wrong = await s.flow.verify(id, ALL);
+  assert.equal(wrong.items[0].status, "mismatch");
+  assert.deepEqual(wrong.items[0].result.verification.diff.map(row => row.field), ["benefit_price"]);
+  s.fake.state.created[0] = coupon;
+  const checked = await s.flow.verify(id, ALL);
+  assert.equal(checked.outcome, "UNVERIFIED");
+  assert.equal(checked.items[0].status, "mismatch");
+  assert.deepEqual(checked.items[0].result.verification.diff, []);
+  assert.deepEqual(checked.items[0].result.verification.unresolvedApprovalConditions.find(x => x.field === "issue_max_count"),
+    { field: "issue_max_count", approved: 1, observed: null, present: true });
+  assert.deepEqual(checked.items[0].result.priorMismatch, originalMismatch);
+  assert.deepEqual(s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id), original);
+  assert.deepEqual(s.flow.auditLog(id).slice(0, initialAudit.length), initialAudit);
+  assert.deepEqual({ ...s.flow.db.prepare("SELECT body, payload_hash FROM items WHERE key = ?").get(legacyKey) }, { body, payload_hash: "legacy" });
+  const issue = await s.flow.preview("issue", issueInput({ couponNo: "800" }), ALL);
+  assert.equal(issue.approvable, false);
+  assert.match(issue.blocked.join(), /unresolved coupon create approval/);
+  await assert.rejects(s.flow.execute(issue.actionId, ALL), { code: "NOT_APPROVED" });
+  // A reservation that predated this check must also fail at the gateway.
+  const issueId = await approved(s);
+  const issueDispatchKey = "issue:800:goflvotus";
+  s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated)
+    VALUES (?, ?, 0, '{}', 'POST', '/api/coupon-writer/coupons/800/issues', '{}', 'fixture-hash', 'reserved', ?)`)
+    .run(issueDispatchKey, issueId, NOW);
+  assert.equal(claimDispatch(s.flow.db, issueDispatchKey, "fixture-hash", NOW), false);
+  const repeated = await s.flow.preview("create", { campaignId: "different-campaign", spec: manual }, ALL);
+  assert.match(repeated.blocked.join(), /server record.*mismatch/);
+  s.flow.db.prepare("UPDATE items SET status = 'verified' WHERE key = ?").run(legacyKey);
+  s.fake.state.listFails = true;
+  assert.equal((await s.flow.verify(id, ALL)).outcome, "UNVERIFIED", "old VERIFIED cannot survive an unsuccessful reread");
+  assert.equal(s.fake.state.dispatched.length, 0);
+});
+
+test("STEP 1-A an approved but unsent legacy create requires a fresh preview", async t => {
+  const s = setup(t);
+  const id = await approved(s, "create", create());
+  const view = approvalView(s.flow.db, id, { now: s.clock.now });
+  view.terms.request.issue_limit = "T";
+  view.terms.request.issue_max_count = 1;
+  s.flow.db.prepare("UPDATE actions SET terms = ? WHERE id = ?").run(JSON.stringify(view.terms), id);
+  await assert.rejects(s.flow.execute(id, ALL), error => error.code === "CONFLICT" && /new approval/.test(error.message));
+  assert.equal(s.flow.db.prepare("SELECT consumed FROM actions WHERE id = ?").get(id).consumed, 0);
+  assert.equal(s.fake.state.dispatched.length, 0);
+});
+
+test("new creation with a discount mismatch blocks member issue, while verified creation permits it", async t => {
+  for (const [benefit, field, wrongValue] of [
+    [{ type: "RATE", percent: 10 }, "benefit_percentage", "9"],
+    [{ type: "AMOUNT", amount: 5000 }, "benefit_price", "4900"]
+  ]) {
+    const s = setup(t, { onDispatch: async (item, state) => {
+      if (item.path.endsWith("/issues")) return null;
+      state.created.push({ ...cafe24Row(item.body.request), coupon_no: "800", issue_status: "active",
+        issue_member_group_no: null, [field]: wrongValue });
+      return { outcome: "submitted", couponNo: "800" };
+    } });
+    const id = await approved(s, "create", { campaignId: "new-create", spec: { ...spec, benefit } });
+    const mismatch = await s.flow.execute(id, ALL);
+    assert.equal(mismatch.items[0].status, "mismatch");
+    const input = issueInput({ couponNo: "800" });
+    const blocked = await s.flow.preview("issue", input, ALL);
+    assert.equal(blocked.approvable, false);
+    assert.match(blocked.blocked.join(), /unresolved .*create approval/);
+    assert.equal(s.fake.state.dispatched.length, 1);
+    s.fake.state.created[0][field] = benefit.percent ?? benefit.amount;
+    assert.equal((await s.flow.verify(id, ALL)).outcome, "VERIFIED");
+    assert.equal((await s.flow.execute(await approved(s, "issue", input), ALL)).outcome, "VERIFIED");
+    assert.equal(s.fake.state.dispatched.length, 2);
+  }
+});
+
+test("lost creation response blocks a new same-name coupon at preview, execute and gateway, not an older coupon", async t => {
+  const s = setup(t, {
+    coupon: activeCoupon({ coupon_name: spec.name }),
+    onDispatch: async (item, state) => {
+      if (item.path.endsWith("/issues")) return null;
+      state.created.push({ ...cafe24Row(item.body.request), coupon_no: "800", issue_status: "active", issue_member_group_no: null });
+      state.listFails = true;
+      return { outcome: "uncertain" };
+    }
+  });
+  const id = await approved(s, "create", create("lost-new-create"));
+  assert.equal((await s.flow.execute(id, ALL)).items[0].status, "uncertain");
+
+  const input = issueInput({ couponNo: "800" });
+  for (const status of ["uncertain", "submitted", "dispatching", "mismatch"]) {
+    s.flow.db.prepare("UPDATE items SET status = ? WHERE action_id = ?").run(status, id);
+    assert.equal((await s.flow.preview("issue", input, ALL)).approvable, false, status);
+  }
+
+  // Simulate an issue approval and reservation already in storage when the create became unresolved.
+  s.flow.db.prepare("UPDATE items SET status = 'verified' WHERE action_id = ?").run(id);
+  const pending = await approved(s, "issue", input);
+  const reserved = await approved(s, "issue", input);
+  const issueKey = "issue:800:goflvotus";
+  const issuePath = "/api/coupon-writer/coupons/800/issues";
+  const body = { member_id: "goflvotus" };
+  const hash = payloadHash("POST", issuePath, body);
+  s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated)
+    VALUES (?, ?, 0, ?, 'POST', ?, ?, ?, 'reserved', ?)`)
+    .run(issueKey, reserved, JSON.stringify({ couponNo: "800", memberId: "goflvotus" }), issuePath, JSON.stringify(body), hash, NOW);
+  s.flow.db.prepare("UPDATE items SET status = 'uncertain' WHERE action_id = ?").run(id);
+  const reservedRequest = { method: "POST", headers: { authorization: `Basic ${Buffer.from("coupon:fixture-secret-123").toString("base64")}`, "x-coupon-action-key": issueKey },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } };
+  const reply = { writeHead(status) { this.status = status; }, end() {} };
+  await handleCouponWriteRequest(reservedRequest, reply, new URL(issuePath, "http://fixture"), {
+    credential: "coupon:fixture-secret-123", otherCredentials: [], enabled: true,
+    claim: (key, payload) => claimDispatch(s.flow.db, key, payload, NOW),
+    cafe24Write: async () => assert.fail("unresolved creation reached Cafe24")
+  });
+  assert.equal(reply.status, 409);
+  await assert.rejects(s.flow.execute(pending, ALL), /unresolved .*create approval/);
+  assert.equal(s.fake.state.dispatched.length, 1);
+  assert.equal((await s.flow.execute(await approved(s), ALL)).outcome, "VERIFIED", "older same-name administrator coupon remains eligible");
 });

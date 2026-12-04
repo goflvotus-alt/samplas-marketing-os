@@ -10,10 +10,11 @@
 // - Create success is decided by a before/after coupon list comparison plus a field-by-field match.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
-import { buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
+import { applicableCreateFields, isManualMemberCoupon, legacyManualApprovalFields, buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
 import { credentialIsActive, ensurePasskeyTables } from "./coupon-passkey.mjs";
 
 export const TTL_MS = 10 * 60 * 1000;
@@ -60,7 +61,7 @@ export function couponTermsOf(c) {
     categories: { mode: v("available_category"), ids: v("available_category_list") },
     memberGrade: { no: v("issue_member_group_no"), name: v("issue_member_group_name") },
     period: { type: v("available_period_type"), begin: v("available_begin_datetime"), end: v("available_end_datetime"), daysFromIssue: v("available_day_from_issued") },
-    perMember: { issueLimit: v("issue_limit"), sameUserReissue: v("same_user_reissue"), maxIssueCount: v("issue_max_count"), maxIssueCountByUser: v("issue_max_count_by_user") },
+    perMember: isManualMemberCoupon(c) ? { totalLimitSupported: false } : { issueLimit: v("issue_limit"), sameUserReissue: v("same_user_reissue"), maxIssueCount: v("issue_max_count"), maxIssueCountByUser: v("issue_max_count_by_user") },
     perOrder: v("available_coupon_count_by_order"),
     notifications: { sms: v("send_sms_for_issue"), email: v("send_email_for_issue"), loginAlert: v("use_notification_when_login") } };
 }
@@ -140,13 +141,38 @@ export function approvalUsable(db, actionId, now = Date.now()) {
   return null;
 }
 
+// An exact response takes precedence over a name match. The pre-create list protects existing coupons.
+function hasUnresolvedCreate(db, couponNo, couponName) {
+  const rows = db.prepare(`SELECT status, body, result, target FROM items WHERE key LIKE 'create:%'
+    AND status IN ('dispatching', 'submitted', 'uncertain', 'mismatch', 'verified')`).all();
+  return rows.some(row => {
+    const request = JSON.parse(row.body).request;
+    // A historical VERIFIED state may predate the check for omitted approval conditions.
+    if (row.status === "verified" && !legacyManualApprovalFields(request).length) return false;
+    if ((JSON.parse(row.target).before ?? []).some(no => String(no) === couponNo)) return false;
+    const result = JSON.parse(row.result ?? "null");
+    const exact = result?.couponNo ?? result?.verification?.couponNo;
+    if (exact != null) return String(exact) === couponNo;
+    if (result?.verification?.couponNos?.some(no => String(no) === couponNo)) return true;
+    // A lost response may have created a new same-name coupon without returning its number.
+    return Boolean(couponName) && couponName === request.coupon_name;
+  });
+}
+
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
 export function claimDispatch(db, key, hash, now = Date.now()) {
   return transaction(db, () => {
-    const item = db.prepare("SELECT action_id FROM items WHERE key = ? AND status = 'reserved' AND payload_hash = ?").get(key, hash);
+    const item = db.prepare(`SELECT i.action_id, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
+      WHERE i.key = ? AND i.status = 'reserved' AND i.payload_hash = ?`).get(key, hash);
     if (!item || approvalUsable(db, item.action_id, now)) return false;
+    const issueCouponNo = /^issue:(\d+):/.exec(key)?.[1];
+    if (issueCouponNo) {
+      // The approved snapshot already carries the coupon name for reservations made by earlier versions.
+      const terms = JSON.parse(item.terms);
+      if (hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+    }
     return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
       .run(now, key, hash).changes === 1;
   });
@@ -253,6 +279,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   }
   async function issueChecks({ couponNo, memberIds }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
+    if (hasUnresolvedCreate(db, couponNo, coupon?.coupon_name)) {
+      blocked.push("coupon has an unresolved coupon create approval; member issuance is blocked");
+    }
     if (coupon) {
       if (issuanceState !== "ACTIVE") blocked.push(`coupon issuance state is ${issuanceState}, not ACTIVE`);
       if (coupon.issue_type !== "M") blocked.push(`coupon issue_type is ${coupon.issue_type ?? "missing"}, only M (target issue) is supported`);
@@ -310,7 +339,10 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const blocked = built.unsupported.map(u => `unsupported: ${u.request}`);
     const shownMissing = missingTerms(couponTermsOf(built.request));
     if (shownMissing.length) blocked.push(`approval terms incomplete: ${shownMissing.join(", ")} missing from the request`);
-    const holds = holdsFor(`create:${sha(built.request)}`);
+    // The old key included fields Cafe24 did not apply. Equivalent historical holds still prevent a second create.
+    const holds = db.prepare("SELECT status, body FROM items WHERE key LIKE 'create:%' AND json_extract(body, '$.request.coupon_name') = ?")
+      .all(built.request.coupon_name).filter(row => isDeepStrictEqual(
+        applicableCreateFields(JSON.parse(row.body).request), built.request));
     if (holds.length) blocked.push(`the same create request already has a server record (${holds.map(r => r.status).join(", ")}); it is never resent`);
     const terms = { coupon: couponTermsOf(built.request), request: built.request, unsupported: built.unsupported };
     if (replacesCouponNo) {
@@ -425,6 +457,12 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (row.approval_expires <= now()) refuse("EXPIRED", "approval expired; preview again");
       if (!row.approval_credential) refuse("NOT_APPROVED", "this approval has no passkey record (made before STEP 07-G); preview and approve again");
       if (!credentialIsActive(db, row.approval_credential)) refuse("NOT_APPROVED", "the approving passkey was revoked; preview and approve again");
+      if (row.kind === "create") {
+        const request = JSON.parse(row.terms).request;
+        if (legacyManualApprovalFields(request).length) {
+          refuse("CONFLICT", "Legacy create conditions changed; preview and obtain a new approval");
+        }
+      }
       db.prepare("UPDATE actions SET consumed = 1, state = 'executing' WHERE id = ?").run(row.id);
       audit(actorOf(ctx), row.id, "consumed", { approver: row.approver });
       return row;
@@ -507,8 +545,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       .run(status, JSON.stringify(result ?? null), now(), key, actionId, ...from).changes;
   }
 
-  // Create verification: only a coupon new since the before-list counts, and every requested field must be readable and equal.
-  // A missing field cannot be compared, so it stays uncertain, never VERIFIED.
+  // Only a coupon new since the before-list counts. Applicable fields must match, and
+  // omitted conditions in a historical approval stay unresolved even when every other field matches.
   async function verifyCreate(row, target, result) {
     const request = JSON.parse(row.body).request;
     const list = await adapter.listCoupons();
@@ -517,8 +555,15 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const named = list.rows.filter(c => !before.has(String(c.coupon_no)) && c.coupon_name === request.coupon_name);
     const judge = (coupon, basis) => {
       const { missing, diff } = verifyFields(coupon, request);
-      const evidence = { couponNo: String(coupon.coupon_no), basis, diff, missingFields: missing };
-      return { next: diff.length ? "mismatch" : missing.length ? "uncertain" : "verified", evidence };
+      const unresolved = legacyManualApprovalFields(request).map(field => ({
+        field, approved: request[field], observed: coupon[field] ?? null, present: Object.hasOwn(coupon, field)
+      }));
+      const evidence = { couponNo: String(coupon.coupon_no), basis, diff, missingFields: missing,
+        ...(unresolved.length ? { unresolvedApprovalConditions: unresolved } : {}) };
+      const next = diff.length || (unresolved.length && row.status === "mismatch") ||
+        unresolved.some(field => field.field === "issue_limit" && field.approved === "T" && field.observed === "F") ?
+        "mismatch" : (missing.length || unresolved.length ? "uncertain" : "verified");
+      return { next, evidence };
     };
     const returned = result?.couponNo ? String(result.couponNo) : null;
     if (returned) {
@@ -540,7 +585,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     needScope(a.kind, ctx);
     const rows = db.prepare("SELECT * FROM items WHERE action_id = ? ORDER BY seq").all(a.id);
     for (const row of rows) {
-      if (!["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status)) continue;
+      const legacyCreate = a.kind === "create" && legacyManualApprovalFields(JSON.parse(row.body).request).length > 0;
+      if (!["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status) &&
+          !(legacyCreate && row.status === "verified")) continue;
       const target = JSON.parse(row.target);
       const result = JSON.parse(row.result ?? "null");
       let next = null, evidence = null;
@@ -559,15 +606,21 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       } catch (error) {
         evidence = { reason: `verification read failed: ${String(error?.message || error).slice(0, 120)}` };
       }
+      if (legacyCreate && row.status === "verified" && !next) {
+        next = "uncertain";
+        evidence = { ...evidence, couponNo: result?.couponNo ?? result?.verification?.couponNo ?? null };
+      }
+      const priorMismatch = legacyCreate && row.status === "mismatch" ? result?.priorMismatch ?? result?.verification : null;
+      const verifiedResult = { ...result, ...(priorMismatch ? { priorMismatch } : {}), verification: evidence };
       // Same state again: refresh the evidence only, keeping "updated" as the time of the last state change (release age).
       let changed = 1;
       if (next === row.status) {
         changed = db.prepare("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-          .run(JSON.stringify({ ...result, verification: evidence }), row.key, a.id, row.status, row.updated).changes;
+          .run(JSON.stringify(verifiedResult), row.key, a.id, row.status, row.updated).changes;
       } else if (next) {
         changed = tx(() => {
           const n = db.prepare("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-            .run(next, JSON.stringify({ ...result, verification: evidence }), now(), row.key, a.id, row.status, row.updated).changes;
+            .run(next, JSON.stringify(verifiedResult), now(), row.key, a.id, row.status, row.updated).changes;
           // A verified status change frees the coupon for the next status action; the record stays under another key.
           if (n && next === "verified" && a.kind === "status") db.prepare("UPDATE items SET key = ? WHERE key = ? AND action_id = ?").run(`status-done:${a.id}`, row.key, a.id);
           return n;
