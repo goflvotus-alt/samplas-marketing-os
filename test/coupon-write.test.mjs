@@ -748,7 +748,7 @@ test("D/M requires approval, verifies visibility and limits, and blocks duplicat
     state.created.push({ ...cafe24Row(item.body.request), coupon_no: "800", issue_status: "active", show_product_detail: "F" });
     delete state.created[0].issue_max_count;
     return { outcome: "submitted", httpStatus: 201, couponNo: "800" };
-  } });
+  } }, { downloadWritesEnabled: () => true });
   const p = await s.flow.preview("create", input, ALL);
   assert.equal(p.approvable, true);
   await assert.rejects(s.flow.execute(p.actionId, ALL));
@@ -775,13 +775,15 @@ test("D/M dispatch validates the request, records Cafe24 422 once, and cannot re
   const path = "/api/coupon-writer/coupons";
   const credential = "coupon-writer:fixture-secret-123";
   const calls = [];
+  let downloadEnabled;
   let s;
   const send = async (item, body = item.body) => {
     const req = { method: item.method, headers: { authorization: `Basic ${Buffer.from(credential).toString("base64")}`,
       "x-coupon-action-key": item.key }, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } };
     const res = { writeHead(status) { this.status = status; }, end(text) { this.body = JSON.parse(text); } };
     await handleCouponWriteRequest(req, res, new URL(item.path, "http://fixture"), {
-      credential, enabled: true, claim: (key, hash) => claimDispatch(s.flow.db, key, hash, NOW),
+      credential, enabled: true, downloadWritesEnabled: downloadEnabled,
+      claim: (key, hash, downloadAllowed) => claimDispatch(s.flow.db, key, hash, NOW, downloadAllowed),
       cafe24Write: async (...args) => { calls.push(args); return { status: 422, body: { error: { message: "fixture rejection" } } }; }
     });
     return res;
@@ -790,10 +792,15 @@ test("D/M dispatch validates the request, records Cafe24 422 once, and cannot re
     assert.equal((await send(item, { request: { ...item.body.request, issue_sub_type: "N" } })).status, 400);
     assert.equal((await send(item, { request: { ...item.body.request, issue_max_count: 0 } })).status, 400);
     assert.equal((await send(item, { request: { ...item.body.request, issue_member_group_no: 0 } })).status, 400);
+    assert.equal((await send(item)).status, 503, "a previously reserved create is blocked at the gateway by default");
+    const hash = payloadHash(item.method, item.path, item.body);
+    assert.equal(claimDispatch(s.flow.db, item.key, hash, NOW), false, "the reservation claim also fails closed");
+    assert.equal(calls.length, 0);
+    downloadEnabled = true;
     const response = await send(item);
     assert.equal((await send(item)).status, 409);
     return response.body;
-  } });
+  } }, { downloadWritesEnabled: () => true });
   const input = { campaignId: "test-download-422", spec: { ...downloadSpec, showProductDetail: false } };
   const id = await approved(s, "create", input);
   const result = await s.flow.execute(id, ALL);
@@ -814,5 +821,80 @@ test("D/M dispatch validates the request, records Cafe24 422 once, and cannot re
     VALUES (?, ?, 0, '{}', 'POST', ?, ?, ?, 'reserved', ?)`)
     .run(issue.key, issueId, issuePath, JSON.stringify(issue.body), payloadHash("POST", issuePath, issue.body), NOW);
   assert.equal((await send(issue)).status, 409);
+  const restart = { key: "status:800", method: "PUT", path: `${path}/800`, body: { status: "restart" } };
+  s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated)
+    VALUES (?, ?, 1, '{}', 'PUT', ?, ?, ?, 'reserved', ?)`)
+    .run(restart.key, issueId, restart.path, JSON.stringify(restart.body), payloadHash("PUT", restart.path, restart.body), NOW);
+  downloadEnabled = false;
+  assert.equal((await send(restart)).status, 409);
   assert.equal(calls.length, 1);
+  const pause = { ...restart, body: { status: "pause" } };
+  s.flow.db.prepare("UPDATE items SET body = ?, payload_hash = ? WHERE key = ?")
+    .run(JSON.stringify(pause.body), payloadHash("PUT", pause.path, pause.body), pause.key);
+  assert.equal((await send(pause)).body.httpStatus, 422, "a reserved pause can reach the adapter with D/M off");
+  assert.deepEqual(calls[1], ["PUT", "/coupons/800", { shop_no: 1, request: { status: "pause" } }]);
+});
+
+test("D/M defaults off and a prior approval cannot execute after the flag is turned off", async t => {
+  const input = { campaignId: "download-switch", spec: downloadSpec };
+  const off = setup(t);
+  assert.equal((await off.flow.preview("create", input, ALL)).approvable, false);
+  assert.equal(off.fake.state.dispatched.length, 0);
+  let enabled = true;
+  const s = setup(t, {}, { downloadWritesEnabled: () => enabled });
+  const id = await approved(s, "create", input);
+  const snapshot = () => s.flow.db.prepare("SELECT terms, request_hash, state, consumed FROM actions WHERE id = ?").get(id);
+  const before = snapshot(), audit = s.flow.auditLog(id);
+  enabled = false;
+  await assert.rejects(s.flow.execute(id, ALL), { code: "WRITES_DISABLED" });
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(s.flow.auditLog(id), audit);
+  assert.equal(s.fake.state.dispatched.length, 0);
+});
+
+test("D/M partial read permits separate pause only for the exact coupon, preserving its create evidence", async t => {
+  let enabled = true;
+  const s = setup(t, { onDispatch: async (item, state) => {
+    if (item.method === "PUT") {
+      state.created[0].issue_status = "stopped";
+      return { outcome: "submitted", httpStatus: 200 };
+    }
+    const row = { ...cafe24Row(item.body.request), coupon_no: "800", issue_status: "active", show_product_detail: "F" };
+    delete row.benefit_percentage;
+    delete row.issue_max_count;
+    state.created.push(row);
+    return { outcome: "submitted", httpStatus: 201, couponNo: "800" };
+  } }, { downloadWritesEnabled: () => enabled });
+  const createId = await approved(s, "create", { campaignId: "download-pause", spec: { ...downloadSpec, benefit: { type: "RATE", percent: 10 } } });
+  assert.equal((await s.flow.execute(createId, ALL)).items[0].status, "mismatch");
+  const creation = () => ({
+    action: s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(createId),
+    item: s.flow.db.prepare("SELECT * FROM items WHERE action_id = ?").get(createId),
+    audit: s.flow.auditLog(createId)
+  });
+  const original = creation();
+  enabled = false;
+  const request = { couponNo: "800", campaignId: "separate-pause", status: "pause" };
+  const readCoupon = s.fake.adapter.readCoupon;
+  s.fake.adapter.readCoupon = async () => ({ ...s.fake.state.created[0], coupon_no: "801" });
+  assert.equal((await s.flow.preview("status", request, ALL)).approvable, false);
+  s.fake.adapter.readCoupon = readCoupon;
+  const p = await s.flow.preview("status", request, ALL);
+  assert.equal(p.approvable, true);
+  assert.ok(p.terms.unverifiedConditions.includes("discount rate"));
+  assert.ok(p.terms.unverifiedConditions.includes("issue_max_count"));
+  await assert.rejects(s.flow.execute(p.actionId, ALL), { code: "NOT_APPROVED" });
+  operatorApproves(s, p.actionId);
+  assert.equal((await s.flow.execute(p.actionId, ALL)).outcome, "VERIFIED");
+  assert.deepEqual(s.fake.state.dispatched.map(d => [d.method, d.path]), [
+    ["POST", "/api/coupon-writer/coupons"], ["PUT", "/api/coupon-writer/coupons/800"]
+  ]);
+  assert.deepEqual(creation(), original);
+  assert.equal((await s.flow.preview("status", { ...request, status: "restart" }, ALL)).approvable, false);
+  s.fake.adapter.readCoupon = async () => ({
+    ...cafe24Row(buildCreateRequest(downloadSpec).request), coupon_no: "800", issue_status: "stopped", issue_sub_type: null
+  });
+  const ambiguous = await s.flow.preview("status", { ...request, status: "restart" }, ALL);
+  assert.match(ambiguous.blocked.join(), /restart eligibility is UNVERIFIED/);
+  assert.equal(s.fake.state.dispatched.length, 2);
 });

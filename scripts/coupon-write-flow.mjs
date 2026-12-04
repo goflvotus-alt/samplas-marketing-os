@@ -163,15 +163,19 @@ function hasUnresolvedCreate(db, couponNo, couponName) {
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
-export function claimDispatch(db, key, hash, now = Date.now()) {
+export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEnabled = false) {
   return transaction(db, () => {
-    const item = db.prepare(`SELECT i.action_id, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
+    const item = db.prepare(`SELECT i.action_id, i.body, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
       WHERE i.key = ? AND i.status = 'reserved' AND i.payload_hash = ?`).get(key, hash);
     if (!item || approvalUsable(db, item.action_id, now)) return false;
+    const { request, status } = JSON.parse(item.body);
+    const terms = JSON.parse(item.terms);
+    if (isDownloadMemberCoupon(request) && downloadWritesEnabled !== true) return false;
+    if (status === "restart" && terms.coupon?.download &&
+        (downloadWritesEnabled !== true || hasUnresolvedCreate(db, String(terms.couponNo), terms.coupon.name))) return false;
     const issueCouponNo = /^issue:(\d+):/.exec(key)?.[1];
     if (issueCouponNo) {
       // The approved snapshot already carries the coupon name for reservations made by earlier versions.
-      const terms = JSON.parse(item.terms);
       if (terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
     }
     return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
@@ -267,7 +271,7 @@ export function verifyIssue(ledger, target, row, result) {
 }
 
 export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = 1, writesEnabled = () => true,
-  releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
+  downloadWritesEnabled = () => false, releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
   const db = openStore(path);
   const tx = action => transaction(db, action);
   const audit = (actor, actionId, event, detail) => auditRow(db, now(), actor, actionId, event, detail);
@@ -333,11 +337,39 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const target = status === "pause" ? "STOPPED" : "ACTIVE";
     const holds = holdsFor(`status:${couponNo}`);
     if (holds.length) blocked.push(`server record exists (${holds.map(r => r.status).join(", ")}); resolve it with verify or an approved release`);
-    if (coupon && missingTerms(couponTermsOf(coupon)).length) blocked.push(`approval terms incomplete: ${missingTerms(couponTermsOf(coupon)).join(", ")} not readable`);
+    const shown = couponTermsOf(coupon);
+    const download = isDownloadMemberCoupon(coupon);
+    const missing = coupon ? missingTerms(shown) : [];
+    if (coupon && String(coupon.coupon_no ?? "") !== String(couponNo)) blocked.push("Cafe24 coupon number does not match the requested target");
+    if (status === "restart" && coupon && (!coupon.issue_type || (coupon.issue_type === "D" && !coupon.issue_sub_type))) {
+      blocked.push("coupon issuance type is incomplete; restart eligibility is UNVERIFIED");
+    }
+    if (download) {
+      for (const field of ["show_product_detail", "issue_limit", "available_site", "available_scope", "available_product",
+        "available_category", "available_price_type"]) {
+        if (coupon[field] == null || coupon[field] === "") missing.push(field);
+      }
+      if (!Object.hasOwn(coupon, "issue_member_group_no")) missing.push("issue_member_group_no");
+      if (coupon.issue_limit === "T") {
+        for (const field of ["issue_max_count", "same_user_reissue"]) if (coupon[field] == null || coupon[field] === "") missing.push(field);
+      }
+      if (coupon.same_user_reissue === "T" && coupon.issue_max_count_by_user == null) missing.push("issue_max_count_by_user");
+      if (coupon.available_price_type && coupon.available_price_type !== "U" && coupon.available_min_price == null) missing.push("available_min_price");
+      for (const field of ["available_product", "available_category"]) {
+        if (["I", "E"].includes(coupon[field]) && !coupon[`${field}_list`]?.length) missing.push(`${field}_list`);
+      }
+      if (status === "restart") {
+        if (downloadWritesEnabled() !== true) blocked.push("D/M writes are disabled (COUPON_DOWNLOAD_WRITES is not on)");
+        if (hasUnresolvedCreate(db, String(couponNo), coupon.coupon_name)) blocked.push("D/M coupon create verification is unresolved");
+      }
+    }
+    const partialPause = download && status === "pause";
+    if (missing.length && !partialPause) blocked.push(`approval terms incomplete: ${missing.join(", ")} not readable`);
     if (coupon && issuanceState === "UNVERIFIED") blocked.push("current issuance state UNVERIFIED");
     else if (coupon && issuanceState === target) blocked.push(`coupon already ${target}`);
     return { blocked, conditionHash: conditionHash(coupon),
-      terms: { couponNo, coupon: couponTermsOf(coupon), change: { field: "issuanceState", before: issuanceState ?? null, after: target } } };
+      terms: { couponNo, coupon: shown, change: { field: "issuanceState", before: issuanceState ?? null, after: target },
+        ...(partialPause && missing.length ? { unverifiedConditions: missing } : {}) } };
   }
   async function createChecks({ spec, replacesCouponNo }) {
     let built;
@@ -346,6 +378,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       throw e;
     }
     const blocked = built.unsupported.map(u => `unsupported: ${u.request}`);
+    if (isDownloadMemberCoupon(built.request) && downloadWritesEnabled() !== true) {
+      blocked.push("D/M writes are disabled (COUPON_DOWNLOAD_WRITES is not on)");
+    }
     const shownMissing = missingTerms(couponTermsOf(built.request));
     if (shownMissing.length) blocked.push(`approval terms incomplete: ${shownMissing.join(", ")} missing from the request`);
     // The old key included fields Cafe24 did not apply. Equivalent historical holds still prevent a second create.
@@ -466,9 +501,14 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (row.approval_expires <= now()) refuse("EXPIRED", "approval expired; preview again");
       if (!row.approval_credential) refuse("NOT_APPROVED", "this approval has no passkey record (made before STEP 07-G); preview and approve again");
       if (!credentialIsActive(db, row.approval_credential)) refuse("NOT_APPROVED", "the approving passkey was revoked; preview and approve again");
-      if (row.kind === "create") {
-        const request = JSON.parse(row.terms).request;
-        if (legacyManualApprovalFields(request).length) {
+      if (row.kind === "create" || row.kind === "status") {
+        const terms = JSON.parse(row.terms);
+        const downloadWrite = row.kind === "create" ? isDownloadMemberCoupon(terms.request)
+          : terms.coupon?.download && JSON.parse(row.input).status === "restart";
+        if (downloadWrite && downloadWritesEnabled() !== true) {
+          refuse("WRITES_DISABLED", "D/M writes are disabled (COUPON_DOWNLOAD_WRITES is not on); nothing was consumed or sent");
+        }
+        if (row.kind === "create" && legacyManualApprovalFields(terms.request).length) {
           refuse("CONFLICT", "Legacy create conditions changed; preview and obtain a new approval");
         }
       }
@@ -613,7 +653,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
           ({ next, evidence } = verifyIssue(await adapter.readIssues(target.couponNo, target.memberId), target, row, result));
         } else if (a.kind === "status") {
           const coupon = await adapter.readCoupon(target.couponNo);
-          const state = coupon ? issuanceStateOf(coupon, now()).issuanceState : null;
+          const state = coupon && String(coupon.coupon_no ?? "") === String(target.couponNo) ? issuanceStateOf(coupon, now()).issuanceState : null;
           const want = target.status === "pause" ? "STOPPED" : "ACTIVE";
           if (state === want) { next = "verified"; evidence = { issuanceState: state }; }
           else if (row.status === "submitted" && state && state !== "UNVERIFIED") { next = "mismatch"; evidence = { issuanceState: state }; }

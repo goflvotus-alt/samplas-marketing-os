@@ -83,7 +83,7 @@ function route(method, rest, body) {
 }
 
 // cafe24Write(method, path, body) -> { status, body }; throws { uncertain: true } on network error or timeout.
-export async function handleCouponWriteRequest(req, res, url, { credential, otherCredentials, enabled, claim, cafe24Write }) {
+export async function handleCouponWriteRequest(req, res, url, { credential, otherCredentials, enabled, downloadWritesEnabled = false, claim, cafe24Write }) {
   if (!isAuthorizedCouponRead(req, credential, otherCredentials)) return send(res, 401, { ok: false, error: "Unauthorized" });
   if (enabled !== true) return send(res, 503, { ok: false, outcome: "rejected", error: "Coupon writes are disabled (COUPON_WRITES is not on)" });
   if (!["POST", "PUT"].includes(req.method)) return send(res, 405, { ok: false, error: "Method not allowed" });
@@ -93,7 +93,10 @@ export async function handleCouponWriteRequest(req, res, url, { credential, othe
   const rest = url.pathname.slice(COUPON_WRITE_PREFIX.length);
   const target = body && route(req.method, rest, body);
   if (!target) return send(res, 400, { ok: false, outcome: "rejected", error: "Invalid write request" });
-  if (!key || !claim(key, payloadHash(req.method, url.pathname, body))) {
+  if (rest === "coupons" && isDownloadMemberCoupon(body.request) && downloadWritesEnabled !== true) {
+    return send(res, 503, { ok: false, outcome: "rejected", error: "D/M writes are disabled (COUPON_DOWNLOAD_WRITES is not on)" });
+  }
+  if (!key || !claim(key, payloadHash(req.method, url.pathname, body), downloadWritesEnabled)) {
     return send(res, 409, { ok: false, outcome: "rejected", error: "No matching reservation, or it was already dispatched" });
   }
   let result;

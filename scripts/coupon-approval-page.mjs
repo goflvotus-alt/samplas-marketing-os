@@ -109,6 +109,7 @@ function termsTable(view) {
     (t.request?.issue_type === "M" && t.request?.issue_sub_type === "M")));
   if (view.kind === "issue") rows.push(["동일 회원 발급", "기존 발급 이력 확인 및 중복 발급 차단"]);
   if (t.memberIds) rows.push(["발급 대상 회원", t.memberIds.join(", ")], ["발급 수량", `${t.issueCount}건 (이번 발급 요청은 SMS 발송 안 함)`]);
+  if (t.unverifiedConditions?.length) rows.push(["미확인 조건 (UNVERIFIED)", t.unverifiedConditions.join(", ")]);
   if (t.change) rows.push(["변경", `${t.change.before} → ${t.change.after}`]);
   if (t.replaces) rows.push(["기존 쿠폰 대비 변경", `<pre>${escape(JSON.stringify(t.replaces, null, 2))}</pre>`]);
   if (t.keys) rows.push(["해제할 보류", t.keys.join(", ")], ["대상", `<pre>${escape(JSON.stringify(t.targets, null, 2))}</pre>`],

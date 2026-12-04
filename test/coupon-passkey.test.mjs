@@ -92,7 +92,7 @@ function setup(t, options = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const clock = { now: NOW };
   const fake = fakeCafe24({ clock, ...options });
-  const flow = openCouponWriteFlow({ path: join(dir, "w.sqlite"), adapter: fake.adapter, now: () => clock.now });
+  const flow = openCouponWriteFlow({ path: join(dir, "w.sqlite"), adapter: fake.adapter, now: () => clock.now, downloadWritesEnabled: () => options.downloadWritesEnabled === true });
   t.after(() => flow.close());
   const logs = [];
   // One HTTP request to the approval handler, as Render forwards it.
@@ -337,7 +337,7 @@ test("release evidence is part of the signed challenge: changing it after signin
 });
 
 test("MCP preview_coupon_create declares every spec field and previews a complete coupon through the tool call", async t => {
-  const s = setup(t);
+  const s = setup(t, { downloadWritesEnabled: true });
   const tool = COUPON_WRITE_TOOLS.find(x => x.name === "preview_coupon_create");
   const spec = tool.input.properties.spec;
   assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "issuanceType", "maxIssueCount", "maxIssueCountByUser", "maxUsesPerOrder",
