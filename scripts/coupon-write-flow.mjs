@@ -141,20 +141,21 @@ export function approvalUsable(db, actionId, now = Date.now()) {
   return null;
 }
 
-// No acceptance path exists for a historical approval whose omitted conditions cannot be guaranteed.
-function hasUnresolvedLegacyCreate(db, couponNo, couponName) {
-  const rows = db.prepare(`SELECT body, result, target FROM items WHERE key LIKE 'create:%'
+// An exact response takes precedence over a name match. The pre-create list protects existing coupons.
+function hasUnresolvedCreate(db, couponNo, couponName) {
+  const rows = db.prepare(`SELECT status, body, result, target FROM items WHERE key LIKE 'create:%'
     AND status IN ('dispatching', 'submitted', 'uncertain', 'mismatch', 'verified')`).all();
   return rows.some(row => {
     const request = JSON.parse(row.body).request;
-    if (!legacyManualApprovalFields(request).length) return false;
+    // A historical VERIFIED state may predate the check for omitted approval conditions.
+    if (row.status === "verified" && !legacyManualApprovalFields(request).length) return false;
+    if ((JSON.parse(row.target).before ?? []).some(no => String(no) === couponNo)) return false;
     const result = JSON.parse(row.result ?? "null");
     const exact = result?.couponNo ?? result?.verification?.couponNo;
     if (exact != null) return String(exact) === couponNo;
     if (result?.verification?.couponNos?.some(no => String(no) === couponNo)) return true;
     // A lost response may have created a new same-name coupon without returning its number.
-    return Boolean(couponName) && couponName === request.coupon_name &&
-      !(JSON.parse(row.target).before ?? []).some(no => String(no) === couponNo);
+    return Boolean(couponName) && couponName === request.coupon_name;
   });
 }
 
@@ -163,10 +164,15 @@ function hasUnresolvedLegacyCreate(db, couponNo, couponName) {
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
 export function claimDispatch(db, key, hash, now = Date.now()) {
   return transaction(db, () => {
-    const item = db.prepare("SELECT action_id FROM items WHERE key = ? AND status = 'reserved' AND payload_hash = ?").get(key, hash);
+    const item = db.prepare(`SELECT i.action_id, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
+      WHERE i.key = ? AND i.status = 'reserved' AND i.payload_hash = ?`).get(key, hash);
     if (!item || approvalUsable(db, item.action_id, now)) return false;
     const issueCouponNo = /^issue:(\d+):/.exec(key)?.[1];
-    if (issueCouponNo && hasUnresolvedLegacyCreate(db, issueCouponNo)) return false;
+    if (issueCouponNo) {
+      // The approved snapshot already carries the coupon name for reservations made by earlier versions.
+      const terms = JSON.parse(item.terms);
+      if (hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+    }
     return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
       .run(now, key, hash).changes === 1;
   });
@@ -273,8 +279,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   }
   async function issueChecks({ couponNo, memberIds }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
-    if (hasUnresolvedLegacyCreate(db, couponNo, coupon?.coupon_name)) {
-      blocked.push("coupon has an unresolved legacy create approval; member issuance is blocked");
+    if (hasUnresolvedCreate(db, couponNo, coupon?.coupon_name)) {
+      blocked.push("coupon has an unresolved coupon create approval; member issuance is blocked");
     }
     if (coupon) {
       if (issuanceState !== "ACTIVE") blocked.push(`coupon issuance state is ${issuanceState}, not ACTIVE`);
