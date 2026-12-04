@@ -18,6 +18,11 @@ const validRows = (body, key) => {
 // Cafe24 sends issued_count as a digit string (live check 2026-12-02); anything else stays null.
 const totalIssued = (coupon) => /^\d{1,15}$/.test(String(coupon.issued_count ?? "")) ? Number(coupon.issued_count) : null;
 const used = (i) => i.used_coupon === "T";
+const CHANNEL = { W: "WEB", M: "MOBILE", P: "APP" };
+const channelsOf = (site) => {
+  const codes = typeof site === "string" && site ? site.split(",") : null;
+  return codes && codes.every(code => CHANNEL[code]) ? codes.map(code => CHANNEL[code]) : null;
+};
 // Test coupons from the write store (STEP 08-E); null when this server has no write store.
 const testCoupons = (ctx) => { try { return ctx?.writeFlow?.()?.testCouponNos?.() ?? null; } catch { return null; } };
 const boolDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
@@ -90,6 +95,8 @@ export const COUPON_TOOLS = [
         issueType: c.issue_type ?? null, issueSubtype: c.issue_sub_type ?? null,
         classification: tests?.has(String(c.coupon_no)) ? "TEST" : c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
         deleted: c.deleted ?? null,
+        // Raw Cafe24 available_site ("W,M,P") and the channels it names; null when Cafe24 does not send it.
+        availableSite: rawOrNull(c.available_site), availableChannels: channelsOf(c.available_site),
         // Kept for compatibility: raw is_stopped_issued_coupon, NOT the admin issuance state.
         stopped: c.is_stopped_issued_coupon ?? null,
         issueStatus: rawOrNull(c.issue_status),

@@ -39,7 +39,9 @@ const refuse = (code, message) => { throw new FlowError(code, message); };
 // Issue-relevant coupon settings. Any change between preview and execute changes the request hash and blocks execution.
 const CONDITION_FIELDS = ["coupon_no", "issue_type", "issue_sub_type", "deleted", "issue_status", "pause_begin_datetime", "pause_end_datetime",
   "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price", "available_period_type",
-  "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count", "issue_max_count_by_user"];
+  "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count", "issue_max_count_by_user",
+  // STEP 08-E: the usable channels shown on the approval page; a change after approval blocks the issue.
+  "available_site"];
 const conditionHash = coupon => sha(CONDITION_FIELDS.map(f => [f, coupon?.[f] ?? null]));
 
 // The conditions the operator sees on the approval page, from a Cafe24 coupon row or a create request (same field names).

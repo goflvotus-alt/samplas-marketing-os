@@ -411,6 +411,11 @@ Now:
     - The schema types `member_id` as an array, but the page's example sends a string. We keep the string form; it is UNVERIFIED until the first live issue.
     - The response `count` is an object keyed by coupon number.
   - **`PUT /coupons/{no}`:** `status` pause/restart, unchanged.
+  - **`member_id` (review follow-up):** only the issue page's schema types it as an array. Its own request example sends a string, and `GET /coupons/{no}/issues` (schema and examples) uses a string.
+    - The gateway sends exactly one member as a string.
+    - If Cafe24 refuses the form, the 422 is a definite refusal: the item stays `failed` and held, and is never resent.
+    - Success counts only when the member's issue ledger re-read shows exactly one issue.
+    - Which form Cafe24 accepts stays UNVERIFIED until the first live issue. If it needs an array, change the gateway to `[member_id]` and release the failed hold by the 24-hour procedure.
 
 **Fix.**
 - **MCP `preview_coupon_create` spec:**
@@ -423,6 +428,8 @@ Now:
   - has an invalid `available_site`
   - uses flat benefit fields
 - **Approval page:** new row "사용 가능 채널" (PC 웹 / 모바일 웹 / 브랜드앱).
+- **Issue condition hash:** `available_site` is now part of it. A channel change after approval (added, removed, or no longer sent) blocks the issue with "changed after approval", and nothing is sent.
+- **`list_coupon_campaigns`:** returns `availableSite` (raw, e.g. `"W,M"`) and `availableChannels` (`["WEB","MOBILE"]`). Both are `null` when Cafe24 does not send the field. `availableChannels` is also `null` when the field holds an unknown code.
 - **Re-read verification:**
   - compares `available_site` (`["W","M"]` equals `"M,W"`)
   - compares the benefit values from the nested request against the flat GET fields

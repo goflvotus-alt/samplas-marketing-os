@@ -132,6 +132,7 @@ function harness(t) {
           cafe24.coupons.push(coupon);
           return { status: 201, body: { coupon } };
         }
+        if (cafe24.issueReject) return cafe24.issueReject;
         if (docProblems(cafe24Body.request, DOC_ISSUE).length) return { status: 422, body: { error: { code: 422, message: docProblems(cafe24Body.request, DOC_ISSUE)[0] } } };
         const no = cafe24Path.split("/")[2];
         (cafe24.issues[`${no}:${cafe24Body.request.member_id}`] ||= []).push({ coupon_no: no, member_id: cafe24Body.request.member_id, issue_no: "6086921361800009101",
@@ -299,4 +300,56 @@ test("STEP 08-E: coupons created under a test- campaign are marked TEST in the c
   assert.equal(perf.data.testCoupon, true);
   const none = await runReadTool("list_coupon_campaigns", {}, up, { scopes: ["coupon:read"] });
   assert.ok(none.data.coupons.every(c => c.classification !== "TEST"), "no write store: nothing is guessed as TEST");
+});
+
+// ---- STEP 08-E review fixes ----
+
+const liveCoupon = extra => ({ coupon_no: "6086921361800001302", coupon_name: "VIP 10%", issue_type: "M", issue_sub_type: "M", issue_status: "active", deleted: "F",
+  benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", available_site: "W,M", issue_member_group_no: null, ...extra });
+
+test("STEP 08-E review: list_coupon_campaigns returns raw available_site and its channels; null when Cafe24 does not send it", async () => {
+  const rows = [liveCoupon(), liveCoupon({ coupon_no: "2", available_site: "W,M,P" }), liveCoupon({ coupon_no: "3", available_site: undefined }),
+    liveCoupon({ coupon_no: "4", available_site: "" }), liveCoupon({ coupon_no: "5", available_site: "W,X" })];
+  const up = { getCouponJson: async () => ({ ok: true, coupons: rows.map(r => JSON.parse(JSON.stringify(r))) }) };
+  const out = await runReadTool("list_coupon_campaigns", {}, up, { scopes: ["coupon:read"] });
+  assert.deepEqual(out.data.coupons.map(c => [c.availableSite, c.availableChannels]),
+    [["W,M", ["WEB", "MOBILE"]], ["W,M,P", ["WEB", "MOBILE", "APP"]], [null, null], [null, null], ["W,X", null]]);
+});
+
+test("STEP 08-E review: usable channels changed after approval block the issue; nothing is sent", async t => {
+  for (const after of ["W,M,P", "W", undefined]) {
+    const h = harness(t);
+    h.cafe24.coupons.push(liveCoupon());
+    const p = await runReadTool("preview_coupon_issue", { campaignId: "test-08e", couponNo: "6086921361800001302", memberIds: ["goflvotus"] }, {}, h.ctx);
+    assert.equal(p.data.approvable, true, JSON.stringify(p.data.blocked));
+    h.approve(p.data.actionId);
+    if (after === undefined) delete h.cafe24.coupons[0].available_site; else h.cafe24.coupons[0].available_site = after;
+    await assert.rejects(h.flow.execute(p.data.actionId, h.ctx), e => /changed after approval/.test(e.message), String(after));
+    assert.equal(h.cafe24.calls.length, 0, String(after));
+  }
+});
+
+// member_id: the issue page's schema says array of string, its own request example sends a string, and every other
+// coupon page (GET issues, its examples) uses a string. Checkable before a live call: the gateway sends exactly one
+// member as the documented example does, a 422 for the form is a definite refusal (failed, held, never resent), and
+// success is only what the member's ledger re-read shows. The form Cafe24 accepts is UNVERIFIED until the first live issue.
+test("STEP 08-E review: issue member_id follows the docs example (one string); a 422 on it is held and never resent", async t => {
+  const h = harness(t);
+  h.cafe24.coupons.push(liveCoupon());
+  const issue = async campaignId => {
+    const p = await runReadTool("preview_coupon_issue", { campaignId, couponNo: "6086921361800001302", memberIds: ["goflvotus"] }, {}, h.ctx);
+    return p.data;
+  };
+  const first = await issue("test-08e");
+  h.approve(first.actionId);
+  // Cafe24 refuses the string form (one possible live outcome): definite, nothing issued.
+  h.cafe24.issueReject = { status: 422, body: { error: { code: 422, message: "[Member Id] is invalid. (parameter.member_id)" } } };
+  const report = await h.flow.execute(first.actionId, h.ctx);
+  assert.equal(h.cafe24.calls.length, 1);
+  assert.deepEqual(h.cafe24.calls[0].body.request.member_id, "goflvotus", "a single string, as in the docs example");
+  assert.deepEqual([report.items[0].status, report.items[0].result.httpStatus], ["failed", 422]);
+  const again = await issue("test-08e-retry");
+  assert.equal(again.approvable, false);
+  assert.match(again.blocked.join(), /server record exists \(failed\)/);
+  assert.equal(h.cafe24.calls.length, 1, "never resent");
 });
