@@ -21,7 +21,7 @@ export const CREATE_FIELDS = new Set(["issue_type", "issue_sub_type", "send_sms_
   "coupon_name", "benefit_type", "discount_amount", "discount_rate", "available_site",
   "available_period_type", "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "available_price_type",
   "available_order_price_type", "available_min_price", "available_scope", "available_product", "available_product_list",
-  "available_category", "available_category_list", "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count",
+  "available_category", "available_category_list", "issue_member_group_no",
   "available_coupon_count_by_order"]);
 
 function send(res, status, body) {
@@ -54,7 +54,6 @@ function route(method, rest, body) {
     if (!Array.isArray(r.available_site) || !r.available_site.length || r.available_site.some(x => !["W", "M", "P"].includes(x))) return null;
     if (r.available_period_type === "F" && !(r.available_begin_datetime && r.available_end_datetime)) return null;
     if (r.available_period_type === "R" && !r.available_day_from_issued) return null;
-    if (r.issue_limit === "T" && !r.same_user_reissue) return null;
     if (r.benefit_type === "A" ? !exactKeys(r.discount_amount, ["benefit_price"]) || r.discount_rate !== undefined
       : r.benefit_type === "B" ? !r.discount_rate?.benefit_percentage || r.discount_amount !== undefined
         || Object.keys(r.discount_rate).some(k => !["benefit_percentage", "benefit_percentage_max_price"].includes(k)) : true) return null;

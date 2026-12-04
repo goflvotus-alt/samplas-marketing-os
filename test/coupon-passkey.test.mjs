@@ -220,7 +220,7 @@ test("privacy: the action URL alone shows no terms or member IDs; terms appear o
   const signed = mac.get(attr(gate.body, "data-challenge"));
   const ok = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", form: { step: "view", ...signed } });
   assert.equal(ok.status, 200);
-  for (const label of ["쿠폰 이름", "VIP 10%", "정률 10%", "회원등급 제한", "발급일부터 30일", "사용 가능 채널", "PC 웹, 모바일 웹", "goflvotus", "1건", "패스키로 승인"]) assert.ok(ok.body.includes(label), label);
+  for (const label of ["쿠폰 이름", "VIP 10%", "정률 10%", "회원등급 제한", "발급일부터 30일", "사용 가능 채널", "PC 웹, 모바일 웹", "goflvotus", "1건", "M/M 쿠폰 생성에서 지원하지 않음", "기존 발급 이력 확인 및 중복 발급 차단", "패스키로 승인"]) assert.ok(ok.body.includes(label), label);
   const replay = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", form: { step: "view", ...signed } });
   assert.deepEqual([replay.status, s.logs.at(-1).result], [403, "CHALLENGE_MISMATCH"], "view check is one use");
   const q = await s.flow.preview("issue", issueInput(["kimtest"]), ALL);
@@ -342,10 +342,10 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
   const spec = tool.input.properties.spec;
   assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "maxIssueCount", "maxUsesPerOrder",
     "memberGradeNo", "minPurchase", "name", "products", "scope", "sites", "unsupported"]);
-  assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod", "sites", "maxIssueCount"]]);
+  assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod", "sites"]]);
   const full = { name: "WINTER 15%", benefit: { type: "RATE", percent: 15, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000, scope: "PRODUCT",
-    products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxIssueCount: 100,
+    products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2,
     allowSameMemberReissue: false, maxUsesPerOrder: 1, unsupported: { stackWithOtherDiscounts: true } };
   const out = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: full }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(out.ok, true, JSON.stringify(out));
@@ -354,7 +354,7 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
     request.available_begin_datetime, request.available_end_datetime, request.available_min_price, request.available_scope, request.available_product,
     request.available_product_list, request.available_category, request.issue_member_group_no, request.issue_max_count, request.same_user_reissue,
     request.available_coupon_count_by_order, request.send_sms_for_issue],
-    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00:00+09:00", "2026-12-31T23:59:00+09:00", 50000, "P", "I", [12, 34], "E", 2, 100, "F", 1, "F"]);
+    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00:00+09:00", "2026-12-31T23:59:00+09:00", 50000, "P", "I", [12, 34], "E", 2, undefined, undefined, 1, "F"]);
   assert.match(out.data.blocked.join(), /unsupported: stackWithOtherDiscounts/, "unsupported requests are reported and block");
   const clean = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined } }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(clean.data.approvable, true, JSON.stringify(clean.data.blocked));

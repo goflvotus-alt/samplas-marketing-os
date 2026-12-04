@@ -163,7 +163,7 @@ test("test coupon end to end: MCP create (every field) and MCP issue reach Cafe2
   const h = harness(t);
   const spec = { name: "TEST 08A 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 5000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-04T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 30000, scope: "ORDER",
-    products: { mode: "INCLUDE", ids: [101, 102] }, categories: { mode: "ALL" }, memberGradeNo: 2, maxIssueCount: 10, allowSameMemberReissue: false, maxUsesPerOrder: 1 };
+    products: { mode: "INCLUDE", ids: [101, 102] }, categories: { mode: "ALL" }, memberGradeNo: 2, allowSameMemberReissue: false, maxUsesPerOrder: 1 };
   const create = await runReadTool("preview_coupon_create", { campaignId: "step08a-test", spec }, {}, h.ctx);
   assert.equal(create.ok, true, JSON.stringify(create));
   assert.equal(create.data.approvable, true, JSON.stringify(create.data.blocked));
@@ -176,14 +176,14 @@ test("test coupon end to end: MCP create (every field) and MCP issue reach Cafe2
   assert.deepEqual(docProblems(post.body.request, DOC_CREATE), []);
   const r = post.body.request;
   assert.deepEqual(r.available_site, ["W", "M"]);
-  // Documented conditional requirements: F needs begin and end, issue_limit T needs same_user_reissue.
+  // Documented conditional requirements: F needs begin and end.
   assert.deepEqual([r.available_period_type, r.available_begin_datetime, r.available_end_datetime], ["F", "2026-12-04T00:00:00+09:00", "2026-12-31T23:59:00+09:00"]);
-  assert.deepEqual([r.issue_limit, r.same_user_reissue], ["T", "F"]);
+  for (const field of ["issue_limit", "issue_max_count", "same_user_reissue"]) assert.ok(!Object.hasOwn(r, field), field);
   assert.deepEqual([r.issue_type, r.issue_sub_type, r.send_sms_for_issue, r.send_email_for_issue, r.use_notification_when_login], ["M", "M", "F", "F", "F"]);
   assert.deepEqual([r.benefit_type, r.discount_rate, r.discount_amount], ["B", { benefit_percentage: 10, benefit_percentage_max_price: 5000 }, undefined]);
   assert.deepEqual([r.available_price_type, r.available_order_price_type, r.available_min_price], ["O", "U", 30000]);
   assert.deepEqual([r.available_scope, r.available_product, r.available_product_list, r.available_category], ["O", "I", [101, 102], "U"]);
-  assert.deepEqual([r.issue_member_group_no, r.issue_max_count, r.available_coupon_count_by_order], [2, 10, 1]);
+  assert.deepEqual([r.issue_member_group_no, r.available_coupon_count_by_order], [2, 1]);
   const couponNo = created.data.items[0].result.verification.couponNo;
 
   const issue = await runReadTool("preview_coupon_issue", { campaignId: "step08a-test", couponNo, memberIds: ["goflvotus"] }, {}, h.ctx);
@@ -214,11 +214,11 @@ test("MCP schemas: issue and status inputs match what the gateway sends; status 
 
 test("STEP 08-E: every create spec the MCP schema allows builds a request that passes the documented POST /coupons schema", () => {
   const now = Date.parse("2026-12-03T01:00:00Z");
-  const base = { name: "TEST 08E", sites: ["WEB"], maxIssueCount: 1, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, benefit: { type: "AMOUNT", amount: 1000 } };
+  const base = { name: "TEST 08E", sites: ["WEB"], availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, benefit: { type: "AMOUNT", amount: 1000 } };
   const variants = [base,
     { ...base, benefit: { type: "RATE", percent: 10 } }, { ...base, benefit: { type: "RATE", percent: 90, maxDiscount: 10_000_000 } },
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-12-04T00:00+09:00", end: "2026-12-31T23:59:59+09:00" } },
-    { ...base, sites: ["WEB", "MOBILE", "APP"], maxIssueCount: 999, maxUsesPerOrder: 10, allowSameMemberReissue: true },
+    { ...base, sites: ["WEB", "MOBILE", "APP"], maxUsesPerOrder: 10, allowSameMemberReissue: false },
     { ...base, sites: ["APP"], minPurchase: 30000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [1, 2] }, categories: { mode: "EXCLUDE", ids: [3] }, memberGradeNo: 2 },
     { ...base, products: { mode: "EXCLUDE", ids: [9] }, categories: { mode: "INCLUDE", ids: [4, 5] }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 365 } }];
   for (const spec of variants) {
@@ -227,20 +227,21 @@ test("STEP 08-E: every create spec the MCP schema allows builds a request that p
   }
   // The MCP schema cannot express a spec outside these bounds.
   const schema = COUPON_WRITE_TOOLS.find(x => x.name === "preview_coupon_create").input.properties.spec;
-  assert.deepEqual(schema.required, ["name", "benefit", "availablePeriod", "sites", "maxIssueCount"]);
-  assert.deepEqual([schema.properties.sites.items.enum, schema.properties.maxIssueCount.maximum], [["WEB", "MOBILE", "APP"], 999]);
+  assert.deepEqual(schema.required, ["name", "benefit", "availablePeriod", "sites"]);
+  assert.deepEqual(schema.properties.sites.items.enum, ["WEB", "MOBILE", "APP"]);
   assert.equal(schema.properties.benefit.properties.roundUnit, undefined, "round unit has no documented values; not offered");
 });
 
 test("STEP 08-E: the gateway refuses a create without the documented required fields or with flat benefit fields; Cafe24 is never called", async () => {
   const credential = "coupon-writer:test-only-credential-0123456789";
-  const ok = buildCreateRequest({ name: "TEST 08E", sites: ["WEB", "MOBILE"], maxIssueCount: 1, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 },
+  const ok = buildCreateRequest({ name: "TEST 08E", sites: ["WEB", "MOBILE"], availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 },
     benefit: { type: "AMOUNT", amount: 1000 } }, { now: Date.parse("2026-12-03T01:00:00Z") }).request;
   const { available_site, ...noSite } = ok;
   const { discount_amount, ...noAmount } = ok;
   const bad = [noSite, { ...ok, available_site: [] }, { ...ok, available_site: ["X"] }, { ...noAmount, benefit_price: 1000 },
     { ...ok, discount_rate: { benefit_percentage: 10 } }, { ...ok, available_coupon_count_by_order: undefined },
-    { ...ok, available_period_type: "F", available_day_from_issued: undefined }, { ...ok, same_user_reissue: undefined }];
+    { ...ok, available_period_type: "F", available_day_from_issued: undefined }, { ...ok, same_user_reissue: "F" }, { ...ok, issue_limit: "T" }, { ...ok, issue_max_count: 1 },
+    { ...ok, issue_type: "A", issue_sub_type: "J" }, { ...ok, issue_type: "D" }];
   for (const request of bad) {
     let claimed = 0, sent = 0;
     const body = { request: JSON.parse(JSON.stringify(request)) };
@@ -256,7 +257,7 @@ test("STEP 08-E: the gateway refuses a create without the documented required fi
 test("STEP 08-E: a Cafe24 422 on create is failed and held, never resent; a corrected request can be approved; release after 24 h", async t => {
   const h = harness(t);
   h.cafe24.reject = { status: 422, body: { error: { code: 422, message: "[Available Site] is a required field. (parameter.available_site)" } } };
-  const spec = { name: "TEST 08E 1000", benefit: { type: "AMOUNT", amount: 1000 }, sites: ["WEB", "MOBILE"], maxIssueCount: 1,
+  const spec = { name: "TEST 08E 1000", benefit: { type: "AMOUNT", amount: 1000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 } };
   const first = await h.flow.preview("create", { campaignId: "test-08e", spec }, h.ctx);
   h.approve(first.actionId);
@@ -285,7 +286,7 @@ test("STEP 08-E: a Cafe24 422 on create is failed and held, never resent; a corr
 test("STEP 08-E: coupons created under a test- campaign are marked TEST in the coupon inventory and performance tools", async t => {
   const h = harness(t);
   const make = async (campaignId, name) => {
-    const p = await h.flow.preview("create", { campaignId, spec: { name, benefit: { type: "AMOUNT", amount: 1000 }, sites: ["WEB"], maxIssueCount: 1,
+    const p = await h.flow.preview("create", { campaignId, spec: { name, benefit: { type: "AMOUNT", amount: 1000 }, sites: ["WEB"],
       availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 } } }, h.ctx);
     h.approve(p.actionId);
     return (await h.flow.execute(p.actionId, h.ctx)).items[0].result.verification.couponNo;

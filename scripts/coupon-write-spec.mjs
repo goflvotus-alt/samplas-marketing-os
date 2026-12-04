@@ -3,7 +3,7 @@
 // Not live-verified: the first approved create checks every field against the re-read coupon.
 // STEP 08-E: the docs page's own OpenAPI schema (read 2026-12-03) is the reference, not the field list:
 //   required: coupon_name, benefit_type, issue_type, available_period_type, available_site, available_coupon_count_by_order
-//   conditional: F needs begin/end, R needs available_day_from_issued, issue_limit T needs same_user_reissue
+//   conditional: F needs begin/end, R needs available_day_from_issued
 //   available_site is an array of W/M/P; benefit values sit in objects discount_amount {benefit_price} and
 //   discount_rate {benefit_percentage, benefit_percentage_max_price}. GET /coupons returns them flat and
 //   available_site as a "W,M" string; flatCreate() and norm() compare the two forms.
@@ -11,6 +11,16 @@
 
 const ymdhm = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\+09:00$/;
 const productNo = /^\d{1,10}$/;
+
+const manualCreateLimits = new Set(["issue_limit", "issue_max_count", "same_user_reissue"]);
+export const isManualMemberCoupon = row => row?.issue_type === "M" && row?.issue_sub_type === "M";
+export const legacyManualApprovalFields = request => isManualMemberCoupon(request) ?
+  [...manualCreateLimits].filter(field => Object.hasOwn(request, field)) : [];
+// Old M/M action bodies carry the generic create limits. Keep the stored body intact for audit and approval hashes.
+export function applicableCreateFields(request) {
+  return isManualMemberCoupon(request) ?
+    Object.fromEntries(Object.entries(request).filter(([field]) => !manualCreateLimits.has(field))) : request;
+}
 
 export class SpecError extends Error {}
 const fail = message => { throw new SpecError(message); };
@@ -30,6 +40,10 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   const allowed = new Set(["name", "benefit", "availablePeriod", "sites", "minPurchase", "scope", "products", "categories",
     "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported"]);
   for (const key of Object.keys(spec)) if (!allowed.has(key)) fail(`unknown spec field: ${key}`);
+  if (spec.maxIssueCount !== undefined) fail("A total issuance limit is not supported for M/M coupons");
+  if (spec.allowSameMemberReissue !== undefined && spec.allowSameMemberReissue !== false) {
+    fail("Same-member reissue is not supported in the M/M flow");
+  }
   const request = { issue_type: "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F" };
 
   const name = typeof spec.name === "string" ? spec.name.trim() : "";
@@ -90,10 +104,6 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
 
   // ponytail: grade limit is documented for POST /coupons, but its effect on manual (M) target issue is unverified.
   if (spec.memberGradeNo !== undefined) request.issue_member_group_no = int(spec.memberGradeNo, 1, 999_999, "memberGradeNo");
-  request.issue_limit = "T";
-  request.same_user_reissue = spec.allowSameMemberReissue === true ? "T" : "F";
-  // issue_limit T is always sent (same_user_reissue depends on it), so its count is required too; docs maximum 999.
-  request.issue_max_count = int(spec.maxIssueCount, 1, 999, "maxIssueCount");
   request.available_coupon_count_by_order = int(spec.maxUsesPerOrder ?? 1, 1, 10, "maxUsesPerOrder");
 
   const unsupported = Object.entries(spec.unsupported ?? {}).filter(([, wanted]) => wanted).map(([key]) => {
@@ -128,7 +138,7 @@ const norm = value => {
 };
 
 export function diffFields(before, after, fields = COMPARED_FIELDS) {
-  after = flatCreate(after);
+  after = flatCreate(applicableCreateFields(after));
   return fields.filter(f => after[f] !== undefined && norm(before?.[f]) !== norm(after[f]))
     .map(f => ({ field: f, before: before?.[f] ?? null, after: after[f] }));
 }
@@ -136,7 +146,7 @@ export function diffFields(before, after, fields = COMPARED_FIELDS) {
 // Re-read check after a create: a requested field the re-read row does not carry cannot be compared, so it is
 // "missing" (never VERIFIED), separate from a value that differs.
 export function verifyFields(row, request, fields = COMPARED_FIELDS) {
-  request = flatCreate(request);
+  request = flatCreate(applicableCreateFields(request));
   const asked = fields.filter(f => request[f] !== undefined);
   const missing = asked.filter(f => !row || !Object.hasOwn(row, f));
   return { missing, diff: diffFields(row, request, asked.filter(f => !missing.includes(f))) };
