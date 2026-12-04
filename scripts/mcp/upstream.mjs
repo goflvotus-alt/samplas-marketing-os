@@ -99,13 +99,13 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential =
   }
 
   async function getCouponJson(path, params = {}) {
-    const fixedPath = path === "/api/coupon-director/coupons" ||
+    const fixedPath = path === "/api/coupon-director/coupons" || path === "/api/coupon-director/coupons/count" ||
       path === "/api/coupon-director/orders/coupons" ||
       /^\/api\/coupon-director\/coupons\/\d{1,30}\/issues$/.test(path) ||
       /^\/api\/coupon-director\/orders\/\d{8}-\d{7}$/.test(path);
     if (!fixedPath) throw new ToolError("VALIDATION_FAILED", "Invalid fixed coupon upstream path");
     try {
-      return await gatedGet("Coupon", path, params, couponCredential, ["shop_no", "limit", "offset", "order_id", "embed", "member_id", "coupon_no", "start_date", "end_date"]);
+      return await gatedGet("Coupon", path, params, couponCredential, ["shop_no", "limit", "offset", "order_id", "embed", "member_id", "coupon_no", "start_date", "end_date", "since_issue_no"]);
     } catch (error) {
       // Coupon callers predate the 404/429 codes: keep their original UPSTREAM_UNAVAILABLE contract.
       if (error.code === "NOT_FOUND" || error.code === "RATE_LIMITED") error.code = "UPSTREAM_UNAVAILABLE";

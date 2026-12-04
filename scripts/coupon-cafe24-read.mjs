@@ -3,8 +3,10 @@
 // Every source returns an explicit status. Failures never become zero rows.
 
 // Cafe24 docs 2026-09-01: request limit 100 items, offset max 8000 (beyond that needs sin_issue_no).
-const pageSize = 100;
-const maxPages = 81; // offsets 0..8000; still full at the last page marks the source incomplete.
+export const COUPON_READ_PAGE_SIZE = 100;
+export const COUPON_READ_MAX_OFFSET = 8000;
+const pageSize = COUPON_READ_PAGE_SIZE;
+const maxPages = COUPON_READ_MAX_OFFSET / pageSize + 1; // offsets 0..8000; still full at the last page marks the source incomplete.
 const money = value => {
   if (value === null || value === undefined || value === "") return null;
   const number = Math.round(Number(value));
@@ -191,13 +193,18 @@ export function rosterFromOrders(rawOrders) {
 }
 
 // get() adapter for the Render COUPON DIRECTOR routes (scripts/coupon-read-api.mjs).
-export function couponReadHttpGet({ baseUrl, credential, fetchImpl = fetch }) {
+export function couponReadHttpGet({ baseUrl, credential, fetchImpl = fetch, timeoutMs = 20_000 }) {
   const base = String(baseUrl).replace(/\/$/, "");
   const authorization = `Basic ${Buffer.from(String(credential)).toString("base64")}`;
   return async (path, params = {}) => {
     const url = new URL(`${base}/api/coupon-director${path}`);
     for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value));
-    const response = await fetchImpl(url, { method: "GET", headers: { authorization } });
+    let response;
+    try {
+      response = await fetchImpl(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(timeoutMs), headers: { authorization } });
+    } catch {
+      throw Object.assign(new Error("Coupon GET gateway unreachable"), { retryable: true });
+    }
     let body;
     try { body = await response.json(); } catch { body = null; }
     if (!response.ok || !body?.ok) throw Object.assign(new Error(body?.error || `HTTP ${response.status}`), { httpStatus: response.status });

@@ -1,5 +1,6 @@
 // STEP 6: coupon-only read tools. No issue/create/edit/send code and no customer-base inference.
 // Every tool uses the dedicated internal coupon GET gateway, never the external API client.
+import { collectCouponLedger, summarizeCouponLedger } from "../coupon-issue-ledger.mjs";
 import { ToolError, envelope } from "./upstream.mjs";
 
 const read = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -46,15 +47,6 @@ async function coupons(up, limit = 100, offset = 0) {
 }
 async function issues(up, no, limit = 100, offset = 0) {
   return validRows(await up.getCouponJson(`/api/coupon-director/coupons/${no}/issues`, { shop_no: 1, limit, offset }), "issues");
-}
-async function issuesUpTo(up, no, max = 500) {
-  const rows = [];
-  while (rows.length < max) {
-    const next = await issues(up, no, 100, rows.length);
-    rows.push(...next);
-    if (next.length < 100) return { rows, complete: true };
-  }
-  return { rows, complete: false };
 }
 // Verified 2026-12-02 against the Cafe24 admin screen: issue_status "active" = 발급중 (coupon 6086921361800001302),
 // "stopped" = 발급중지 (coupon 6079376797000000874, is_stopped_issued_coupon = F). Only these exact values map;
@@ -170,18 +162,20 @@ export const COUPON_TOOLS = [
     input: strict({ couponNo }, ["couponNo"]),
     requiredScopes: READ, annotations: read,
     async run({ couponNo: no }, up, ctx) {
-      const batch = await issuesUpTo(up, no);
-      const testCoupon = testCoupons(ctx)?.has(no) ?? null;
-      const issued = batch.complete ? batch.rows.length : null;
-      const usedCount = batch.complete ? batch.rows.filter(used).length : null;
-      return result("get_coupon_performance", { couponNo: no, issued, used: usedCount, usageRate: issued ? usedCount / issued : null,
-        actualDiscountCost: null, couponOrderNetSales: null, contributionMargin: null, causalLift: null, testCoupon },
-        batch.complete ? "PARTIAL" : "UNAVAILABLE",
-        ["This is an issuance/use summary, NOT a complete financial performance report.",
-          "Financial metrics remain UNVERIFIED: the first true coupon order and refund allocation must be verified; COGS, VAT, consignment and PG inputs are missing.",
-          ...(batch.complete ? [] : ["Issue history exceeded 500 rows; issuance and usage totals are unavailable."]),
-          "Historical automatic signup coupons and test issues are not attributed to a marketing campaign without explicit metadata.",
-          ...(testCoupon ? ["TEST coupon (created under a test- campaign): exclude from marketing performance."] : [])]);
+      const tests = testCoupons(ctx);
+      const snapshot = await collectCouponLedger(
+        (path, params) => up.getCouponJson(`/api/coupon-director${path}`, params),
+        { couponNo: no, testCouponNos: tests }
+      );
+      const { campaigns, completeness, ...metrics } = summarizeCouponLedger(snapshot);
+      const testCoupon = tests?.has(no) ?? null;
+      return result("get_coupon_performance", { couponNo: no, ...metrics, testCoupon,
+        ledgerCompleteness: completeness, asOf: snapshot.as_of },
+        completeness === "COMPLETE" ? "PARTIAL" : "UNAVAILABLE",
+        ["Financial metrics remain UNVERIFIED pending the order and refund ledger and cost evidence.",
+          ...(completeness === "COMPLETE" ? [] : ["Full issuance history could not be reconciled; counts are unavailable."]),
+          ...(testCoupon === null ? ["TEST classification is unavailable for this coupon."] : []),
+          ...(testCoupon ? ["TEST coupon excluded from performance totals."] : [])]);
     }
   }
 ];
