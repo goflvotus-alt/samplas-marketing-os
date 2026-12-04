@@ -681,3 +681,48 @@ test("lost creation response blocks a new same-name coupon at preview, execute a
   assert.equal(s.fake.state.dispatched.length, 1);
   assert.equal((await s.flow.execute(await approved(s), ALL)).outcome, "VERIFIED", "older same-name administrator coupon remains eligible");
 });
+
+test("issue: re-verifies a saved HTTP 201 coupon-keyed count after the ledger catches up", async t => {
+  const couponNo = "6086947403800001310";
+  const issueNo = "6086947427401826960";
+  const response = { outcome: "submitted", httpStatus: 201, count: { [couponNo]: 1 } };
+  const s = setup(t, { coupon: activeCoupon({ coupon_no: couponNo }), onDispatch: async () => response });
+  const id = await approved(s, "issue", issueInput({ couponNo }));
+  assert.equal((await s.flow.execute(id, ALL)).items[0].status, "mismatch");
+  const reserved = () => s.flow.db.prepare("SELECT body, payload_hash FROM items WHERE action_id = ?").get(id);
+  const originalReservation = reserved();
+  const originalAudit = s.flow.auditLog(id);
+
+  s.fake.state.ledger[`${couponNo}:goflvotus`] = [issueNo];
+  const verified = await s.flow.verify(id, ALL);
+  assert.equal(verified.outcome, "VERIFIED");
+  const { verification, ...savedResponse } = verified.items[0].result;
+  assert.deepEqual(savedResponse, response);
+  assert.equal(verification.issueNo, issueNo);
+  assert.deepEqual(reserved(), originalReservation);
+  assert.deepEqual(s.flow.auditLog(id).slice(0, originalAudit.length), originalAudit);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("issue: only an exact single numeric count can verify a submitted response", async t => {
+  for (const [label, count, expected] of [
+    ["numeric one", 1, "verified"],
+    ["different coupon", { 123: 1 }, "mismatch"],
+    ["extra coupon", { [COUPON]: 1, 123: 1 }, "mismatch"],
+    ["multiple for target", { [COUPON]: 2 }, "mismatch"],
+    ["multiple numeric", 2, "mismatch"],
+    ["zero", { [COUPON]: 0 }, "mismatch"],
+    ["nested string", { [COUPON]: "1" }, "mismatch"],
+    ["string", "1", "mismatch"],
+    ["boolean", true, "mismatch"],
+    ["array", [1], "mismatch"],
+    ["null", null, "mismatch"],
+    ["missing", undefined, "mismatch"]
+  ]) {
+    const s = setup(t, { onDispatch: async (_item, state) => {
+      state.ledger[issueKey] = ["9001"];
+      return { outcome: "submitted", httpStatus: 201, count };
+    } });
+    assert.equal((await s.flow.execute(await approved(s), ALL)).items[0].status, expected, label);
+  }
+});

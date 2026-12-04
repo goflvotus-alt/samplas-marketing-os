@@ -249,7 +249,15 @@ export function verifyIssue(ledger, target, row, result) {
   if (!/^\d{1,40}$/.test(issueNos[0])) problems.push(issueNos[0] ? "ledger issue_no is not a Cafe24 issue number" : "ledger row has no issue_no");
   if (issue.coupon_no !== undefined && issue.coupon_no !== null && issue.coupon_no !== "" && String(issue.coupon_no) !== String(target.couponNo)) problems.push("ledger row is for another coupon");
   if (Number.isFinite(issuedAt) && issuedAt < Number(target.reservedAt ?? 0) - ISSUE_SKEW_MS) problems.push("issue is older than this request");
-  if (result?.count !== undefined && result?.count !== null && Number(result.count) !== 1) problems.push(`Cafe24 reported count ${result.count}`);
+  const count = result?.count;
+  const couponNo = String(target.couponNo);
+  const keyedCountMatches = count !== null && typeof count === "object" && !Array.isArray(count) &&
+    Object.keys(count).length === 1 && Object.hasOwn(count, couponNo) && count[couponNo] === 1;
+  // A lost response can still be resolved by the ledger. A submitted response must report exactly one issue.
+  const countRequired = row.status === "submitted" || result?.outcome === "submitted" || count != null;
+  if (countRequired && count !== 1 && !keyedCountMatches) {
+    problems.push("Cafe24 count does not confirm exactly one issue for the target coupon");
+  }
   const evidence = { issueNo: issueNos[0] || null, issuedDate: issue.issued_date ?? null };
   if (problems.length) return { next: "mismatch", evidence: { ...evidence, reason: problems.join("; ") } };
   if (issue.coupon_no === undefined || issue.coupon_no === null || issue.coupon_no === "") return { next: "uncertain", evidence: { ...evidence, reason: "ledger row has no coupon_no; cannot prove it is this coupon" } };
