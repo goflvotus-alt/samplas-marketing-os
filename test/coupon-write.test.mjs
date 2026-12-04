@@ -12,6 +12,9 @@ import { handleCouponApprovalRequest } from "../scripts/coupon-approval-page.mjs
 import { ADMIN_RESULT_NO_ISSUE } from "../scripts/coupon-write-flow.mjs";
 import { couponWriteApiVersion } from "../scripts/coupon-write-api.mjs";
 import { buildCreateRequest, diffFields } from "../scripts/coupon-write-spec.mjs";
+// How GET /coupons returns a created coupon (docs 2026-06-01): benefit values flat, available_site as "W,M".
+const cafe24Row = ({ discount_amount, discount_rate, available_site, ...rest }) => ({ ...rest, ...discount_amount, ...discount_rate,
+  ...(available_site ? { available_site: available_site.join(",") } : {}) });
 import { COUPON_WRITE_TOOLS } from "../scripts/mcp/coupon-write-tools.mjs";
 import { READ_TOOLS, runReadTool } from "../scripts/mcp/read-tools.mjs";
 import { handleRpcMessage, toolDescriptors, visibleToolsForScopes } from "../scripts/mcp/mcp-route.mjs";
@@ -54,7 +57,7 @@ function fakeCafe24({ coupon = activeCoupon(), members = { goflvotus: { member_i
       }
       if (item.method === "PUT") { state.coupon.issue_status = item.body.status === "pause" ? "stopped" : "active"; return { outcome: "submitted", httpStatus: 200 }; }
       const couponNo = String(state.nextNo++);
-      state.created.push({ coupon_no: couponNo, ...item.body.request });
+      state.created.push({ coupon_no: couponNo, ...cafe24Row(item.body.request) });
       return { outcome: "submitted", httpStatus: 201, couponNo };
     }
   };
@@ -293,27 +296,29 @@ test("restart: a fresh process cannot reuse a consumed approval, and the coupon-
 });
 
 test("create spec: validation, exact Cafe24 request, unsupported requests reported, before/after diff", () => {
-  const ok = buildCreateRequest({ name: "WINTER 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 },
+  const ok = buildCreateRequest({ name: "WINTER 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"], maxIssueCount: 10,
     availablePeriod: { type: "FIXED", begin: "2026-12-05T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000,
     products: { mode: "INCLUDE", ids: [12, 34] } }, { now: NOW });
   assert.deepEqual([ok.request.benefit_type, ok.request.send_sms_for_issue, ok.request.same_user_reissue], ["B", "F", "F"]);
   assert.ok(Object.keys(ok.request).every(k => CREATE_FIELDS.has(k)), "gateway allow-list covers every produced field");
-  const base = { name: "x", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 } };
+  const base = { name: "x", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB"], maxIssueCount: 1 };
   const bad = [{}, { name: "x" }, { ...base, benefit: { type: "RATE", percent: 0 } }, { ...base, benefit: { type: "RATE", percent: 95 } },
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-09T00:00+09:00" } },
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-01-01T00:00+09:00", end: "2026-01-31T00:00+09:00" } },
     { ...base, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 0 } }, { ...base, minPurchase: 1000 },
-    { ...base, products: { mode: "INCLUDE", ids: [] } }, { ...base, sms: true }];
+    { ...base, products: { mode: "INCLUDE", ids: [] } }, { ...base, sms: true },
+    { ...base, sites: undefined }, { ...base, sites: [] }, { ...base, sites: ["WEB", "WEB"] }, { ...base, sites: ["PC"] },
+    { ...base, maxIssueCount: undefined }, { ...base, maxIssueCount: 1000 }, { ...base, benefit: { type: "RATE", percent: 10, roundUnit: 10 } }];
   for (const spec of bad) assert.throws(() => buildCreateRequest(spec, { now: NOW }), undefined, JSON.stringify(spec));
   assert.equal(buildCreateRequest({ ...base, unsupported: { stackWithOtherDiscounts: true } }, { now: NOW }).unsupported[0].request, "stackWithOtherDiscounts");
   assert.deepEqual(diffFields({ coupon_name: "OLD", benefit_percentage: "10.00" }, { coupon_name: "NEW", benefit_percentage: 10 }),
     [{ field: "coupon_name", before: "OLD", after: "NEW" }]);
 });
 
-const spec = { name: "TEST 5000", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 } };
+const spec = { name: "TEST 5000", benefit: { type: "AMOUNT", amount: 5000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 7 }, sites: ["WEB", "MOBILE"], maxIssueCount: 5 };
 const create = (campaignId = "create-test", extra = {}) => ({ campaignId, spec, ...extra });
 test("create: verified only as a new coupon in the before/after list with matching conditions; never resent", async t => {
-  const s = setup(t, { others: [{ coupon_no: "500", ...buildCreateRequest(spec, { now: NOW }).request }] });
+  const s = setup(t, { others: [{ coupon_no: "500", ...cafe24Row(buildCreateRequest(spec, { now: NOW }).request) }] });
   const r = await s.flow.execute(await approved(s, "create", create("create-test", { replacesCouponNo: COUPON })), ALL);
   assert.deepEqual([r.outcome, r.items[0].result.verification.couponNo], ["VERIFIED", "777"], "the older same-name coupon 500 is not counted");
   assert.equal(s.fake.state.coupon.issue_status, "active", "creating a replacement never pauses the old coupon");
@@ -323,11 +328,11 @@ test("create: verified only as a new coupon in the before/after list with matchi
 });
 
 test("create: a lost response resolves only to one new matching coupon; several candidates stay uncertain; a pre-existing number is a mismatch", async t => {
-  const lost = setup(t, { onDispatch: async (item, state) => { state.created.push({ coupon_no: "778", ...item.body.request }); return { outcome: "uncertain" }; } });
+  const lost = setup(t, { onDispatch: async (item, state) => { state.created.push({ coupon_no: "778", ...cafe24Row(item.body.request) }); return { outcome: "uncertain" }; } });
   const r1 = await lost.flow.execute(await approved(lost, "create", create()), ALL);
   assert.deepEqual([r1.outcome, r1.items[0].result.verification.couponNo], ["VERIFIED", "778"]);
   const twin = setup(t, { onDispatch: async (item, state) => {
-    state.created.push({ coupon_no: "780", ...item.body.request }, { coupon_no: "781", ...item.body.request }); return { outcome: "uncertain" }; } });
+    state.created.push({ coupon_no: "780", ...cafe24Row(item.body.request) }, { coupon_no: "781", ...cafe24Row(item.body.request) }); return { outcome: "uncertain" }; } });
   const r2 = await twin.flow.execute(await approved(twin, "create", create()), ALL);
   assert.deepEqual([r2.outcome, r2.items[0].status, r2.items[0].result.verification.couponNos], ["UNVERIFIED", "uncertain", ["780", "781"]]);
   const none = setup(t, { onDispatch: async () => ({ outcome: "uncertain" }) });
@@ -335,7 +340,7 @@ test("create: a lost response resolves only to one new matching coupon; several 
   const old = setup(t, { onDispatch: async () => ({ outcome: "submitted", couponNo: COUPON }) });
   const r3 = await old.flow.execute(await approved(old, "create", create()), ALL);
   assert.deepEqual([r3.items[0].status, r3.items[0].result.verification.reason], ["mismatch", "returned coupon_no existed before the create"]);
-  const wrong = setup(t, { onDispatch: async (item, state) => { state.created.push({ coupon_no: "790", ...item.body.request, benefit_price: "3000" }); return { outcome: "submitted", couponNo: "790" }; } });
+  const wrong = setup(t, { onDispatch: async (item, state) => { state.created.push({ coupon_no: "790", ...cafe24Row(item.body.request), benefit_price: "3000" }); return { outcome: "submitted", couponNo: "790" }; } });
   assert.equal((await wrong.flow.execute(await approved(wrong, "create", create()), ALL)).items[0].status, "mismatch");
   const blind = setup(t);
   const id = await approved(blind, "create", create());
@@ -418,11 +423,12 @@ test("MCP: no approve tool; read-only permissions never list or call write tools
 });
 
 const fullSpec = { name: "FULL 10%", benefit: { type: "RATE", percent: 10, maxDiscount: 30000 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 14 },
-  minPurchase: 50000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxUsesPerOrder: 1 };
+  minPurchase: 50000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxUsesPerOrder: 1,
+  sites: ["WEB", "MOBILE", "APP"], maxIssueCount: 50 };
 // Creates the coupon with one field changed (or removed) in what Cafe24 would read back.
 const createWith = async (t, change) => {
   const s = setup(t, { onDispatch: async (item, state) => {
-    const row = { coupon_no: "800", ...item.body.request };
+    const row = { coupon_no: "800", ...cafe24Row(item.body.request) };
     change(row);
     state.created.push(row);
     return { outcome: "submitted", couponNo: "800" };
@@ -430,11 +436,13 @@ const createWith = async (t, change) => {
   return (await s.flow.execute(await approved(s, "create", { campaignId: "create-full", spec: fullSpec }), ALL)).items[0];
 };
 test("create verify compares every requested condition: products, categories, minimum, SMS, login alert, list order ignored", async t => {
-  const same = await createWith(t, row => { row.available_product_list = [34, 12]; row.available_category_list = [{ category_no: 5 }]; row.available_min_price = "50000.00"; });
+  const same = await createWith(t, row => { row.available_product_list = [34, 12]; row.available_category_list = [{ category_no: 5 }]; row.available_min_price = "50000.00";
+    row.available_site = "P,W,M"; });
   assert.equal(same.status, "verified", JSON.stringify(same.result.verification));
   for (const [field, value] of [["available_product_list", [12, 99]], ["available_category_list", [6]], ["available_product", "E"],
     ["available_min_price", "40000"], ["send_sms_for_issue", "T"], ["send_email_for_issue", "T"], ["use_notification_when_login", "T"],
-    ["issue_member_group_no", "3"], ["available_coupon_count_by_order", "2"], ["same_user_reissue", "T"], ["issue_limit", "F"], ["benefit_percentage_max_price", "50000"]]) {
+    ["issue_member_group_no", "3"], ["available_coupon_count_by_order", "2"], ["same_user_reissue", "T"], ["issue_limit", "F"], ["benefit_percentage_max_price", "50000"],
+    ["available_site", "W,M"], ["issue_max_count", "49"], ["benefit_percentage", "11"]]) {
     const item = await createWith(t, row => { row[field] = value; });
     assert.equal(item.status, "mismatch", `${field}: ${JSON.stringify(item.result.verification)}`);
     assert.ok(item.result.verification.diff.some(d => d.field === field), field);
@@ -442,7 +450,7 @@ test("create verify compares every requested condition: products, categories, mi
 });
 
 test("create verify: a requested field missing from the Cafe24 re-read is never VERIFIED", async t => {
-  for (const field of ["send_sms_for_issue", "use_notification_when_login", "available_product_list", "available_min_price"]) {
+  for (const field of ["send_sms_for_issue", "use_notification_when_login", "available_product_list", "available_min_price", "available_site", "benefit_percentage"]) {
     const item = await createWith(t, row => { delete row[field]; });
     assert.equal(item.status, "uncertain", field);
     assert.deepEqual(item.result.verification.missingFields, [field]);

@@ -18,6 +18,13 @@ const validRows = (body, key) => {
 // Cafe24 sends issued_count as a digit string (live check 2026-12-02); anything else stays null.
 const totalIssued = (coupon) => /^\d{1,15}$/.test(String(coupon.issued_count ?? "")) ? Number(coupon.issued_count) : null;
 const used = (i) => i.used_coupon === "T";
+const CHANNEL = { W: "WEB", M: "MOBILE", P: "APP" };
+const channelsOf = (site) => {
+  const codes = typeof site === "string" && site ? site.split(",") : null;
+  return codes && codes.every(code => CHANNEL[code]) ? codes.map(code => CHANNEL[code]) : null;
+};
+// Test coupons from the write store (STEP 08-E); null when this server has no write store.
+const testCoupons = (ctx) => { try { return ctx?.writeFlow?.()?.testCouponNos?.() ?? null; } catch { return null; } };
 const boolDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
 // A page that starts after offset 0 or fills the limit is never the whole history.
 const statusOf = (rows, limit, offset = 0) => rows.length >= limit || offset > 0 ? "PARTIAL" : "COMPLETE";
@@ -79,14 +86,17 @@ export const COUPON_TOOLS = [
     description: "List real Cafe24 coupons, issued counts and raw issuance-status fields (issueStatus, pause period, reservation). issuanceState is ACTIVE (issue_status active) or STOPPED (issue_status stopped); missing, unknown or conflicting values are UNVERIFIED. stopped is a raw flag, not the admin issuance state. A coupon is NOT necessarily a stored marketing campaign. Signup automatic coupons are distinguished; test coupons must not be counted in marketing performance.",
     input: strict({ limit: integer(1, 100, 100), offset: integer(0, 8000, 0) }),
     requiredScopes: READ, annotations: read,
-    async run({ limit, offset }, up) {
+    async run({ limit, offset }, up, ctx) {
       const rows = await coupons(up, limit, offset);
+      const tests = testCoupons(ctx);
       return result("list_coupon_campaigns", { coupons: rows.map(c => ({
         couponNo: String(c.coupon_no),
         name: c.coupon_name ?? null, issuedCount: totalIssued(c),
         issueType: c.issue_type ?? null, issueSubtype: c.issue_sub_type ?? null,
-        classification: c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
+        classification: tests?.has(String(c.coupon_no)) ? "TEST" : c.issue_type === "A" && c.issue_sub_type === "J" ? "AUTOMATIC_SIGNUP" : "UNCLASSIFIED",
         deleted: c.deleted ?? null,
+        // Raw Cafe24 available_site ("W,M,P") and the channels it names; null when Cafe24 does not send it.
+        availableSite: rawOrNull(c.available_site), availableChannels: channelsOf(c.available_site),
         // Kept for compatibility: raw is_stopped_issued_coupon, NOT the admin issuance state.
         stopped: c.is_stopped_issued_coupon ?? null,
         issueStatus: rawOrNull(c.issue_status),
@@ -96,6 +106,7 @@ export const COUPON_TOOLS = [
         createdAt: c.created_date ?? null
       })), pageCount: rows.length }, statusOf(rows, limit, offset),
       [...notesFor(rows, limit, offset), "Marketing campaign attribution and test exclusion require explicit campaign metadata; not inferred from coupon name.",
+        tests ? "classification TEST = created by the approved write flow under a test- campaign: exclude it from marketing performance." : "Test coupons cannot be identified on this server (no write store); none is marked TEST.",
         "Issuance state is issuanceState only (ACTIVE / STOPPED / UNVERIFIED). UNVERIFIED means the state is not known: never read stopped = F as actively issuing. stopped is the raw is_stopped_issued_coupon flag, not the admin issuance state."]);
     }
   },
@@ -158,17 +169,19 @@ export const COUPON_TOOLS = [
     description: "Aggregate issue/use counts only when all issue pages are available. Actual cost, net sales, contribution margin and causal lift remain UNVERIFIED until validated coupon-using orders and cost inputs exist.",
     input: strict({ couponNo }, ["couponNo"]),
     requiredScopes: READ, annotations: read,
-    async run({ couponNo: no }, up) {
+    async run({ couponNo: no }, up, ctx) {
       const batch = await issuesUpTo(up, no);
+      const testCoupon = testCoupons(ctx)?.has(no) ?? null;
       const issued = batch.complete ? batch.rows.length : null;
       const usedCount = batch.complete ? batch.rows.filter(used).length : null;
       return result("get_coupon_performance", { couponNo: no, issued, used: usedCount, usageRate: issued ? usedCount / issued : null,
-        actualDiscountCost: null, couponOrderNetSales: null, contributionMargin: null, causalLift: null },
+        actualDiscountCost: null, couponOrderNetSales: null, contributionMargin: null, causalLift: null, testCoupon },
         batch.complete ? "PARTIAL" : "UNAVAILABLE",
         ["This is an issuance/use summary, NOT a complete financial performance report.",
           "Financial metrics remain UNVERIFIED: the first true coupon order and refund allocation must be verified; COGS, VAT, consignment and PG inputs are missing.",
           ...(batch.complete ? [] : ["Issue history exceeded 500 rows; issuance and usage totals are unavailable."]),
-          "Historical automatic signup coupons and test issues are not attributed to a marketing campaign without explicit metadata."]);
+          "Historical automatic signup coupons and test issues are not attributed to a marketing campaign without explicit metadata.",
+          ...(testCoupon ? ["TEST coupon (created under a test- campaign): exclude from marketing performance."] : [])]);
     }
   }
 ];

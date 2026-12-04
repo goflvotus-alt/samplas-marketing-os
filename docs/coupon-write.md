@@ -371,6 +371,98 @@ Now:
 
   The first approved live create checks these; verification fails safe (uncertain or mismatch).
 
+### STEP 08-E: live HTTP 422 on create (2026-12-03)
+
+**What happened.**
+- The first approved live create (action `aa46bcc9-cb09-4c6b-b469-5fb89cf323b3`, production `f446350`) got HTTP 422:
+  `[Available Site] is a required field. (parameter.available_site)`
+- A Cafe24 re-read showed no new coupon, and both existing coupons were unchanged.
+
+**Cause.**
+- STEP 08-A compared only the field names on the docs page.
+- Each docs page also carries its full OpenAPI schema (in the page's JS chunk). That schema has:
+  - required fields
+  - field types
+  - minimum and maximum values
+  - nested objects
+- Read in full on 2026-12-03, the `POST /coupons` schema shows:
+  - **Required:** `coupon_name`, `benefit_type`, `issue_type`, `available_period_type`, `available_site`, `available_coupon_count_by_order`.
+  - **Conditionally required:**
+    - `available_begin_datetime`/`available_end_datetime` when the period type is `F`
+    - `available_day_from_issued` when it is `R`
+    - `same_user_reissue` when `issue_limit` is `T`
+    - `issue_reserved_date` when `issue_reserved` is `T` (not sent)
+  - **`available_site`:** an array of `W` (PC web), `M` (mobile web) and `P` (brand app). Request example: `["W","M","P"]`.
+    - `GET /coupons` returns it as a string, `"W,M,P"`.
+    - We cannot read it from the existing live coupons yet: the read gateway's projection did not include `available_site` before this change. After deploy, `list_coupon_campaigns` and the coupon re-read include it.
+  - **Benefit values are nested.** This is a second error that the next call would have hit:
+    - `discount_amount: { benefit_price }`
+    - `discount_rate: { benefit_percentage, benefit_percentage_max_price, benefit_percentage_round_unit }`
+    - The flat `benefit_price` we sent is not in the request schema. `GET /coupons` returns these values flat.
+  - **Ranges:**
+    - `issue_max_count` 1-999 (we allowed up to 1,000,000)
+    - `available_coupon_count_by_order` 1-999
+    - `available_day_from_issued` 1-999
+    - `benefit_percentage` 1-99
+    - `available_min_price` and `benefit_price` 0.01-999,999,999
+  - **`benefit_percentage_round_unit`:** no value list (request: number; GET example `"0.1"`). It is no longer offered.
+  - **`POST /coupons/{no}/issues`:**
+    - `issued_member_scope` is required.
+    - The schema types `member_id` as an array, but the page's example sends a string. We keep the string form; it is UNVERIFIED until the first live issue.
+    - The response `count` is an object keyed by coupon number.
+  - **`PUT /coupons/{no}`:** `status` pause/restart, unchanged.
+  - **`member_id` (review follow-up):** only the issue page's schema types it as an array. Its own request example sends a string, and `GET /coupons/{no}/issues` (schema and examples) uses a string.
+    - The gateway sends exactly one member as a string.
+    - If Cafe24 refuses the form, the 422 is a definite refusal: the item stays `failed` and held, and is never resent.
+    - Success counts only when the member's issue ledger re-read shows exactly one issue.
+    - Which form Cafe24 accepts stays UNVERIFIED until the first live issue. If it needs an array, change the gateway to `[member_id]` and release the failed hold by the 24-hour procedure.
+
+**Fix.**
+- **MCP `preview_coupon_create` spec:**
+  - `sites` (required): 1-3 of `WEB`, `MOBILE`, `APP`.
+  - `maxIssueCount` (required, 1-999): `issue_limit=T` is always sent, so its count is always sent too.
+  - `roundUnit` removed.
+- **Create request:** `available_site`, nested `discount_amount`/`discount_rate`, and datetimes with seconds.
+- **Gateway:** refuses with 400, before the reservation is claimed or Cafe24 is called, a create body that:
+  - lacks a required or conditionally required field
+  - has an invalid `available_site`
+  - uses flat benefit fields
+- **Approval page:** new row "사용 가능 채널" (PC 웹 / 모바일 웹 / 브랜드앱).
+- **Issue condition hash:** `available_site` is now part of it. A channel change after approval (added, removed, or no longer sent) blocks the issue with "changed after approval", and nothing is sent.
+- **`list_coupon_campaigns`:** returns `availableSite` (raw, e.g. `"W,M"`) and `availableChannels` (`["WEB","MOBILE"]`). Both are `null` when Cafe24 does not send the field. `availableChannels` is also `null` when the field holds an unknown code.
+- **Re-read verification:**
+  - compares `available_site` (`["W","M"]` equals `"M,W"`)
+  - compares the benefit values from the nested request against the flat GET fields
+  - a missing `available_site` in the re-read stays uncertain
+- **Tests** (`test/coupon-step08a.test.mjs`):
+  - The fake Cafe24 now validates every create and issue against the documented schema. That covers required and conditional fields, types, enums, ranges and nested objects, and an undocumented field gets a 422.
+  - The production request shape fails it with Cafe24's own message.
+  - Every spec variant the MCP schema allows passes it.
+
+**Still UNVERIFIED** (needs the next approved live call):
+- whether Cafe24 rejects or ignores undocumented fields
+- `member_id` string vs array
+- the create response shape
+
+**The failed action's hold.**
+- The failed item stays `failed`: a hold on that exact request (`create:<hash of the request>`).
+- That request is never resent, under any campaign.
+- The corrected request has a different hash, so this hold does not block it. The hold does not need to be cleared before the corrected create.
+- To close the record anyway, use the existing procedure:
+  1. Wait 24 hours from the failure.
+  2. Run `preview_coupon_release` for the action. It is approvable only when the coupon list has no coupon with that name.
+  3. The approver checks the Cafe24 admin, records the evidence, and approves with a passkey.
+  4. Run `execute_coupon_action`. It renames the hold to `released:*` and sends nothing.
+- No ledger delete, forced release or duplicate-check bypass is involved.
+
+**Test coupons in marketing reports.**
+- Preview test coupons under a campaign ID that starts with `test-` (or `test_`).
+- The campaign ID is explicit metadata: it is stored with the action and shown on the approval page.
+- `list_coupon_campaigns` marks every coupon created by an approved write under such a campaign as `classification: "TEST"`.
+- `get_coupon_performance` returns `testCoupon: true` and the note "exclude from marketing performance".
+- Names are never used to guess. A server without the write store marks nothing as TEST.
+- Sales reports are not affected unless an order uses the test coupon. Order amounts already carry `coupon_discount_price`.
+
 ## 8. STEP 06 remaining live checks (07-B TASK E; read only)
 
 1. **Order history over 90 days.**

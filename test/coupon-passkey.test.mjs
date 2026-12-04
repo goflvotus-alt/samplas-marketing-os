@@ -69,7 +69,7 @@ function authenticator({ rpId = HOST, uv = true, counter = 0, alg = -7 } = {}) {
 
 function fakeCafe24({ coupon = {}, members = { goflvotus: { member_id: "goflvotus", use_blacklist: "F", group_no: "1" } }, clock }) {
   const state = { coupon: { coupon_no: COUPON, coupon_name: "VIP 10%", issue_type: "M", issue_sub_type: "M", issue_status: "active", deleted: "F",
-    benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", issue_member_group_no: null, ...coupon },
+    benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", issue_member_group_no: null, available_site: "W,M", ...coupon },
     ledger: {}, dispatched: [], created: [], ledgerOverride: null };
   return { state, adapter: {
     async readCoupon(no) { return String(no) === COUPON ? state.coupon : state.created.find(c => String(c.coupon_no) === String(no)) ?? null; },
@@ -220,7 +220,7 @@ test("privacy: the action URL alone shows no terms or member IDs; terms appear o
   const signed = mac.get(attr(gate.body, "data-challenge"));
   const ok = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", form: { step: "view", ...signed } });
   assert.equal(ok.status, 200);
-  for (const label of ["쿠폰 이름", "VIP 10%", "정률 10%", "회원등급 제한", "발급일부터 30일", "goflvotus", "1건", "패스키로 승인"]) assert.ok(ok.body.includes(label), label);
+  for (const label of ["쿠폰 이름", "VIP 10%", "정률 10%", "회원등급 제한", "발급일부터 30일", "사용 가능 채널", "PC 웹, 모바일 웹", "goflvotus", "1건", "패스키로 승인"]) assert.ok(ok.body.includes(label), label);
   const replay = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", form: { step: "view", ...signed } });
   assert.deepEqual([replay.status, s.logs.at(-1).result], [403, "CHALLENGE_MISMATCH"], "view check is one use");
   const q = await s.flow.preview("issue", issueInput(["kimtest"]), ALL);
@@ -341,16 +341,16 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
   const tool = COUPON_WRITE_TOOLS.find(x => x.name === "preview_coupon_create");
   const spec = tool.input.properties.spec;
   assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "maxIssueCount", "maxUsesPerOrder",
-    "memberGradeNo", "minPurchase", "name", "products", "scope", "unsupported"]);
-  assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod"]]);
-  const full = { name: "WINTER 15%", benefit: { type: "RATE", percent: 15, maxDiscount: 30000, roundUnit: 100 },
+    "memberGradeNo", "minPurchase", "name", "products", "scope", "sites", "unsupported"]);
+  assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod", "sites", "maxIssueCount"]]);
+  const full = { name: "WINTER 15%", benefit: { type: "RATE", percent: 15, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000, scope: "PRODUCT",
     products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2, maxIssueCount: 100,
     allowSameMemberReissue: false, maxUsesPerOrder: 1, unsupported: { stackWithOtherDiscounts: true } };
   const out = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: full }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(out.ok, true, JSON.stringify(out));
   const request = out.data.terms.request;
-  assert.deepEqual([request.coupon_name, request.benefit_percentage, request.benefit_percentage_max_price, request.available_period_type,
+  assert.deepEqual([request.coupon_name, request.discount_rate.benefit_percentage, request.discount_rate.benefit_percentage_max_price, request.available_period_type,
     request.available_begin_datetime, request.available_end_datetime, request.available_min_price, request.available_scope, request.available_product,
     request.available_product_list, request.available_category, request.issue_member_group_no, request.issue_max_count, request.same_user_reissue,
     request.available_coupon_count_by_order, request.send_sms_for_issue],

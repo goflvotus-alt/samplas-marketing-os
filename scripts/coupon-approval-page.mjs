@@ -70,6 +70,7 @@ const hidden = names => names.map(n => `<input type="hidden" name="${n}">`).join
 const KIND_LABEL = { issue: "쿠폰 발급", status: "쿠폰 발급 상태 변경", create: "쿠폰 생성", release: "보류 해제 (복구)" };
 const YN = { T: "예", F: "아니오" };
 const MODE = { U: "전체", I: "지정 포함", E: "지정 제외" };
+const SITE = { W: "PC 웹", M: "모바일 웹", P: "브랜드앱" };
 const show = value => value === null || value === undefined || value === "" ? "확인 불가 (Cafe24 응답에 없음)" : String(value);
 function couponRows(c) {
   if (!c) return [["쿠폰", "확인 불가"]];
@@ -82,6 +83,7 @@ function couponRows(c) {
     ["쿠폰 이름", show(c.name)], ["쿠폰 번호", c.couponNo ? String(c.couponNo) : "생성 후 부여"], ["할인", benefit],
     ["최대 할인금액", b.type === "B" ? show(b.maxDiscount) : "해당 없음"], ["절사 단위", b.type === "B" ? show(b.roundUnit) : "해당 없음"],
     ["최소 구매금액", c.minPurchase.priceType === "U" ? "제한 없음" : `${show(c.minPurchase.minPrice)}원 (기준 ${show(c.minPurchase.priceType)})`],
+    ["사용 가능 채널", c.sites ? String(c.sites).split(",").map(x => SITE[x] ?? x).join(", ") : show(c.sites)],
     ["적용 범위", c.scope === "O" ? "주문서 쿠폰" : c.scope === "P" ? "상품 쿠폰" : show(c.scope)],
     ["적용 상품", list(c.products, "상품번호")], ["적용 카테고리", list(c.categories, "카테고리번호")],
     ["회원등급 제한", c.memberGrade.no ? `${c.memberGrade.no}${c.memberGrade.name ? ` (${c.memberGrade.name})` : ""}` : "없음"],

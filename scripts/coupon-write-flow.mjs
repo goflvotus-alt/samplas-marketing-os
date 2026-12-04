@@ -13,7 +13,7 @@ import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
-import { buildCreateRequest, diffFields, SpecError, verifyFields } from "./coupon-write-spec.mjs";
+import { buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
 import { credentialIsActive, ensurePasskeyTables } from "./coupon-passkey.mjs";
 
 export const TTL_MS = 10 * 60 * 1000;
@@ -39,17 +39,22 @@ const refuse = (code, message) => { throw new FlowError(code, message); };
 // Issue-relevant coupon settings. Any change between preview and execute changes the request hash and blocks execution.
 const CONDITION_FIELDS = ["coupon_no", "issue_type", "issue_sub_type", "deleted", "issue_status", "pause_begin_datetime", "pause_end_datetime",
   "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price", "available_period_type",
-  "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count", "issue_max_count_by_user"];
+  "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "issue_max_count", "issue_max_count_by_user",
+  // STEP 08-E: the usable channels shown on the approval page; a change after approval blocks the issue.
+  "available_site"];
 const conditionHash = coupon => sha(CONDITION_FIELDS.map(f => [f, coupon?.[f] ?? null]));
 
 // The conditions the operator sees on the approval page, from a Cafe24 coupon row or a create request (same field names).
 // They are part of the approved request hash, so what is shown is what executes.
 export function couponTermsOf(c) {
   if (!c) return null;
+  c = flatCreate(c);
   const v = f => c[f] ?? null;
   return { couponNo: v("coupon_no"), name: v("coupon_name"),
     benefit: { type: v("benefit_type"), amount: v("benefit_price"), percent: v("benefit_percentage"), maxDiscount: v("benefit_percentage_max_price"), roundUnit: v("benefit_percentage_round_unit") },
     minPurchase: { priceType: v("available_price_type"), orderPriceType: v("available_order_price_type"), minPrice: v("available_min_price") },
+    // Request: ["W","M"]; GET /coupons: "W,M".
+    sites: Array.isArray(c.available_site) ? c.available_site.join(",") : v("available_site"),
     scope: v("available_scope"),
     products: { mode: v("available_product"), ids: v("available_product_list") },
     categories: { mode: v("available_category"), ids: v("available_category_list") },
@@ -115,6 +120,17 @@ function transaction(db, action) {
 
 // Whether the action's operator approval may still be used for a Cafe24 call (STEP 07-G): within its 10-minute expiry
 // and made with a passkey that is still enrolled. Returns null or the reason. Release actions never dispatch.
+// STEP 08-E: coupons created by this flow under a test campaign (campaignId starting "test-" or "test_"). The campaign is
+// explicit metadata chosen at preview and shown on the approval page; coupon names are never used to guess.
+export const TEST_CAMPAIGN = /^test[-_]/i;
+export function testCouponNos(db) {
+  const rows = db.prepare("SELECT a.campaign, i.result FROM items i JOIN actions a ON a.id = i.action_id WHERE a.kind = 'create'").all();
+  return new Set(rows.filter(r => TEST_CAMPAIGN.test(r.campaign)).map(r => {
+    const result = JSON.parse(r.result ?? "null");
+    return result?.verification?.couponNo ?? result?.couponNo ?? null;
+  }).filter(Boolean).map(String));
+}
+
 export function approvalUsable(db, actionId, now = Date.now()) {
   const a = db.prepare("SELECT approval_expires, approval_credential FROM actions WHERE id = ?").get(String(actionId));
   if (!a) return "action not found";
@@ -578,6 +594,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
 
   return {
     preview, execute, verify, db,
+    testCouponNos: () => testCouponNos(db),
     auditLog: actionId => db.prepare("SELECT time, actor, event, detail FROM audit WHERE action_id = ? ORDER BY seq").all(String(actionId))
       .map(r => ({ ...r, detail: JSON.parse(r.detail) })),
     close: () => { if (db.isOpen) db.close(); }

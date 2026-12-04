@@ -14,10 +14,11 @@ export const COUPON_WRITE_PREFIX = "/api/coupon-writer/";
 // serve (2026-12-03). Coupon writes send that version; COUPON_WRITE_API_VERSION overrides it. Live support UNVERIFIED.
 export const COUPON_WRITE_API_VERSION_DEFAULT = "2026-06-01";
 export const couponWriteApiVersion = env => /^\d{4}-\d{2}-\d{2}$/.test(String(env?.COUPON_WRITE_API_VERSION || "")) ? env.COUPON_WRITE_API_VERSION : COUPON_WRITE_API_VERSION_DEFAULT;
+export const CREATE_REQUIRED = ["coupon_name", "benefit_type", "issue_type", "available_period_type", "available_site", "available_coupon_count_by_order"];
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
 const MAX_BODY = 32 * 1024;
 export const CREATE_FIELDS = new Set(["issue_type", "issue_sub_type", "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login",
-  "coupon_name", "benefit_type", "benefit_price", "benefit_percentage", "benefit_percentage_max_price", "benefit_percentage_round_unit",
+  "coupon_name", "benefit_type", "discount_amount", "discount_rate", "available_site",
   "available_period_type", "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "available_price_type",
   "available_order_price_type", "available_min_price", "available_scope", "available_product", "available_product_list",
   "available_category", "available_category_list", "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count",
@@ -48,6 +49,15 @@ function route(method, rest, body) {
     const r = body.request;
     if (!r || typeof r !== "object" || Object.keys(r).some(k => !CREATE_FIELDS.has(k))) return null;
     if (r.issue_type !== "M" || r.issue_sub_type !== "M" || r.send_sms_for_issue !== "F" || r.send_email_for_issue !== "F" || r.use_notification_when_login !== "F") return null;
+    // Documented required fields and shapes (docs 2026-06-01 schema, STEP 08-E): refused here, before any Cafe24 call.
+    if (CREATE_REQUIRED.some(k => r[k] === undefined || r[k] === null || r[k] === "")) return null;
+    if (!Array.isArray(r.available_site) || !r.available_site.length || r.available_site.some(x => !["W", "M", "P"].includes(x))) return null;
+    if (r.available_period_type === "F" && !(r.available_begin_datetime && r.available_end_datetime)) return null;
+    if (r.available_period_type === "R" && !r.available_day_from_issued) return null;
+    if (r.issue_limit === "T" && !r.same_user_reissue) return null;
+    if (r.benefit_type === "A" ? !exactKeys(r.discount_amount, ["benefit_price"]) || r.discount_rate !== undefined
+      : r.benefit_type === "B" ? !r.discount_rate?.benefit_percentage || r.discount_amount !== undefined
+        || Object.keys(r.discount_rate).some(k => !["benefit_percentage", "benefit_percentage_max_price"].includes(k)) : true) return null;
     return { cafe24Method: "POST", cafe24Path: "/coupons", cafe24Body: { shop_no: 1, request: r } };
   }
   if (method === "POST" && (m = /^coupons\/(\d{1,30})\/issues$/.exec(rest))) {
