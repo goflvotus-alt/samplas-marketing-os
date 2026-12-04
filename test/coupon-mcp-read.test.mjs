@@ -160,3 +160,17 @@ test("list_coupon_campaigns notes tell the client not to read stopped as the iss
   const value = await runReadTool("list_coupon_campaigns", {}, fake);
   assert.ok(value.meta.notes.some(note => /never read stopped = F as actively issuing/.test(note)));
 });
+
+test("D/M download records are included in existing coupon usage and performance totals", async () => {
+  const download = { async getCouponJson(path) {
+    if (path.endsWith("/coupons")) return { ok: true, coupons: [{ coupon_no: "123", coupon_name: "Download", issue_type: "D",
+      issue_sub_type: "M", show_product_detail: "T", issued_count: "2" }] };
+    return fake.getCouponJson(path);
+  } };
+  const list = await runReadTool("list_coupon_campaigns", {}, download);
+  const perf = await runReadTool("get_coupon_performance", { couponNo: "123" }, download);
+  assert.equal(list.data.coupons[0].issuedCount, 2);
+  assert.equal(perf.data.issued, 2);
+  assert.equal(perf.data.used, 1);
+  assert.equal(perf.data.actualDiscountCost, null);
+});

@@ -7,11 +7,12 @@
 // body. claimDispatch moves it reserved -> dispatching once, so a replay or a parallel request never reaches Cafe24.
 // Cafe24 is called once, without retry. A timeout or 5xx is "uncertain": the caller must verify, never resend.
 import { isAuthorizedCouponRead } from "./coupon-read-api.mjs";
+import { DOWNLOAD_CREATE_FIELDS, isDownloadMemberCoupon, isManualMemberCoupon, validDownloadControls } from "./coupon-write-spec.mjs";
 import { payloadHash } from "./coupon-write-flow.mjs";
 
 export const COUPON_WRITE_PREFIX = "/api/coupon-writer/";
-// Cafe24 versions requests by date header. The write fields come from docs 2026-06-01, the only version the public docs
-// serve (2026-12-03). Coupon writes send that version; COUPON_WRITE_API_VERSION overrides it. Live support UNVERIFIED.
+// Cafe24 versions requests by date header. The write fields follow the 2026-06-01 schema.
+// COUPON_WRITE_API_VERSION overrides this default. D/M live behavior is unverified.
 export const COUPON_WRITE_API_VERSION_DEFAULT = "2026-06-01";
 export const couponWriteApiVersion = env => /^\d{4}-\d{2}-\d{2}$/.test(String(env?.COUPON_WRITE_API_VERSION || "")) ? env.COUPON_WRITE_API_VERSION : COUPON_WRITE_API_VERSION_DEFAULT;
 export const CREATE_REQUIRED = ["coupon_name", "benefit_type", "issue_type", "available_period_type", "available_site", "available_coupon_count_by_order"];
@@ -22,7 +23,7 @@ export const CREATE_FIELDS = new Set(["issue_type", "issue_sub_type", "send_sms_
   "available_period_type", "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "available_price_type",
   "available_order_price_type", "available_min_price", "available_scope", "available_product", "available_product_list",
   "available_category", "available_category_list", "issue_member_group_no",
-  "available_coupon_count_by_order"]);
+  "available_coupon_count_by_order", ...DOWNLOAD_CREATE_FIELDS]);
 
 function send(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -48,7 +49,16 @@ function route(method, rest, body) {
     // Only fields buildCreateRequest can produce, with the forced safety values.
     const r = body.request;
     if (!r || typeof r !== "object" || Object.keys(r).some(k => !CREATE_FIELDS.has(k))) return null;
-    if (r.issue_type !== "M" || r.issue_sub_type !== "M" || r.send_sms_for_issue !== "F" || r.send_email_for_issue !== "F" || r.use_notification_when_login !== "F") return null;
+    if (r.send_sms_for_issue !== "F" || r.send_email_for_issue !== "F" || r.use_notification_when_login !== "F") return null;
+    if (isDownloadMemberCoupon(r)) {
+      if (!validDownloadControls(r)) return null;
+      if (r.issue_member_group_no !== undefined && (!Number.isInteger(r.issue_member_group_no) || r.issue_member_group_no < 1)) return null;
+      for (const [mode, list] of [[r.available_product, r.available_product_list], [r.available_category, r.available_category_list]]) {
+        if (mode === "U" && list === undefined) continue;
+        if (!["I", "E"].includes(mode) || !Array.isArray(list) || !list.length || list.length > 100 ||
+          list.some(id => typeof id !== "string" || !/^[1-9]\d{0,9}$/.test(id)) || new Set(list).size !== list.length) return null;
+      }
+    } else if (!isManualMemberCoupon(r) || DOWNLOAD_CREATE_FIELDS.some(field => Object.hasOwn(r, field))) return null;
     // Documented required fields and shapes (docs 2026-06-01 schema, STEP 08-E): refused here, before any Cafe24 call.
     if (CREATE_REQUIRED.some(k => r[k] === undefined || r[k] === null || r[k] === "")) return null;
     if (!Array.isArray(r.available_site) || !r.available_site.length || r.available_site.some(x => !["W", "M", "P"].includes(x))) return null;
@@ -73,7 +83,7 @@ function route(method, rest, body) {
 }
 
 // cafe24Write(method, path, body) -> { status, body }; throws { uncertain: true } on network error or timeout.
-export async function handleCouponWriteRequest(req, res, url, { credential, otherCredentials, enabled, claim, cafe24Write }) {
+export async function handleCouponWriteRequest(req, res, url, { credential, otherCredentials, enabled, downloadWritesEnabled = false, claim, cafe24Write }) {
   if (!isAuthorizedCouponRead(req, credential, otherCredentials)) return send(res, 401, { ok: false, error: "Unauthorized" });
   if (enabled !== true) return send(res, 503, { ok: false, outcome: "rejected", error: "Coupon writes are disabled (COUPON_WRITES is not on)" });
   if (!["POST", "PUT"].includes(req.method)) return send(res, 405, { ok: false, error: "Method not allowed" });
@@ -83,7 +93,10 @@ export async function handleCouponWriteRequest(req, res, url, { credential, othe
   const rest = url.pathname.slice(COUPON_WRITE_PREFIX.length);
   const target = body && route(req.method, rest, body);
   if (!target) return send(res, 400, { ok: false, outcome: "rejected", error: "Invalid write request" });
-  if (!key || !claim(key, payloadHash(req.method, url.pathname, body))) {
+  if (rest === "coupons" && isDownloadMemberCoupon(body.request) && downloadWritesEnabled !== true) {
+    return send(res, 503, { ok: false, outcome: "rejected", error: "D/M writes are disabled (COUPON_DOWNLOAD_WRITES is not on)" });
+  }
+  if (!key || !claim(key, payloadHash(req.method, url.pathname, body), downloadWritesEnabled)) {
     return send(res, 409, { ok: false, outcome: "rejected", error: "No matching reservation, or it was already dispatched" });
   }
   let result;

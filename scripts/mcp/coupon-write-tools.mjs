@@ -32,7 +32,9 @@ const flowOf = ctx => {
   return flow;
 };
 const previewResult = (tool, out) => envelope(tool, out, { source, completeness: "COMPLETE",
-  notes: [NOT_DONE, ...(out.kind === "create" ? ["M/M create does not configure or guarantee a total issuance limit."] : []), out.approvable
+  notes: [NOT_DONE, ...(out.kind === "create" ? [out.terms?.coupon?.download
+    ? "D/M may be available to eligible customers immediately after creation. Product-detail visibility does not control other download paths."
+    : "M/M create does not configure or guarantee a total issuance limit."] : []), out.approvable
     ? "Show this preview to the user. A personal coupon approver must open approvalPath on the SAMPLAS server and approve it there; you cannot approve it. After the approver says it is approved, call execute_coupon_action with the actionId within 10 minutes."
     : "Blocked: fix the reasons and preview again. No approval is possible for this preview."] });
 const reportResult = (tool, out) => envelope(tool, out, { source, completeness: out.outcome === "VERIFIED" ? "COMPLETE" : "PARTIAL",
@@ -49,8 +51,11 @@ const idRule = (label) => ({ type: "object", additionalProperties: false, requir
   mode: { type: "string", enum: ["ALL", "INCLUDE", "EXCLUDE"] },
   ids: { type: "array", minItems: 1, maxItems: 100, items: { type: "integer", minimum: 1, maximum: 9_999_999_999 }, description: `INCLUDE/EXCLUDE only: Cafe24 ${label} numbers` } } });
 const createSpec = { type: "object", additionalProperties: false, required: ["name", "benefit", "availablePeriod", "sites"],
-  description: "Complete new-coupon spec. Manual target issue only; SMS, e-mail and login alerts are always off.",
+  description: "Complete new-coupon spec. M/M manual target (default) or D/M member download; SMS, e-mail and login alerts are always off.",
   properties: {
+    issuanceType: { type: "string", enum: ["MANUAL", "DOWNLOAD"], description: "MANUAL = M/M default; DOWNLOAD = D/M customer self-download" },
+    showProductDetail: { type: "boolean", description: "Required for D/M. Controls product-detail display only." },
+    maxIssueCountByUser: { type: "integer", minimum: 1, maximum: 999, description: "D/M only. Required when same-member reissue is enabled and must not exceed the total." },
     name: { type: "string", minLength: 1, maxLength: 50, description: "Coupon name shown to members" },
     benefit,
     sites: { type: "array", minItems: 1, maxItems: 3, uniqueItems: true, items: { type: "string", enum: ["WEB", "MOBILE", "APP"] },
@@ -66,8 +71,8 @@ const createSpec = { type: "object", additionalProperties: false, required: ["na
     products: idRule("product"),
     categories: idRule("category"),
     memberGradeNo: { type: "integer", minimum: 1, maximum: 999_999, description: "Limit to one member grade (Cafe24 group_no)" },
-    maxIssueCount: { type: "integer", description: "Deprecated. A total issuance limit is not supported for M/M coupons; omit this field." },
-    allowSameMemberReissue: { type: "boolean", enum: [false], description: "Duplicate member issuance is blocked; omit or set false" },
+    maxIssueCount: { type: "integer", minimum: 1, maximum: 999, description: "Required total issuance limit for D/M. M/M does not support a total issuance limit; omit for M/M." },
+    allowSameMemberReissue: { type: "boolean", description: "Explicit choice required for D/M. Omit or set false for M/M." },
     maxUsesPerOrder: { type: "integer", minimum: 1, maximum: 10, description: "Coupons usable per order (default 1)" },
     unsupported: { type: "object", additionalProperties: false, description: "Requests Cafe24 cannot do; reported in the preview, never sent",
       properties: { stackWithOtherDiscounts: { type: "boolean" }, issuePeriod: { type: "boolean" } } } } };
@@ -75,7 +80,7 @@ const createSpec = { type: "object", additionalProperties: false, required: ["na
 export const COUPON_WRITE_TOOLS = [
   {
     name: "preview_coupon_create", title: "Preview a new Cafe24 coupon",
-    description: "Validate a new manual-target coupon (name, AMOUNT or RATE benefit, max discount, period, minimum purchase, products/categories, grade, uses per order) and show the exact Cafe24 request. A total issuance limit is not supported for M/M coupons. With replacesCouponNo, shows the before/after difference (Cafe24 cannot edit coupon conditions; the old coupon must be paused separately). Writes nothing.",
+    description: "Validate a new M/M manual-target or D/M customer-download coupon (name, AMOUNT or RATE benefit, max discount, period, minimum purchase, products/categories, grade, uses per order) and show the exact Cafe24 request. A total issuance limit is not supported for M/M coupons. With replacesCouponNo, shows the before/after difference (Cafe24 cannot edit coupon conditions; the old coupon must be paused separately). Writes nothing.",
     input: strict({ campaignId, spec: createSpec, replacesCouponNo: couponNo }, ["campaignId", "spec"]),
     requiredScopes: ["coupon:create"], annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_create", async () => previewResult("preview_coupon_create", await flowOf(ctx).preview("create", args, ctx)))

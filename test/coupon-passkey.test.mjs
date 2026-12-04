@@ -92,7 +92,7 @@ function setup(t, options = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const clock = { now: NOW };
   const fake = fakeCafe24({ clock, ...options });
-  const flow = openCouponWriteFlow({ path: join(dir, "w.sqlite"), adapter: fake.adapter, now: () => clock.now });
+  const flow = openCouponWriteFlow({ path: join(dir, "w.sqlite"), adapter: fake.adapter, now: () => clock.now, downloadWritesEnabled: () => options.downloadWritesEnabled === true });
   t.after(() => flow.close());
   const logs = [];
   // One HTTP request to the approval handler, as Render forwards it.
@@ -337,11 +337,11 @@ test("release evidence is part of the signed challenge: changing it after signin
 });
 
 test("MCP preview_coupon_create declares every spec field and previews a complete coupon through the tool call", async t => {
-  const s = setup(t);
+  const s = setup(t, { downloadWritesEnabled: true });
   const tool = COUPON_WRITE_TOOLS.find(x => x.name === "preview_coupon_create");
   const spec = tool.input.properties.spec;
-  assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "maxIssueCount", "maxUsesPerOrder",
-    "memberGradeNo", "minPurchase", "name", "products", "scope", "sites", "unsupported"]);
+  assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "issuanceType", "maxIssueCount", "maxIssueCountByUser", "maxUsesPerOrder",
+    "memberGradeNo", "minPurchase", "name", "products", "scope", "showProductDetail", "sites", "unsupported"]);
   assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod", "sites"]]);
   const full = { name: "WINTER 15%", benefit: { type: "RATE", percent: 15, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000, scope: "PRODUCT",
@@ -358,6 +358,12 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
   assert.match(out.data.blocked.join(), /unsupported: stackWithOtherDiscounts/, "unsupported requests are reported and block");
   const clean = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined } }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(clean.data.approvable, true, JSON.stringify(clean.data.blocked));
+  const download = await runReadTool("preview_coupon_create", { campaignId: "winter-download",
+    spec: { ...full, issuanceType: "DOWNLOAD", maxIssueCount: 10, showProductDetail: false, unsupported: undefined } },
+    {}, { ...ALL, writeFlow: () => s.flow });
+  assert.equal(download.data.approvable, true);
+  assert.deepEqual(download.data.terms.coupon.download, { showProductDetail: "F" });
+  assert.equal(download.data.terms.coupon.perMember.maxIssueCount, 10);
   const unknown = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined, sms: true } }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(unknown.ok, false);
   const badPeriod = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined,

@@ -129,6 +129,7 @@ export function mcpConfigFromEnv(env, port) {
     writeCredential: env.COUPON_WRITE_BASIC_AUTH || "",
     // STEP 07-B: execute refuses before consuming anything unless COUPON_WRITES=on (the write gateway checks it again).
     couponWritesEnabled: () => env.COUPON_WRITES === "on",
+    couponDownloadWritesEnabled: () => env.COUPON_DOWNLOAD_WRITES === "on",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
@@ -144,7 +145,7 @@ export function mcpConfigFromEnv(env, port) {
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
 export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
-  couponWritesEnabled = () => false, timeoutMs = 20_000 }) {
+  couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, timeoutMs = 20_000 }) {
   const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential });
   // STEP 07: the write flow store opens on first use only (no file for servers that never write).
   let flow = null;
@@ -152,7 +153,7 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
     if (!couponWriteDb || !writeCredential) return null;
     let origin = "";
     try { origin = new URL(authConfig?.resourceUrl || "").origin; } catch { /* relative approval paths */ }
-    flow ||= openCouponWriteFlow({ path: couponWriteDb, adapter: couponWriteAdapter(upstream, { findMember }), writesEnabled: couponWritesEnabled,
+    flow ||= openCouponWriteFlow({ path: couponWriteDb, adapter: couponWriteAdapter(upstream, { findMember }), writesEnabled: couponWritesEnabled, downloadWritesEnabled: couponDownloadWritesEnabled,
       approvalPath: id => `${origin}/api/coupon-approvals/${id}` });
     return flow;
   };
