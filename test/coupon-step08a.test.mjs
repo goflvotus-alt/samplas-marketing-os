@@ -220,7 +220,10 @@ test("STEP 08-E: every create spec the MCP schema allows builds a request that p
     { ...base, availablePeriod: { type: "FIXED", begin: "2026-12-04T00:00+09:00", end: "2026-12-31T23:59:59+09:00" } },
     { ...base, sites: ["WEB", "MOBILE", "APP"], maxUsesPerOrder: 10, allowSameMemberReissue: false },
     { ...base, sites: ["APP"], minPurchase: 30000, scope: "PRODUCT", products: { mode: "INCLUDE", ids: [1, 2] }, categories: { mode: "EXCLUDE", ids: [3] }, memberGradeNo: 2 },
-    { ...base, products: { mode: "EXCLUDE", ids: [9] }, categories: { mode: "INCLUDE", ids: [4, 5] }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 365 } }];
+    { ...base, products: { mode: "EXCLUDE", ids: [9] }, categories: { mode: "INCLUDE", ids: [4, 5] }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 365 } },
+    // STEP 10: GARAGE SALE receipt coupon (available_amount_type I) and the explicit default E.
+    { ...base, benefit: { type: "RATE", percent: 10 }, sites: ["WEB", "MOBILE"], availablePeriod: { type: "DAYS_FROM_ISSUE", days: 90 }, amountBasis: "AFTER_DISCOUNT" },
+    { ...base, amountBasis: "BEFORE_DISCOUNT" }];
   for (const spec of variants) {
     const { request } = buildCreateRequest(spec, { now });
     assert.deepEqual(docProblems(request, DOC_CREATE), [], JSON.stringify(spec));

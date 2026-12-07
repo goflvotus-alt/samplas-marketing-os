@@ -340,26 +340,26 @@ test("MCP preview_coupon_create declares every spec field and previews a complet
   const s = setup(t, { downloadWritesEnabled: true });
   const tool = COUPON_WRITE_TOOLS.find(x => x.name === "preview_coupon_create");
   const spec = tool.input.properties.spec;
-  assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "availablePeriod", "benefit", "categories", "issuanceType", "maxIssueCount", "maxIssueCountByUser", "maxUsesPerOrder",
+  assert.deepEqual(Object.keys(spec.properties).sort(), ["allowSameMemberReissue", "amountBasis", "availablePeriod", "benefit", "categories", "issuanceType", "maxIssueCount", "maxIssueCountByUser", "maxUsesPerOrder",
     "memberGradeNo", "minPurchase", "name", "products", "scope", "showProductDetail", "sites", "unsupported"]);
   assert.deepEqual([spec.additionalProperties, spec.required], [false, ["name", "benefit", "availablePeriod", "sites"]]);
   const full = { name: "WINTER 15%", benefit: { type: "RATE", percent: 15, maxDiscount: 30000 }, sites: ["WEB", "MOBILE"],
     availablePeriod: { type: "FIXED", begin: "2026-12-10T00:00+09:00", end: "2026-12-31T23:59+09:00" }, minPurchase: 50000, scope: "PRODUCT",
     products: { mode: "INCLUDE", ids: [12, 34] }, categories: { mode: "EXCLUDE", ids: [5] }, memberGradeNo: 2,
-    allowSameMemberReissue: false, maxUsesPerOrder: 1, unsupported: { stackWithOtherDiscounts: true } };
+    allowSameMemberReissue: false, maxUsesPerOrder: 1, amountBasis: "AFTER_DISCOUNT", unsupported: { stackWithOtherDiscounts: true } };
   const out = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: full }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(out.ok, true, JSON.stringify(out));
   const request = out.data.terms.request;
   assert.deepEqual([request.coupon_name, request.discount_rate.benefit_percentage, request.discount_rate.benefit_percentage_max_price, request.available_period_type,
     request.available_begin_datetime, request.available_end_datetime, request.available_min_price, request.available_scope, request.available_product,
     request.available_product_list, request.available_category, request.issue_member_group_no, request.issue_max_count, request.same_user_reissue,
-    request.available_coupon_count_by_order, request.send_sms_for_issue],
-    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00:00+09:00", "2026-12-31T23:59:00+09:00", 50000, "P", "I", [12, 34], "E", 2, undefined, undefined, 1, "F"]);
+    request.available_coupon_count_by_order, request.send_sms_for_issue, request.available_amount_type],
+    ["WINTER 15%", 15, 30000, "F", "2026-12-10T00:00:00+09:00", "2026-12-31T23:59:00+09:00", 50000, "P", "I", [12, 34], "E", 2, undefined, undefined, 1, "F", "I"]);
   assert.match(out.data.blocked.join(), /unsupported: stackWithOtherDiscounts/, "unsupported requests are reported and block");
   const clean = await runReadTool("preview_coupon_create", { campaignId: "winter-2026", spec: { ...full, unsupported: undefined } }, {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(clean.data.approvable, true, JSON.stringify(clean.data.blocked));
   const download = await runReadTool("preview_coupon_create", { campaignId: "winter-download",
-    spec: { ...full, issuanceType: "DOWNLOAD", maxIssueCount: 10, showProductDetail: false, unsupported: undefined } },
+    spec: { ...full, issuanceType: "DOWNLOAD", maxIssueCount: 10, showProductDetail: false, amountBasis: undefined, unsupported: undefined } },
     {}, { ...ALL, writeFlow: () => s.flow });
   assert.equal(download.data.approvable, true);
   assert.deepEqual(download.data.terms.coupon.download, { showProductDetail: "F" });
@@ -532,4 +532,19 @@ test("CSRF origin check: exact configured https origin only; null, missing, othe
   const res = await s.http(`/api/coupon-approvals/${p.actionId}`, { method: "POST", origin: "null", form: { step: "view", ...mac.get(attr(gate.body, "data-challenge")) } });
   assert.deepEqual([res.status, s.logs.at(-1).reason], [403, "ORIGIN_NULL"]);
   assert.ok(!JSON.stringify(s.logs).includes(code), "codes are never logged");
+});
+
+test("STEP 10 approval page shows the discount basis, an omitted cap and the no-cut unit for a create", async t => {
+  const s = setup(t);
+  const mac = authenticator();
+  await enroll(s, mac);
+  const spec = { name: "GARAGE SALE RECEIPT 10%", benefit: { type: "RATE", percent: 10 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 90 },
+    sites: ["WEB", "MOBILE"], amountBasis: "AFTER_DISCOUNT" };
+  for (const [basis, label] of [["AFTER_DISCOUNT", "할인(쿠폰 제외) 적용 후 결제 금액 기준 (I)"], [undefined, "요청에 포함하지 않음 (Cafe24 기본값 E: 할인 적용 전 결제 금액)"]]) {
+    const p = await s.flow.preview("create", { campaignId: `garage-${basis ? "i" : "default"}`, spec: { ...spec, amountBasis: basis } }, ALL);
+    assert.equal(p.approvable, true, JSON.stringify(p.blocked));
+    const { res } = await viewTerms(s, p.actionId, mac);
+    assert.equal(res.status, 200);
+    for (const text of ["할인 계산 기준", label, "지정 안 함 (요청에 포함하지 않음)", "0.1", "발급일부터 90일", "PC 웹, 모바일 웹"]) assert.ok(res.body.includes(text), text);
+  }
 });

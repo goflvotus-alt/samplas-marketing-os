@@ -30,7 +30,9 @@ const couponFields = ["shop_no", "coupon_no", "coupon_type", "coupon_name", "ben
   "available_category_list", "issue_member_group_no", "issue_member_group_name", "issue_limit", "same_user_reissue",
   "available_coupon_count_by_order", "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login",
   // STEP 08-E: required by POST /coupons; re-read so a create can be verified.
-  "available_site", "show_product_detail", "issue_member_group_no_list"];
+  "available_site", "show_product_detail", "issue_member_group_no_list",
+  // STEP 10: 적용 계산 기준 (E/I), documented in the GET /coupons response; re-read to verify a create.
+  "available_amount_type"];
 export const orderFields = ["shop_no", "order_id", "member_id", "paid", "canceled", "order_date", "payment_date",
   "cancel_date", "group_no_when_ordering", "initial_order_amount", "actual_order_amount",
   // Cafe24 names the order-time member group differently per endpoint: list /orders uses

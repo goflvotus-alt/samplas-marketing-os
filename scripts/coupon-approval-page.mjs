@@ -71,6 +71,8 @@ const KIND_LABEL = { issue: "쿠폰 발급", status: "쿠폰 발급 상태 변�
 const YN = { T: "예", F: "아니오" };
 const MODE = { U: "전체", I: "지정 포함", E: "지정 제외" };
 const SITE = { W: "PC 웹", M: "모바일 웹", P: "브랜드앱" };
+// Cafe24 POST /coupons available_amount_type (docs 2026-06-01): default E when not sent.
+const BASIS = { E: "할인(쿠폰 제외) 적용 전 결제 금액 기준 (E)", I: "할인(쿠폰 제외) 적용 후 결제 금액 기준 (I)" };
 const show = value => value === null || value === undefined || value === "" ? "확인 불가 (Cafe24 응답에 없음)" : String(value);
 function couponRows(c, legacyManual = false) {
   if (!c) return [["쿠폰", "확인 불가"]];
@@ -81,7 +83,10 @@ function couponRows(c, legacyManual = false) {
   const list = (rule, label) => `${MODE[rule.mode] ?? show(rule.mode)}${Array.isArray(rule.ids) && rule.ids.length ? ` (${label}: ${rule.ids.map(i => i?.product_no ?? i?.category_no ?? i).join(", ")})` : ""}`;
   return [
     ["쿠폰 이름", show(c.name)], ["쿠폰 번호", c.couponNo ? String(c.couponNo) : "생성 후 부여"], ["할인", benefit],
-    ["최대 할인금액", b.type === "B" ? show(b.maxDiscount) : "해당 없음"], ["절사 단위", b.type === "B" ? show(b.roundUnit) : "해당 없음"],
+    ["최대 할인금액", b.type !== "B" ? "해당 없음" : b.maxDiscount == null && !c.couponNo ? "지정 안 함 (요청에 포함하지 않음)" : show(b.maxDiscount)],
+    ["절사 단위", b.type === "B" ? show(b.roundUnit) : "해당 없음"],
+    ["할인 계산 기준", c.amountBasis != null ? BASIS[c.amountBasis] ?? show(c.amountBasis)
+      : c.couponNo ? show(c.amountBasis) : "요청에 포함하지 않음 (Cafe24 기본값 E: 할인 적용 전 결제 금액)"],
     ["최소 구매금액", c.minPurchase.priceType === "U" ? "제한 없음" : `${show(c.minPurchase.minPrice)}원 (기준 ${show(c.minPurchase.priceType)})`],
     ["사용 가능 채널", c.sites ? String(c.sites).split(",").map(x => SITE[x] ?? x).join(", ") : show(c.sites)],
     ["적용 범위", c.scope === "O" ? "주문서 쿠폰" : c.scope === "P" ? "상품 쿠폰" : show(c.scope)],

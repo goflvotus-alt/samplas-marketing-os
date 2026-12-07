@@ -990,3 +990,127 @@ test("legacy RATE create holds survive adding the round unit without changing or
     assert.equal(s.fake.state.dispatched.length, 0);
   }
 });
+
+// STEP 10: GARAGE SALE receipt coupon. available_amount_type is documented for POST /coupons (2026-06-01 and 2026-09-01):
+// E = payment amount before other discounts (coupons excluded), I = after them; default E.
+const garage = { name: "GARAGE SALE RECEIPT 10%", benefit: { type: "RATE", percent: 10 }, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 90 },
+  sites: ["WEB", "MOBILE"], maxUsesPerOrder: 1, amountBasis: "AFTER_DISCOUNT" };
+const GARAGE_REQUEST = { issue_type: "M", issue_sub_type: "M", send_sms_for_issue: "F", send_email_for_issue: "F", use_notification_when_login: "F",
+  available_amount_type: "I", coupon_name: "GARAGE SALE RECEIPT 10%", benefit_type: "B",
+  discount_rate: { benefit_percentage: 10, benefit_percentage_round_unit: 0.1 }, available_period_type: "R", available_day_from_issued: 90,
+  available_site: ["W", "M"], available_price_type: "U", available_scope: "O", available_product: "U", available_category: "U",
+  available_coupon_count_by_order: 1 };
+
+test("STEP 10 GARAGE spec builds the exact M/M RATE request with available_amount_type I, no cap and no-cut 0.1", () => {
+  const { request, unsupported } = buildCreateRequest(garage, { now: NOW });
+  assert.deepEqual(request, GARAGE_REQUEST);
+  assert.deepEqual(unsupported, []);
+  assert.ok(Object.keys(request).every(k => CREATE_FIELDS.has(k)));
+  assert.equal(buildCreateRequest({ ...garage, amountBasis: "BEFORE_DISCOUNT" }).request.available_amount_type, "E");
+  const { amountBasis, ...legacy } = garage;
+  assert.equal(Object.hasOwn(buildCreateRequest(legacy).request, "available_amount_type"), false, "omitted = not sent, as before");
+  for (const bad of ["I", "after", null, true]) assert.throws(() => buildCreateRequest({ ...garage, amountBasis: bad }), /BEFORE_DISCOUNT or AFTER_DISCOUNT/);
+  assert.throws(() => buildCreateRequest({ ...garage, issuanceType: "DOWNLOAD", showProductDetail: false, maxIssueCount: 10,
+    allowSameMemberReissue: false }), /only supported for M\/M/);
+  // Local arithmetic for the 50% garage item only (not a checkout result): 210,000 -> sale 105,000 -> 10% of the I basis.
+  const sale = 210_000 * 0.5;
+  const discount = Math.floor(sale * request.discount_rate.benefit_percentage / 100 / request.discount_rate.benefit_percentage_round_unit) * request.discount_rate.benefit_percentage_round_unit;
+  assert.deepEqual([sale, discount, sale - discount], [105_000, 10_500, 94_500]);
+});
+
+test("STEP 10 gateway accepts only E/I on M/M; GET verification checks available_amount_type", async t => {
+  const credential = "coupon-writer:fixture-secret-basis";
+  const calls = [];
+  const s = setup(t, { onDispatch: async (item, state) => {
+    const send = async request => {
+      const req = { method: item.method, headers: { authorization: `Basic ${Buffer.from(credential).toString("base64")}`,
+        "x-coupon-action-key": item.key }, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ request })); } };
+      const res = { writeHead(status) { this.status = status; }, end(body) { this.body = JSON.parse(body); } };
+      await handleCouponWriteRequest(req, res, new URL(item.path, "http://fixture"), {
+        credential, enabled: true, claim: (key, hash) => claimDispatch(s.flow.db, key, hash, NOW),
+        cafe24Write: async (method, path, body) => {
+          calls.push(body);
+          state.created.push({ ...cafe24Row(body.request), coupon_no: "810", benefit_percentage_round_unit: "0.1" });
+          return { status: 201, body: { coupon: { coupon_no: "810" } } };
+        }
+      });
+      return res;
+    };
+    for (const basis of ["X", "i", 1, null]) assert.equal((await send({ ...item.body.request, available_amount_type: basis })).status, 400, String(basis));
+    assert.equal((await send({ ...item.body.request, issue_type: "D", show_product_detail: "F", issue_reserved: "F", issue_limit: "T",
+      issue_max_count: 1, same_user_reissue: "F" })).status, 400, "D/M with available_amount_type");
+    assert.equal(calls.length, 0);
+    return (await send(item.body.request)).body;
+  } });
+  const r = await s.flow.execute(await approved(s, "create", { campaignId: "garage-basis", spec: garage }), ALL);
+  assert.equal(r.outcome, "VERIFIED", JSON.stringify(r.items[0].result));
+  assert.deepEqual(calls, [{ shop_no: 1, request: GARAGE_REQUEST }]);
+  for (const [value, missing] of [["E", false], [undefined, true]]) {
+    const row = { ...s.fake.state.created[0], available_amount_type: value };
+    if (value === undefined) delete row.available_amount_type;
+    const v = verifyFields(row, GARAGE_REQUEST);
+    assert.ok(missing ? v.missing.includes("available_amount_type") : v.diff.some(d => d.field === "available_amount_type"));
+  }
+});
+
+test("STEP 10 an older unresolved create without available_amount_type still blocks the same coupon; evidence unchanged", async t => {
+  for (const status of ["failed", "uncertain", "submitted", "mismatch", "dispatching"]) {
+    const s = setup(t);
+    const { amountBasis, ...old } = garage;
+    const id = await approved(s, "create", { campaignId: "garage-old", spec: old });
+    const request = buildCreateRequest(old, { now: NOW }).request;
+    const body = { request };
+    const path = "/api/coupon-writer/coupons";
+    const key = `create:${sha256(JSON.stringify(request))}`;
+    s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated)
+      VALUES (?, ?, 0, '{}', 'POST', ?, ?, ?, ?, ?)`).run(key, id, path, JSON.stringify(body), payloadHash("POST", path, body), status, NOW);
+    const evidence = () => [s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id), s.flow.db.prepare("SELECT * FROM items WHERE key = ?").get(key), s.flow.auditLog(id)];
+    const before = evidence();
+    for (const basis of ["AFTER_DISCOUNT", "BEFORE_DISCOUNT"]) {
+      const same = await s.flow.preview("create", { campaignId: "garage-new", spec: { ...garage, amountBasis: basis } }, ALL);
+      assert.equal(same.approvable, false, `${status} ${basis}`);
+      assert.match(same.blocked.join(), new RegExp(status));
+    }
+    const omitted = await s.flow.preview("create", { campaignId: "garage-new", spec: old }, ALL);
+    assert.equal(omitted.approvable, false, `${status} omitted`);
+    const other = await s.flow.preview("create", { campaignId: "garage-new", spec: { ...garage, availablePeriod: { type: "DAYS_FROM_ISSUE", days: 60 } } }, ALL);
+    assert.equal(other.approvable, true, "a different condition is a different request");
+    assert.deepEqual(evidence(), before);
+    assert.equal(s.fake.state.dispatched.length, 0);
+  }
+});
+
+test("STEP 10 a changed available_amount_type after an issue approval blocks the issue", async t => {
+  const s = setup(t, { coupon: activeCoupon({ available_amount_type: "I" }) });
+  const id = await approved(s);
+  assert.equal(approvalView(s.flow.db, id, { now: s.clock.now }).terms.coupon.amountBasis, "I");
+  s.fake.state.coupon.available_amount_type = "E";
+  await assert.rejects(s.flow.execute(id, ALL), e => /changed after approval/.test(e.message));
+  assert.equal(s.fake.state.dispatched.length, 0);
+});
+
+test("STEP 10 an unresolved create with an explicit basis blocks a same-condition request that omits it, and vice versa", async t => {
+  const { amountBasis, ...omitted } = garage;
+  for (const [first, second] of [[garage, omitted], [{ ...garage, amountBasis: "BEFORE_DISCOUNT" }, omitted], [omitted, garage]]) {
+    const s = setup(t, { onDispatch: async () => ({ outcome: "uncertain", httpStatus: null }) });
+    const id = await approved(s, "create", { campaignId: "garage-first", spec: first });
+    await s.flow.execute(id, ALL);
+    const before = [s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id), s.flow.db.prepare("SELECT * FROM items WHERE action_id = ?").all(id)];
+    const again = await s.flow.preview("create", { campaignId: "garage-second", spec: second }, ALL);
+    assert.equal(again.approvable, false, JSON.stringify([first.amountBasis, second.amountBasis]));
+    assert.match(again.blocked.join(), /never resent/);
+    assert.deepEqual([s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id), s.flow.db.prepare("SELECT * FROM items WHERE action_id = ?").all(id)], before);
+    assert.equal(s.fake.state.dispatched.length, 1);
+  }
+});
+
+test("STEP 10 the coupon read route returns available_amount_type, so create verification can compare it", async () => {
+  const { handleCouponReadRequest } = await import("../scripts/coupon-read-api.mjs");
+  const credential = "coupon-reader:0123456789abcdef-strong";
+  const res = { writeHead(status) { this.status = status; }, end(text) { this.body = JSON.parse(text); } };
+  await handleCouponReadRequest({ method: "GET", headers: { authorization: `Basic ${Buffer.from(credential).toString("base64")}` } }, res,
+    new URL("http://x/api/coupon-director/coupons"), { credential, otherCredentials: [],
+      cafe24Get: async () => ({ coupons: [{ coupon_no: "810", available_amount_type: "I", secret_field: "x" }] }) });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.coupons, [{ coupon_no: "810", available_amount_type: "I" }]);
+});

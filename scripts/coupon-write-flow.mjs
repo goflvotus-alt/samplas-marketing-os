@@ -53,6 +53,8 @@ export function couponTermsOf(c) {
   const v = f => c[f] ?? null;
   return { couponNo: v("coupon_no"), name: v("coupon_name"),
     benefit: { type: v("benefit_type"), amount: v("benefit_price"), percent: v("benefit_percentage"), maxDiscount: v("benefit_percentage_max_price"), roundUnit: v("benefit_percentage_round_unit") },
+    // STEP 10: part of the approved terms, so a change before an issue executes blocks it.
+    amountBasis: v("available_amount_type"),
     minPurchase: { priceType: v("available_price_type"), orderPriceType: v("available_order_price_type"), minPrice: v("available_min_price") },
     // Request: ["W","M"]; GET /coupons: "W,M".
     sites: Array.isArray(c.available_site) ? c.available_site.join(",") : v("available_site"),
@@ -384,17 +386,22 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const shownMissing = missingTerms(couponTermsOf(built.request));
     if (shownMissing.length) blocked.push(`approval terms incomplete: ${shownMissing.join(", ")} missing from the request`);
     // Version compatibility is only for duplicate detection. Approval and verification still use the stored payload.
+    // A field added later (STEP 09 round unit, STEP 10 available_amount_type) that an older stored request lacks takes the
+    // new request's value, so adding it never bypasses an older unresolved record. available_amount_type is optional, so it
+    // is ignored when either side lacks it: neither adding nor omitting it bypasses a record.
     const holds = db.prepare("SELECT status, body FROM items WHERE key LIKE 'create:%' AND json_extract(body, '$.request.coupon_name') = ?")
       .all(built.request.coupon_name).filter(row => {
-        const stored = applicableCreateFields(JSON.parse(row.body).request);
+        const stored = { ...applicableCreateFields(JSON.parse(row.body).request) };
         if (stored.benefit_type === "B" && stored.discount_rate && built.request.benefit_type === "B" &&
             !Object.hasOwn(stored.discount_rate, "benefit_percentage_round_unit")) {
-          return isDeepStrictEqual({
-            ...stored,
-            discount_rate: { ...stored.discount_rate, benefit_percentage_round_unit: built.request.discount_rate.benefit_percentage_round_unit }
-          }, built.request);
+          stored.discount_rate = { ...stored.discount_rate, benefit_percentage_round_unit: built.request.discount_rate.benefit_percentage_round_unit };
         }
-        return isDeepStrictEqual(stored, built.request);
+        const wanted = { ...built.request };
+        if (!Object.hasOwn(stored, "available_amount_type") || !Object.hasOwn(wanted, "available_amount_type")) {
+          delete stored.available_amount_type;
+          delete wanted.available_amount_type;
+        }
+        return isDeepStrictEqual(stored, wanted);
       });
     if (holds.length) blocked.push(`the same create request already has a server record (${holds.map(r => r.status).join(", ")}); it is never resent`);
     const terms = { coupon: couponTermsOf(built.request), request: built.request, unsupported: built.unsupported };
