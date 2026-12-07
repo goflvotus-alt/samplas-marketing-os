@@ -184,6 +184,15 @@ function sameCreateRecords(db, request) {
     });
 }
 
+// STEP 11: the stored gateway result of a definite Cafe24 required-field refusal: outcome rejected, HTTP 422 from Cafe24, no
+// coupon number, and Cafe24's own message "[Field Name] is a required field. (parameter.field)" (live 08-E wording).
+const REQUIRED_FIELD_MESSAGE = /^\[[A-Za-z0-9 ]+\] is a required field\. \(parameter\.[a-z0-9_]+(?:\.[a-z0-9_]+)*\)$/;
+function requiredFieldRefusal(resultText) {
+  let r;
+  try { r = JSON.parse(resultText ?? "null"); } catch { return false; }
+  return r?.outcome === "rejected" && r.httpStatus === 422 && r.couponNo == null && REQUIRED_FIELD_MESSAGE.test(String(r.error ?? ""));
+}
+
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
@@ -426,9 +435,12 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     const blocked = [];
     const releasable = [];
     if (!rows.length) blocked.push("no open server record for this action");
+    // STEP 11: a create that Cafe24 definitely refused for a missing required field wrote nothing, so it needs no ledger-lag
+    // wait. Every other failure (uncertain, submitted, mismatch, 5xx, timeout, other 4xx or 422 messages) keeps the wait.
+    const waitFor = row => target.kind === "create" && row.status === "failed" && requiredFieldRefusal(row.result) ? 0 : releaseMinAgeMs;
     for (const row of rows) {
       const t = JSON.parse(row.target);
-      if (now() - row.updated < releaseMinAgeMs) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 3_600_000} hours ago; wait, then verify`); continue; }
+      if (now() - row.updated < waitFor(row)) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 3_600_000} hours ago; wait, then verify`); continue; }
       if (target.kind === "issue") {
         const ledger = await adapter.readIssues(t.couponNo, t.memberId);
         if (!ledger.complete || ledger.rows.some(r => r.member_id !== t.memberId)) blocked.push(`${row.key}: issue ledger UNVERIFIED`);
@@ -445,12 +457,12 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         else releasable.push(row.key);
       }
     }
-    const latest = Math.max(0, ...rows.map(row => row.updated));
+    const latest = Math.max(0, ...rows.map(row => row.updated + waitFor(row)));
     // Exact state each releasable record was checked in; the release changes only records still in that state.
     const snapshot = Object.fromEntries(rows.filter(row => releasable.includes(row.key)).map(row => [row.key, { status: row.status, updated: row.updated }]));
     return { blocked, conditionHash: sha(releasable), releasable, snapshot, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable,
       targets: rows.filter(row => releasable.includes(row.key)).map(row => ({ ...JSON.parse(row.target), status: row.status, before: undefined })),
-      adminCheckNotBefore: new Date(latest + releaseMinAgeMs).toISOString(),
+      adminCheckNotBefore: new Date(latest).toISOString(),
       evidenceRequired: "Operator checks the Cafe24 admin issue history (쿠폰 발급내역) for each target and records time, result and a reference." } };
   }
   const checksFor = { issue: issueChecks, status: statusChecks, create: createChecks, release: releaseChecks };
