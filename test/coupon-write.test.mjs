@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { handleCouponApprovalRequest } from "../scripts/coupon-approval-page.mjs";
 import { ADMIN_RESULT_NO_ISSUE } from "../scripts/coupon-write-flow.mjs";
 import { couponWriteApiVersion } from "../scripts/coupon-write-api.mjs";
-import { buildCreateRequest, diffFields } from "../scripts/coupon-write-spec.mjs";
+import { buildCreateRequest, diffFields, verifyFields } from "../scripts/coupon-write-spec.mjs";
 // How GET /coupons returns a created coupon (docs 2026-06-01): benefit values flat, available_site as "W,M".
 const cafe24Row = ({ discount_amount, discount_rate, available_site, ...rest }) => ({ ...rest, ...discount_amount, ...discount_rate,
   ...(available_site ? { available_site: available_site.join(",") } : {}) });
@@ -897,4 +897,96 @@ test("D/M partial read permits separate pause only for the exact coupon, preserv
   const ambiguous = await s.flow.preview("status", { ...request, status: "restart" }, ALL);
   assert.match(ambiguous.blocked.join(), /restart eligibility is UNVERIFIED/);
   assert.equal(s.fake.state.dispatched.length, 2);
+});
+
+test("RATE create fixes a numeric no-cut unit with or without a cap and leaves AMOUNT unchanged", () => {
+  for (const cap of [undefined, 30000]) {
+    const benefit = { type: "RATE", percent: 10, maxDiscount: cap };
+    const { request } = buildCreateRequest({ ...spec, benefit });
+    assert.deepEqual(request.discount_rate, { benefit_percentage: 10, benefit_percentage_round_unit: 0.1,
+      ...(cap === undefined ? {} : { benefit_percentage_max_price: cap }) });
+    assert.throws(() => buildCreateRequest({ ...spec, benefit: { ...benefit, roundUnit: 0.1 } }), /fixed at 0\.1/);
+  }
+  const { request } = buildCreateRequest(spec);
+  assert.deepEqual(request.discount_amount, { benefit_price: 5000 });
+  assert.equal(Object.hasOwn(request, "discount_rate"), false);
+});
+
+test("RATE gateway sends numeric no-cut unit once and GET verification detects missing or changed terms", async t => {
+  const credential = "coupon-writer:fixture-secret-unit";
+  const calls = [];
+  const s = setup(t, { onDispatch: async (item, state) => {
+    const send = async request => {
+      const req = { method: item.method, headers: { authorization: `Basic ${Buffer.from(credential).toString("base64")}`,
+        "x-coupon-action-key": item.key }, async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ request })); } };
+      const res = { writeHead(status) { this.status = status; }, end(body) { this.body = JSON.parse(body); } };
+      await handleCouponWriteRequest(req, res, new URL(item.path, "http://fixture"), {
+        credential, enabled: true, claim: (key, hash) => claimDispatch(s.flow.db, key, hash, NOW),
+        cafe24Write: async (method, path, body) => {
+          calls.push({ method, path, body });
+          state.created.push({ ...cafe24Row(body.request), coupon_no: "800", benefit_percentage_round_unit: "0.1" });
+          return { status: 201, body: { coupon: { coupon_no: "800" } } };
+        }
+      });
+      return res;
+    };
+    const { request } = item.body;
+    for (const roundUnit of [undefined, 1, "0.1", null]) {
+      const r = { ...request, discount_rate: { ...request.discount_rate, benefit_percentage_round_unit: roundUnit } };
+      assert.equal((await send(r)).status, 400, String(roundUnit));
+    }
+    assert.equal(calls.length, 0);
+    return (await send(request)).body;
+  } });
+  const id = await approved(s, "create", { campaignId: "rate-unit", spec: { ...spec,
+    benefit: { type: "RATE", percent: 10, maxDiscount: 30000 } } });
+  assert.equal((await s.flow.execute(id, ALL)).outcome, "VERIFIED");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body.request.discount_rate, { benefit_percentage: 10, benefit_percentage_round_unit: 0.1,
+    benefit_percentage_max_price: 30000 });
+
+  for (const [field, value] of [["benefit_percentage_round_unit", undefined], ["benefit_percentage_round_unit", 1],
+    ["benefit_percentage", 9], ["benefit_percentage_max_price", 20000]]) {
+    const readBack = { ...s.fake.state.created[0], [field]: value };
+    if (value === undefined) delete readBack[field];
+    const { missing, diff } = verifyFields(readBack, calls[0].body.request);
+    assert.ok(missing.includes(field) || diff.some(d => d.field === field), field);
+  }
+});
+
+test("legacy RATE create holds survive adding the round unit without changing original evidence", async t => {
+  for (const status of ["uncertain", "submitted", "mismatch", "dispatching"]) {
+    const s = setup(t);
+    const rate = { ...spec, benefit: { type: "RATE", percent: 10, maxDiscount: 30000 } };
+    const request = buildCreateRequest(rate).request;
+    delete request.discount_rate.benefit_percentage_round_unit;
+    const id = await approved(s, "create", { campaignId: "legacy-rate", spec: rate });
+    // Reconstruct the pre-STEP 09 reservation with the historical nested shape.
+    const saved = s.flow.db.prepare("SELECT terms FROM actions WHERE id = ?").get(id);
+    const terms = { ...JSON.parse(saved.terms), request };
+    const body = { request };
+    const path = "/api/coupon-writer/coupons";
+    const key = `create:${sha256(JSON.stringify(request))}`;
+    s.flow.db.prepare("UPDATE actions SET terms = ?, request_hash = ? WHERE id = ?")
+      .run(JSON.stringify(terms), sha256(JSON.stringify(terms)), id);
+    s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated)
+      VALUES (?, ?, 0, '{}', 'POST', ?, ?, ?, ?, ?)`).run(key, id, path, JSON.stringify(body), payloadHash("POST", path, body), status, NOW);
+    const evidence = () => [
+      s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id),
+      s.flow.db.prepare("SELECT * FROM items WHERE key = ?").get(key),
+      s.flow.auditLog(id)
+    ];
+    const before = evidence();
+    const same = await s.flow.preview("create", { campaignId: "another-rate", spec: rate }, ALL);
+    assert.equal(same.approvable, false, status);
+    assert.match(same.blocked.join(), new RegExp(status));
+    assert.equal(same.terms.request.discount_rate.benefit_percentage_round_unit, 0.1);
+
+    for (const benefit of [{ ...rate.benefit, percent: 11 }, { ...rate.benefit, maxDiscount: 31000 }, spec.benefit]) {
+      const different = await s.flow.preview("create", { campaignId: "different", spec: { ...rate, benefit } }, ALL);
+      assert.equal(different.approvable, true, JSON.stringify(benefit));
+    }
+    assert.deepEqual(evidence(), before);
+    assert.equal(s.fake.state.dispatched.length, 0);
+  }
 });
