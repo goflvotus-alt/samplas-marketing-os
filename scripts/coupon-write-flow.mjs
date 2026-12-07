@@ -162,6 +162,28 @@ function hasUnresolvedCreate(db, couponNo, couponName) {
   });
 }
 
+// Stored create records that count as the same request as `request` (any status, any action). Version compatibility is only
+// for duplicate detection. Approval and verification still use the stored payload. A field added later (STEP 09 round unit,
+// STEP 10 available_amount_type) that an older stored request lacks takes the new request's value, so adding it never
+// bypasses an older unresolved record. available_amount_type is optional, so it is ignored when either side lacks it:
+// neither adding nor omitting it bypasses a record. Explicit E and I still differ.
+function sameCreateRecords(db, request) {
+  return db.prepare("SELECT status, body FROM items WHERE key LIKE 'create:%' AND json_extract(body, '$.request.coupon_name') = ?")
+    .all(request.coupon_name).filter(row => {
+      const stored = { ...applicableCreateFields(JSON.parse(row.body).request) };
+      if (stored.benefit_type === "B" && stored.discount_rate && request.benefit_type === "B" &&
+          !Object.hasOwn(stored.discount_rate, "benefit_percentage_round_unit")) {
+        stored.discount_rate = { ...stored.discount_rate, benefit_percentage_round_unit: request.discount_rate.benefit_percentage_round_unit };
+      }
+      const wanted = { ...request };
+      if (!Object.hasOwn(stored, "available_amount_type") || !Object.hasOwn(wanted, "available_amount_type")) {
+        delete stored.available_amount_type;
+        delete wanted.available_amount_type;
+      }
+      return isDeepStrictEqual(stored, wanted);
+    });
+}
+
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
@@ -385,24 +407,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     const shownMissing = missingTerms(couponTermsOf(built.request));
     if (shownMissing.length) blocked.push(`approval terms incomplete: ${shownMissing.join(", ")} missing from the request`);
-    // Version compatibility is only for duplicate detection. Approval and verification still use the stored payload.
-    // A field added later (STEP 09 round unit, STEP 10 available_amount_type) that an older stored request lacks takes the
-    // new request's value, so adding it never bypasses an older unresolved record. available_amount_type is optional, so it
-    // is ignored when either side lacks it: neither adding nor omitting it bypasses a record.
-    const holds = db.prepare("SELECT status, body FROM items WHERE key LIKE 'create:%' AND json_extract(body, '$.request.coupon_name') = ?")
-      .all(built.request.coupon_name).filter(row => {
-        const stored = { ...applicableCreateFields(JSON.parse(row.body).request) };
-        if (stored.benefit_type === "B" && stored.discount_rate && built.request.benefit_type === "B" &&
-            !Object.hasOwn(stored.discount_rate, "benefit_percentage_round_unit")) {
-          stored.discount_rate = { ...stored.discount_rate, benefit_percentage_round_unit: built.request.discount_rate.benefit_percentage_round_unit };
-        }
-        const wanted = { ...built.request };
-        if (!Object.hasOwn(stored, "available_amount_type") || !Object.hasOwn(wanted, "available_amount_type")) {
-          delete stored.available_amount_type;
-          delete wanted.available_amount_type;
-        }
-        return isDeepStrictEqual(stored, wanted);
-      });
+    const holds = sameCreateRecords(db, built.request);
     if (holds.length) blocked.push(`the same create request already has a server record (${holds.map(r => r.status).join(", ")}); it is never resent`);
     const terms = { coupon: couponTermsOf(built.request), request: built.request, unsupported: built.unsupported };
     if (replacesCouponNo) {
@@ -571,13 +576,25 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       items[0].target.before = before.rows.map(c => String(c.coupon_no));
     }
     for (const it of items) it.target.reservedAt = now();
+    let duplicate = null;
     try {
       tx(() => {
+        // The checks above awaited Cafe24 reads, so another approved create may have reserved a compatible request (e.g. one
+        // omitting available_amount_type, another with I: different keys, so UNIQUE alone cannot stop it). Same rule, under
+        // the write lock, right before INSERT.
+        if (a.kind === "create") {
+          const holds = sameCreateRecords(db, items[0].body.request);
+          if (holds.length) {
+            duplicate = `the same create request was reserved by another action after the checks (${holds.map(r => r.status).join(", ")}); nothing sent`;
+            throw new FlowError("CONFLICT", duplicate);
+          }
+        }
         const insert = db.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)");
         items.forEach((it, seq) => insert.run(it.key, a.id, seq, JSON.stringify(it.target), it.method, it.path, JSON.stringify(it.body), payloadHash(it.method, it.path, it.body), now()));
         audit(actorOf(ctx), a.id, "reserved", { keys: items.map(i => i.key) });
       });
     } catch (e) {
+      if (duplicate) blockedState([duplicate]);
       if (!/UNIQUE|constraint/i.test(String(e?.message))) throw e;
       blockedState(["a server record already exists for this target"]);
     }

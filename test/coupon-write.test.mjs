@@ -1114,3 +1114,51 @@ test("STEP 10 the coupon read route returns available_amount_type, so create ver
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.coupons, [{ coupon_no: "810", available_amount_type: "I" }]);
 });
+
+// STEP 10 concurrency: two approved create actions whose duplicate checks both pass before either reserves. The before-list
+// read in execute (adapter.listCoupons) is held until both executions reach it, so both checks run on an empty items table.
+test("STEP 10 concurrent creates: omitted basis vs I, either order, at most one Cafe24 POST; the loser is blocked before sending", async t => {
+  const { amountBasis, ...omitted } = garage;
+  for (const [first, second] of [[omitted, garage], [garage, omitted], [garage, garage], [omitted, omitted]]) {
+    const s = setup(t);
+    const list = s.fake.adapter.listCoupons;
+    let waiting = [];
+    s.fake.adapter.listCoupons = async () => {
+      if (waiting === null) return list();
+      await new Promise(resolve => { waiting.push(resolve); if (waiting.length === 2) { const all = waiting; waiting = null; all.forEach(r => r()); } });
+      return list();
+    };
+    const a = await approved(s, "create", { campaignId: "garage-a", spec: first });
+    const b = await approved(s, "create", { campaignId: "garage-b", spec: second });
+    const results = await Promise.allSettled([s.flow.execute(a, ALL), s.flow.execute(b, ALL)]);
+    const label = JSON.stringify([first.amountBasis ?? null, second.amountBasis ?? null]);
+    assert.equal(s.fake.state.dispatched.length, 1, `${label}: at most one Cafe24 POST`);
+    assert.deepEqual(results.map(r => r.status), ["fulfilled", "rejected"], label);
+    assert.equal(results[0].value.outcome, "VERIFIED", label);
+    assert.equal(results[1].reason.code, "CONFLICT", label);
+    const loser = s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(b);
+    assert.deepEqual([loser.state, loser.consumed, loser.approver], ["blocked", 1, "samplas-operator"], label);
+    assert.equal(s.flow.db.prepare("SELECT COUNT(*) n FROM items WHERE action_id = ?").get(b).n, 0, `${label}: loser reserved nothing`);
+    assert.deepEqual(s.flow.auditLog(b).map(e => e.event), ["previewed", "approved", "consumed", "execute_blocked"], label);
+    const winner = s.flow.db.prepare("SELECT * FROM items WHERE action_id = ?").all(a);
+    assert.equal(winner.length, 1);
+    assert.equal(winner[0].payload_hash, payloadHash(winner[0].method, winner[0].path, JSON.parse(winner[0].body)), "stored payload and hash kept");
+    assert.deepEqual(JSON.parse(winner[0].body).request, buildCreateRequest(first, { now: NOW }).request);
+  }
+});
+
+test("STEP 10 concurrent creates: explicit E and I stay different requests (comparison policy unchanged)", async t => {
+  const s = setup(t);
+  const list = s.fake.adapter.listCoupons;
+  let waiting = [];
+  s.fake.adapter.listCoupons = async () => {
+    if (waiting === null) return list();
+    await new Promise(resolve => { waiting.push(resolve); if (waiting.length === 2) { const all = waiting; waiting = null; all.forEach(r => r()); } });
+    return list();
+  };
+  const a = await approved(s, "create", { campaignId: "garage-i", spec: garage });
+  const b = await approved(s, "create", { campaignId: "garage-e", spec: { ...garage, amountBasis: "BEFORE_DISCOUNT" } });
+  await Promise.allSettled([s.flow.execute(a, ALL), s.flow.execute(b, ALL)]);
+  assert.deepEqual(s.fake.state.dispatched.map(d => d.body.request.available_amount_type), ["I", "E"]);
+  for (const id of [a, b]) assert.equal(s.flow.auditLog(id).some(e => e.event === "execute_blocked"), false);
+});
