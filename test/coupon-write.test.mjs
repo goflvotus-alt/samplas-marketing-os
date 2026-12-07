@@ -1162,3 +1162,102 @@ test("STEP 10 concurrent creates: explicit E and I stay different requests (comp
   assert.deepEqual(s.fake.state.dispatched.map(d => d.body.request.available_amount_type), ["I", "E"]);
   for (const id of [a, b]) assert.equal(s.flow.auditLog(id).some(e => e.event === "execute_blocked"), false);
 });
+
+// STEP 11: a create Cafe24 definitely refused (HTTP 422 required field) can be released without the 24-hour wait, only after a
+// complete coupon-list re-read shows no coupon of that name; admin evidence and passkey approval still apply.
+const ROUND_UNIT_422 = { ok: false, outcome: "rejected", httpStatus: 422,
+  error: "[Benefit Percentage Round Unit] is a required field. (parameter.discount_rate.benefit_percentage_round_unit)" };
+// The live case: a RATE create built before STEP 09 (no round unit) refused by Cafe24 with 422.
+function failedLegacyCreate(s, { status = "failed", result = ROUND_UNIT_422, kindSpec } = {}) {
+  return (async () => {
+    const rate = kindSpec ?? { ...garage, name: "GARAGE SALE RECEIPT 10% (live 422)" };
+    const id = await approved(s, "create", { campaignId: "garage-live", spec: rate });
+    const request = buildCreateRequest(rate, { now: NOW }).request;
+    delete request.discount_rate.benefit_percentage_round_unit;
+    const body = { request };
+    const path = "/api/coupon-writer/coupons";
+    const key = `create:${sha256(JSON.stringify(request))}`;
+    s.flow.db.prepare("UPDATE actions SET consumed = 1, state = 'done' WHERE id = ?").run(id);
+    s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, result, updated)
+      VALUES (?, ?, 0, ?, 'POST', ?, ?, ?, ?, ?, ?)`).run(key, id, JSON.stringify({ name: request.coupon_name, before: [COUPON], reservedAt: s.clock.now }),
+      path, JSON.stringify(body), payloadHash("POST", path, body), status, JSON.stringify(result), s.clock.now);
+    return { id, key, rate, failedAt: s.clock.now };
+  })();
+}
+
+test("STEP 11 live 422 (round unit missing): immediate release preview, admin evidence + passkey, release, then a corrected create", async t => {
+  const s = setup(t);
+  const { id, key, rate, failedAt } = await failedLegacyCreate(s);
+  const original = () => [s.flow.db.prepare("SELECT * FROM actions WHERE id = ?").get(id), s.flow.auditLog(id)];
+  const before = original();
+  const item = s.flow.db.prepare("SELECT body, payload_hash, result FROM items WHERE key = ?").get(key);
+  assert.match((await s.flow.preview("create", { campaignId: "garage-fixed", spec: rate }, ALL)).blocked.join(), /server record \(failed\)/, "hold first");
+  s.tick(2 * MIN);
+  const rel = await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL);
+  assert.equal(rel.approvable, true, JSON.stringify(rel.blocked));
+  assert.equal(rel.terms.adminCheckNotBefore, new Date(failedAt).toISOString(), "approval page time = the refusal time, no 24 h");
+  assert.equal(approvalView(s.flow.db, rel.actionId, { now: s.clock.now }).terms.adminCheckNotBefore, new Date(failedAt).toISOString());
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "NOT_APPROVED");
+  assert.throws(() => operatorApproves(s, rel.actionId, "kim"), e => e.code === "EVIDENCE_REQUIRED", "admin evidence still required");
+  operatorApproves(s, rel.actionId, "kim", adminEvidence(s));
+  assert.deepEqual((await s.flow.execute(rel.actionId, ALL)).released, [key]);
+  const released = s.flow.db.prepare("SELECT body, payload_hash, result, status FROM items WHERE action_id = ?").get(id);
+  assert.deepEqual([released.body, released.payload_hash, released.result, released.status], [item.body, item.payload_hash, item.result, "released"]);
+  assert.deepEqual(original(), before, "failed action and its audit unchanged");
+  const next = await s.flow.preview("create", { campaignId: "garage-fixed", spec: rate }, ALL);
+  assert.equal(next.approvable, true, JSON.stringify(next.blocked));
+  assert.equal(next.terms.request.discount_rate.benefit_percentage_round_unit, 0.1);
+  assert.equal(s.fake.state.dispatched.length, 0, "release never sends");
+});
+
+test("STEP 11 immediate release is blocked by a same-name coupon or an incomplete list, at preview and again at execute", async t => {
+  for (const when of ["preview-same", "preview-incomplete", "execute-same", "execute-incomplete"]) {
+    const s = setup(t);
+    const { id, rate } = await failedLegacyCreate(s);
+    const name = buildCreateRequest(rate).request.coupon_name;
+    const spoil = () => when.endsWith("same") ? s.fake.state.others.push({ coupon_no: "999", coupon_name: name }) : (s.fake.state.listFails = true);
+    s.tick(MIN);
+    if (when.startsWith("preview")) {
+      spoil();
+      const rel = await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL);
+      assert.equal(rel.approvable, false, when);
+      assert.match(rel.blocked.join(), when.endsWith("same") ? /coupon named/ : /coupon list incomplete/, when);
+      continue;
+    }
+    const rel = await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL);
+    operatorApproves(s, rel.actionId, "kim", adminEvidence(s));
+    spoil();
+    await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "CONFLICT", when);
+    assert.equal(s.flow.db.prepare("SELECT status FROM items WHERE action_id = ?").get(id).status, "failed", `${when}: hold kept`);
+  }
+});
+
+test("STEP 11 other failures keep the 24-hour wait: uncertain/submitted/mismatch, 502, timeout, other 4xx or 422 text, issue 422", async t => {
+  const cases = [
+    { status: "uncertain", result: ROUND_UNIT_422 }, { status: "submitted", result: ROUND_UNIT_422 }, { status: "mismatch", result: ROUND_UNIT_422 },
+    { status: "dispatching", result: ROUND_UNIT_422 },
+    { status: "failed", result: { ok: false, outcome: "uncertain", httpStatus: 502, error: "Cafe24 502" } },
+    { status: "failed", result: { ok: false, outcome: "uncertain", httpStatus: null, error: "No Cafe24 response (timeout or network). Verify; do not resend." } },
+    { status: "failed", result: { ok: false, outcome: "rejected", httpStatus: 503, error: "Cafe24 503" } },
+    { status: "failed", result: { ...ROUND_UNIT_422, httpStatus: 400 } },
+    { status: "failed", result: { ...ROUND_UNIT_422, httpStatus: "422" } },
+    { status: "failed", result: { ...ROUND_UNIT_422, error: "Invalid value. (parameter.discount_rate.benefit_percentage_round_unit)" } },
+    { status: "failed", result: { ...ROUND_UNIT_422, error: "Cafe24 422" } },
+    { status: "failed", result: { ...ROUND_UNIT_422, couponNo: "812" } },
+    { status: "failed", result: { ok: false, outcome: "rejected", error: "No matching reservation, or it was already dispatched" } }
+  ];
+  for (const c of cases) {
+    const s = setup(t);
+    const { id } = await failedLegacyCreate(s, c);
+    s.tick(23 * HOUR);
+    const rel = await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL);
+    assert.equal(rel.approvable, false, JSON.stringify(c));
+    assert.match(rel.blocked.join(), /less than 24 hours/, JSON.stringify(c));
+  }
+  // An issue refused with the same 422 text is not a create: the ledger-lag wait stays.
+  const s = setup(t, { onDispatch: async () => ROUND_UNIT_422 });
+  const id = await approved(s);
+  assert.equal((await s.flow.execute(id, ALL)).items[0].status, "failed");
+  s.tick(MIN);
+  assert.match((await s.flow.preview("release", { campaignId: "issue-release", actionId: id }, ALL)).blocked.join(), /less than 24 hours/);
+});

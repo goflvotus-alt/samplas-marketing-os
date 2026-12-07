@@ -276,9 +276,8 @@ test("STEP 08-E: a Cafe24 422 on create is failed and held, never resent; a corr
   delete h.cafe24.reject;
   const fixed = await h.flow.preview("create", { campaignId: "test-08e", spec: { ...spec, sites: ["WEB", "MOBILE", "APP"] } }, h.ctx);
   assert.equal(fixed.approvable, true, JSON.stringify(fixed.blocked));
-  // Release of the failed record: refused before 24 h, offered after 24 h when no coupon of that name exists.
-  assert.match((await h.flow.preview("release", { campaignId: "test-08e", actionId: first.actionId }, h.ctx)).blocked.join(), /less than 24 hours/);
-  h.clock.now += 24 * 3_600_000 + 60_000;
+  // Release of the failed record: STEP 11 offers it at once for this definite 422 required-field refusal when no coupon of
+  // that name exists (previously only after 24 h); other failures keep the wait (coupon-write.test.mjs STEP 11).
   const release = await h.flow.preview("release", { campaignId: "test-08e", actionId: first.actionId }, h.ctx);
   assert.equal(release.approvable, true, JSON.stringify(release.blocked));
   assert.equal(release.terms.keys.length, 1);
