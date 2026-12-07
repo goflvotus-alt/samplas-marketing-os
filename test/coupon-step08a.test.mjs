@@ -180,7 +180,7 @@ test("test coupon end to end: MCP create (every field) and MCP issue reach Cafe2
   assert.deepEqual([r.available_period_type, r.available_begin_datetime, r.available_end_datetime], ["F", "2026-12-04T00:00:00+09:00", "2026-12-31T23:59:00+09:00"]);
   for (const field of ["issue_limit", "issue_max_count", "same_user_reissue"]) assert.ok(!Object.hasOwn(r, field), field);
   assert.deepEqual([r.issue_type, r.issue_sub_type, r.send_sms_for_issue, r.send_email_for_issue, r.use_notification_when_login], ["M", "M", "F", "F", "F"]);
-  assert.deepEqual([r.benefit_type, r.discount_rate, r.discount_amount], ["B", { benefit_percentage: 10, benefit_percentage_max_price: 5000 }, undefined]);
+  assert.deepEqual([r.benefit_type, r.discount_rate, r.discount_amount], ["B", { benefit_percentage: 10, benefit_percentage_round_unit: 0.1, benefit_percentage_max_price: 5000 }, undefined]);
   assert.deepEqual([r.available_price_type, r.available_order_price_type, r.available_min_price], ["O", "U", 30000]);
   assert.deepEqual([r.available_scope, r.available_product, r.available_product_list, r.available_category], ["O", "I", [101, 102], "U"]);
   assert.deepEqual([r.issue_member_group_no, r.available_coupon_count_by_order], [2, 1]);

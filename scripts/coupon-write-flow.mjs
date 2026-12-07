@@ -383,10 +383,19 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     const shownMissing = missingTerms(couponTermsOf(built.request));
     if (shownMissing.length) blocked.push(`approval terms incomplete: ${shownMissing.join(", ")} missing from the request`);
-    // The old key included fields Cafe24 did not apply. Equivalent historical holds still prevent a second create.
+    // Version compatibility is only for duplicate detection. Approval and verification still use the stored payload.
     const holds = db.prepare("SELECT status, body FROM items WHERE key LIKE 'create:%' AND json_extract(body, '$.request.coupon_name') = ?")
-      .all(built.request.coupon_name).filter(row => isDeepStrictEqual(
-        applicableCreateFields(JSON.parse(row.body).request), built.request));
+      .all(built.request.coupon_name).filter(row => {
+        const stored = applicableCreateFields(JSON.parse(row.body).request);
+        if (stored.benefit_type === "B" && stored.discount_rate && built.request.benefit_type === "B" &&
+            !Object.hasOwn(stored.discount_rate, "benefit_percentage_round_unit")) {
+          return isDeepStrictEqual({
+            ...stored,
+            discount_rate: { ...stored.discount_rate, benefit_percentage_round_unit: built.request.discount_rate.benefit_percentage_round_unit }
+          }, built.request);
+        }
+        return isDeepStrictEqual(stored, built.request);
+      });
     if (holds.length) blocked.push(`the same create request already has a server record (${holds.map(r => r.status).join(", ")}); it is never resent`);
     const terms = { coupon: couponTermsOf(built.request), request: built.request, unsupported: built.unsupported };
     if (replacesCouponNo) {

@@ -7,7 +7,7 @@
 // body. claimDispatch moves it reserved -> dispatching once, so a replay or a parallel request never reaches Cafe24.
 // Cafe24 is called once, without retry. A timeout or 5xx is "uncertain": the caller must verify, never resend.
 import { isAuthorizedCouponRead } from "./coupon-read-api.mjs";
-import { DOWNLOAD_CREATE_FIELDS, isDownloadMemberCoupon, isManualMemberCoupon, validDownloadControls } from "./coupon-write-spec.mjs";
+import { DOWNLOAD_CREATE_FIELDS, RATE_ROUND_UNIT, isDownloadMemberCoupon, isManualMemberCoupon, validDownloadControls } from "./coupon-write-spec.mjs";
 import { payloadHash } from "./coupon-write-flow.mjs";
 
 export const COUPON_WRITE_PREFIX = "/api/coupon-writer/";
@@ -66,7 +66,8 @@ function route(method, rest, body) {
     if (r.available_period_type === "R" && !r.available_day_from_issued) return null;
     if (r.benefit_type === "A" ? !exactKeys(r.discount_amount, ["benefit_price"]) || r.discount_rate !== undefined
       : r.benefit_type === "B" ? !r.discount_rate?.benefit_percentage || r.discount_amount !== undefined
-        || Object.keys(r.discount_rate).some(k => !["benefit_percentage", "benefit_percentage_max_price"].includes(k)) : true) return null;
+        || r.discount_rate.benefit_percentage_round_unit !== RATE_ROUND_UNIT
+        || Object.keys(r.discount_rate).some(k => !["benefit_percentage", "benefit_percentage_round_unit", "benefit_percentage_max_price"].includes(k)) : true) return null;
     return { cafe24Method: "POST", cafe24Path: "/coupons", cafe24Body: { shop_no: 1, request: r } };
   }
   if (method === "POST" && (m = /^coupons\/(\d{1,30})\/issues$/.exec(rest))) {

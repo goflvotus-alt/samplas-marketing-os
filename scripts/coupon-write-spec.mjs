@@ -33,6 +33,8 @@ export function applicableCreateFields(request) {
     Object.fromEntries(Object.entries(request).filter(([field]) => !manualCreateLimits.has(field))) : request;
 }
 
+export const RATE_ROUND_UNIT = 0.1;
+
 export class SpecError extends Error {}
 const fail = message => { throw new SpecError(message); };
 const int = (value, min, max, label) => {
@@ -83,10 +85,9 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
     request.discount_amount = { benefit_price: int(b.amount, 100, 10_000_000, "benefit.amount") };
   } else if (b?.type === "RATE") {
     request.benefit_type = "B";
-    request.discount_rate = { benefit_percentage: int(b.percent, 1, 90, "benefit.percent") };
+    request.discount_rate = { benefit_percentage: int(b.percent, 1, 90, "benefit.percent"), benefit_percentage_round_unit: RATE_ROUND_UNIT };
     if (b.maxDiscount !== undefined) request.discount_rate.benefit_percentage_max_price = int(b.maxDiscount, 100, 10_000_000, "benefit.maxDiscount");
-    // The docs give no value list for benefit_percentage_round_unit (request: number, GET example "0.1"); not sent.
-    if (b.roundUnit !== undefined) fail("benefit.roundUnit is not supported: Cafe24 documents no values for it");
+    if (b.roundUnit !== undefined) fail(`benefit.roundUnit cannot be set; the no-cut unit is fixed at ${RATE_ROUND_UNIT}`);
   } else fail("benefit.type must be AMOUNT or RATE");
 
   const p = spec.availablePeriod;
