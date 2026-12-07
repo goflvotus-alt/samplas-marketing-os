@@ -102,6 +102,19 @@ test("P0/P1: only rule-listed path, query keys and fields of SAMPLAS assets pass
   assert.equal(await refuse("", { ids: "1,x", fields: "objective" }), "ids not allowed");
 });
 
+test("NEW COLLECTION: only GET 648461198260362?fields=filter is added; other sets and fields stay refused", async () => {
+  const ctx = context();
+  const refuse = (path, params = {}) => ctx.metaGraphReadRefusal(path, params, async () => { throw new Error("no lookup expected"); });
+  const set = "648461198260362";
+  assert.equal(await refuse(set, { fields: "filter" }), null);
+  assert.equal(await refuse(set), "fields not allowed");
+  for (const fields of ["id,name,product_count,filter", "filter,products", "filter{x}", "name"]) assert.equal(await refuse(set, { fields }), "fields not allowed", fields);
+  for (const params of [{ fields: "filter", limit: "1" }, { fields: "filter", access_token: "x" }, { fields: "filter", method: "POST" }]) assert.equal(await refuse(set, params), "query not allowed");
+  for (const path of [`${set}/products`, "1729035771952716", `${META.catalogId}/product_sets`, `${set}/`]) assert.equal(await refuse(path, { fields: "filter" }), "path not allowed", path);
+  const rule = ctx.metaGraphReadRules().find((r) => r.path === set);
+  assert.deepEqual(unwrap(ctx.projectGraphResponse(rule, { fields: "filter" }, { id: set, name: "NEW COLLECTION", filter: "{\"a\":1}", product_count: 9 })), { id: set, filter: "{\"a\":1}" });
+});
+
 test("graph-read route: internal Basic and GET first, refusal before any Graph call, sanitized response", () => {
   const route = section('if (url.pathname === "/api/meta/graph-read") {', 'if (url.pathname === "/api/meta/permissions-check") {');
   assert.match(route, /req\.method !== "GET" \|\| !env\.CAFE24_PROXY_BASIC_AUTH \|\| !isAuthorizedInternalRequest\(req\)/);

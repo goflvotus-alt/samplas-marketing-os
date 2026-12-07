@@ -8683,7 +8683,9 @@ function metaGraphReadRules() {
     ] : []),
     // META CATALOG INTEGRITY reads product_count and url (read-only; same catalog).
     { path: catalog, fields: "id,business,product_count" },
-    { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability,url", params: [...page, "filter"] }
+    { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability,url", params: [...page, "filter"] },
+    // NEW COLLECTION diagnosis (2026-12-07): that one product set's filter only, read-only.
+    { path: "648461198260362", fields: "filter" }
   ];
 }
 
