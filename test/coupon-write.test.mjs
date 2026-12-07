@@ -27,7 +27,7 @@ const HOUR = 60 * MIN;
 const sha256 = v => createHash("sha256").update(v).digest("hex");
 const kst = t => new Date(t + 9 * HOUR).toISOString().slice(0, 16);
 const activeCoupon = (extra = {}) => ({ coupon_no: COUPON, coupon_name: "VIP 10%", issue_type: "M", issue_sub_type: "M", issue_status: "active",
-  deleted: "F", benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", issue_member_group_no: null, ...extra });
+  deleted: "F", benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", issue_member_group_no: null, send_email_for_issue: "F", ...extra });
 const issueKey = `${COUPON}:goflvotus`;
 
 // Fake Cafe24 behind the adapter: coupons, members, the issue ledger, and what a write does to them.
@@ -152,7 +152,7 @@ test("issue preview blocks: unknown member, blacklisted, stopped/unknown coupon,
   s.fake.state.ledgerFails = true;
   assert.match((await s.flow.preview("issue", issueInput(), ALL)).blocked.join(), /ledger read incomplete/);
   for (const bad of [issueInput({ campaignId: "x" }), issueInput({ couponNo: "12a" }), issueInput({ memberIds: [] }),
-    issueInput({ memberIds: ["a,b"] }), issueInput({ memberIds: ["goflvotus", "other1"] })]) {
+    issueInput({ memberIds: ["a,b"] }), issueInput({ memberIds: batchIds(101) })]) {
     await assert.rejects(s.flow.preview("issue", bad, ALL), e => e.code === "VALIDATION_FAILED");
   }
 });
@@ -1260,4 +1260,183 @@ test("STEP 11 other failures keep the 24-hour wait: uncertain/submitted/mismatch
   assert.equal((await s.flow.execute(id, ALL)).items[0].status, "failed");
   s.tick(MIN);
   assert.match((await s.flow.preview("release", { campaignId: "issue-release", actionId: id }, ALL)).blocked.join(), /less than 24 hours/);
+});
+
+const batchIds = n => Array.from({ length: n }, (_, i) => `batch${String(i + 1).padStart(3, "0")}`);
+const batchMembers = ids => Object.fromEntries(ids.map(id => [id, { member_id: id, use_blacklist: "F" }]));
+
+test("MCP issues ten exact members under one approval and verifies every issue", async t => {
+  const ids = batchIds(10);
+  const s = setup(t, { members: batchMembers(ids) });
+  const ctx = { ...ALL, writeFlow: () => s.flow };
+  const preview = await runReadTool("preview_coupon_issue", issueInput({ memberIds: ids }), {}, ctx);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.equal(preview.data.approvable, true);
+  assert.deepEqual(preview.data.terms.memberIds, ids);
+  assert.equal(preview.data.terms.issueCount, 10);
+  assert.equal((await runReadTool("execute_coupon_action", { actionId: preview.data.actionId }, {}, ctx)).ok, false);
+  operatorApproves(s, preview.data.actionId);
+  const issued = await runReadTool("execute_coupon_action", { actionId: preview.data.actionId }, {}, ctx);
+  assert.equal(issued.data.outcome, "VERIFIED");
+  assert.deepEqual(s.fake.state.dispatched.map(d => d.body), ids.map(member_id => ({ member_id })));
+  assert.equal(s.flow.auditLog(preview.data.actionId).filter(e => e.event === "approved").length, 1);
+  const checked = await runReadTool("verify_coupon_action", { actionId: preview.data.actionId }, {}, ctx);
+  assert.ok(checked.data.items.every(item => item.status === "verified"));
+  assert.equal(s.fake.state.dispatched.length, 10);
+});
+
+test("batch limit and exclusions bind only the eligible distinct targets", async t => {
+  const ids = batchIds(101);
+  const members = batchMembers(ids.slice(0, 100));
+  const s = setup(t, { members });
+  const ctx = { ...ALL, writeFlow: () => s.flow };
+  const tool = COUPON_WRITE_TOOLS.find(t => t.name === "preview_coupon_issue");
+  assert.equal(tool.input.properties.memberIds.maxItems, 100);
+  assert.equal((await runReadTool("preview_coupon_issue", issueInput({ memberIds: ids.slice(0, 100) }), {}, ctx)).data.terms.issueCount, 100);
+  assert.equal((await runReadTool("preview_coupon_issue", issueInput({ memberIds: ids }), {}, ctx)).ok, false);
+  members[ids[2]].use_blacklist = "T";
+  s.fake.state.ledger[`${COUPON}:${ids[1]}`] = ["123"];
+  const p = await s.flow.preview("issue", issueInput({ memberIds: [...ids.slice(0, 3), ids[0], ids[100]] }), ALL);
+  assert.equal(p.approvable, true);
+  assert.deepEqual(p.terms.memberIds, [ids[0]]);
+  assert.equal(p.terms.issueCount, 1);
+  for (const pattern of [/duplicate/i, /already issued/i, /blacklisted/i, /not found/i]) {
+    assert.match(JSON.stringify(p.excluded), pattern);
+  }
+  operatorApproves(s, p.actionId);
+  const saved = JSON.parse(s.flow.db.prepare("SELECT input FROM actions WHERE id = ?").get(p.actionId).input);
+  saved.memberIds = [ids[3]];
+  s.flow.db.prepare("UPDATE actions SET input = ? WHERE id = ?").run(JSON.stringify(saved), p.actionId);
+  await assert.rejects(s.flow.execute(p.actionId, ALL), /changed after approval/);
+  assert.equal(s.fake.state.dispatched.length, 0);
+});
+
+test("overlapping batch approvals cannot dispatch a member twice or reserve half a losing batch", async t => {
+  const ids = batchIds(3);
+  const s = setup(t, { members: batchMembers(ids) });
+  const a = await approved(s, "issue", issueInput({ campaignId: "batch-first", memberIds: ids.slice(0, 2) }));
+  const b = await approved(s, "issue", issueInput({ campaignId: "batch-second", memberIds: ids.slice(1) }));
+  const outcomes = await Promise.allSettled([s.flow.execute(a, ALL), s.flow.execute(b, ALL)]);
+  assert.equal(outcomes.filter(x => x.status === "fulfilled").length, 1);
+  assert.equal(s.fake.state.dispatched.length, 2);
+  assert.equal(s.fake.state.dispatched.filter(d => d.body.member_id === ids[1]).length, 1);
+});
+
+test("batch stops before late duplicates or changed coupon conditions and keeps the first success", async t => {
+  const ids = batchIds(3);
+  for (const changed of ["ledger", "coupon"]) {
+    const s = setup(t, { members: batchMembers(ids), onDispatch: async (item, state) => {
+      if (item.body.member_id === ids[0]) {
+        if (changed === "ledger") state.ledger[`${COUPON}:${ids[1]}`] = ["321"];
+        else state.coupon.benefit_percentage = "11";
+      }
+      return null;
+    } });
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    const r = await s.flow.execute(id, ALL);
+    assert.deepEqual(r.items.map(i => i.status), ["verified", "not_sent", "not_sent"]);
+    assert.match(r.items[1].result.reason, new RegExp(changed));
+    assert.equal(s.fake.state.dispatched.length, 1);
+  }
+});
+
+test("batch ambiguous response never resends and the reopened store can verify recovery", async t => {
+  const ids = batchIds(3);
+  const s = setup(t, { members: batchMembers(ids), onDispatch: async (item, state) => {
+    if (item.body.member_id !== ids[1]) return null;
+    state.ledger[`${COUPON}:${ids[1]}`] = ["222"];
+    state.issued["222"] = NOW;
+    state.ledgerFails = true;
+    throw new Error("fixture timeout after possible write");
+  } });
+  const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+  const r = await s.flow.execute(id, ALL);
+  assert.deepEqual(r.items.map(i => i.status), ["submitted", "uncertain", "not_sent"]);
+  assert.equal(r.items[1].result.verification.reason, "issue ledger read incomplete");
+  // Model a crash after reservation but before the tail's local not_sent transition.
+  s.flow.db.prepare("UPDATE items SET status = 'reserved', result = NULL WHERE action_id = ? AND seq = 2").run(id);
+  s.flow.close();
+  s.fake.state.ledgerFails = false;
+  const reopened = openCouponWriteFlow({ path: s.path, adapter: s.fake.adapter, now: () => s.clock.now });
+  t.after(() => reopened.close());
+  const pending = await reopened.verify(id, ALL);
+  assert.deepEqual(pending.items.map(i => i.status), ["verified", "verified", "reserved"]);
+  assert.equal(pending.counts.pending, 1);
+  s.tick(11 * MIN);
+  assert.deepEqual((await reopened.verify(id, ALL)).items.map(i => i.status), ["verified", "verified", "not_sent"]);
+  await assert.rejects(reopened.execute(id, ALL), /already used/);
+  assert.equal(s.fake.state.dispatched.length, 2);
+});
+
+test("batch records a definitive rejection, and notification uncertainty prevents approval", async t => {
+  const ids = batchIds(3);
+  const s = setup(t, { members: batchMembers(ids), onDispatch: async item =>
+    item.body.member_id === ids[1] ? { outcome: "rejected", httpStatus: 422 } : null });
+  const p = issueInput({ memberIds: ids });
+  for (const email of ["T", undefined]) {
+    s.fake.state.coupon.send_email_for_issue = email;
+    assert.match((await s.flow.preview("issue", p, ALL)).blocked.join(), /email OFF/);
+  }
+  s.fake.state.coupon.send_email_for_issue = "F";
+  const id = await approved(s, "issue", p);
+  const r = await s.flow.execute(id, ALL);
+  assert.deepEqual(r.items.map(i => i.status), ["verified", "failed", "not_sent"]);
+  assert.equal((await s.flow.preview("issue", p, ALL)).approvable, false);
+  assert.equal(s.fake.state.dispatched.length, 2);
+});
+
+test("one approval verifies all 100 members, and a timeout at expiry never sends the tail", async t => {
+  const ids = batchIds(100);
+  for (const slow of [false, true]) {
+    let s;
+    s = setup(t, { members: batchMembers(ids), onDispatch: async item => {
+      if (slow && item.body.member_id === ids[49]) {
+        s.tick(30_000);
+        throw new Error("fixture gateway timeout");
+      }
+      if (slow && item.body.member_id === ids[48]) s.tick(9 * MIN + 31_000);
+      return null;
+    } });
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    const r = await s.flow.execute(id, ALL);
+    assert.equal(s.flow.auditLog(id).filter(e => e.event === "approved").length, 1);
+    assert.deepEqual(s.fake.state.dispatched.map(d => d.body.member_id), ids.slice(0, slow ? 50 : 100));
+    assert.deepEqual([r.counts.verified, r.counts.uncertain, r.counts.notSent], slow ? [49, 1, 50] : [100, 0, 0]);
+    await assert.rejects(s.flow.execute(id, ALL), /already used/);
+  }
+  const s = setup(t, { members: batchMembers(ids), onDispatch: async item => {
+    if (item.body.member_id === ids[48]) s.tick(10 * MIN);
+    return null;
+  } });
+  const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+  const r = await s.flow.execute(id, ALL);
+  assert.deepEqual([r.counts.verified, r.counts.notSent], [49, 51]);
+  assert.match(r.items[49].result.reason, /expired/);
+  assert.equal(s.fake.state.dispatched.length, 49);
+});
+
+test("a batch tail requires evidence, separate release and fresh approval; prior successes stay held", async t => {
+  const ids = batchIds(3);
+  let reject = true;
+  const s = setup(t, { members: batchMembers(ids), onDispatch: async item =>
+    reject && item.body.member_id === ids[1] ? { outcome: "rejected", httpStatus: 422 } : null });
+  const p = issueInput({ memberIds: ids });
+  const id = await approved(s, "issue", p);
+  assert.deepEqual((await s.flow.execute(id, ALL)).items.map(i => i.status), ["verified", "failed", "not_sent"]);
+  const release = { campaignId: "batch-release", actionId: id };
+  assert.equal((await s.flow.preview("release", release, ALL)).approvable, false);
+  s.tick(25 * HOUR);
+  const rel = await s.flow.preview("release", release, ALL);
+  assert.equal(rel.approvable, true);
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), { code: "NOT_APPROVED" });
+  assert.throws(() => operatorApproves(s, rel.actionId), { code: "EVIDENCE_REQUIRED" });
+  operatorApproves(s, rel.actionId, "samplas-operator", adminEvidence(s));
+  assert.deepEqual((await s.flow.execute(rel.actionId, ALL)).released, ids.slice(1).map(id => `issue:${COUPON}:${id}`));
+  const next = await s.flow.preview("issue", p, ALL);
+  assert.deepEqual(next.terms.memberIds, ids.slice(1));
+  await assert.rejects(s.flow.execute(next.actionId, ALL), { code: "NOT_APPROVED" });
+  reject = false;
+  operatorApproves(s, next.actionId);
+  assert.equal((await s.flow.execute(next.actionId, ALL)).counts.verified, 2);
+  assert.equal(s.fake.state.dispatched.filter(d => d.body.member_id === ids[0]).length, 1);
 });

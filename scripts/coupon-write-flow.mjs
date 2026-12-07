@@ -17,6 +17,7 @@ import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
 import { applicableCreateFields, isDownloadMemberCoupon, isManualMemberCoupon, legacyManualApprovalFields, buildCreateRequest, diffFields, flatCreate, SpecError, verifyFields } from "./coupon-write-spec.mjs";
 import { credentialIsActive, ensurePasskeyTables } from "./coupon-passkey.mjs";
 
+export const MAX_ISSUE_MEMBERS = 100;
 export const TTL_MS = 10 * 60 * 1000;
 // STEP 07-C: Cafe24 documents no upper bound for issue-ledger lag, so a release needs 24 hours since the last change,
 // an empty Cafe24 re-read AND the operator's recorded check of the admin issue history. Time alone never releases.
@@ -206,9 +207,12 @@ export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEna
     if (isDownloadMemberCoupon(request) && downloadWritesEnabled !== true) return false;
     if (status === "restart" && terms.coupon?.download &&
         (downloadWritesEnabled !== true || hasUnresolvedCreate(db, String(terms.couponNo), terms.coupon.name))) return false;
-    const issueCouponNo = /^issue:(\d+):/.exec(key)?.[1];
+    const issueTarget = /^issue:(\d+):(.+)$/.exec(key);
+    const issueCouponNo = issueTarget?.[1];
     if (issueCouponNo) {
       // The approved snapshot already carries the coupon name for reservations made by earlier versions.
+      if (terms.batchIssue && (String(terms.couponNo) !== issueCouponNo ||
+          !terms.memberIds?.includes(issueTarget[2]) || JSON.parse(item.body).member_id !== issueTarget[2])) return false;
       if (terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
     }
     return db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE key = ? AND status = 'reserved' AND payload_hash = ?")
@@ -303,7 +307,7 @@ export function verifyIssue(ledger, target, row, result) {
   return { next: "verified", evidence };
 }
 
-export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = 1, writesEnabled = () => true,
+export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = MAX_ISSUE_MEMBERS, writesEnabled = () => true,
   downloadWritesEnabled = () => false, releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
   const db = openStore(path);
   const tx = action => transaction(db, action);
@@ -323,13 +327,19 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (coupon.deleted === "T") blocked.push("coupon deleted");
     return { coupon, issuanceState, blocked };
   }
-  async function issueChecks({ couponNo, memberIds }) {
+  async function issueChecks({ couponNo, memberIds, batchIssue, campaignId }, selectEligible = false) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
     if (hasUnresolvedCreate(db, couponNo, coupon?.coupon_name)) {
       blocked.push("coupon has an unresolved coupon create approval; member issuance is blocked");
     }
     if (coupon) {
       if (issuanceState !== "ACTIVE") blocked.push(`coupon issuance state is ${issuanceState}, not ACTIVE`);
+      if (batchIssue && (String(coupon.coupon_no) !== couponNo || !isManualMemberCoupon(coupon))) {
+        blocked.push("batch issuance requires an exact M/M coupon");
+      }
+      if (batchIssue && coupon.send_email_for_issue !== "F") {
+        blocked.push("batch issuance requires confirmed coupon issue email OFF");
+      }
       if (coupon.issue_type !== "M") blocked.push(`coupon issue_type is ${coupon.issue_type ?? "missing"}, only M (target issue) is supported`);
     }
     // The grade field must be present in the Cafe24 coupon row: absent means the restriction cannot be checked.
@@ -342,9 +352,14 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       // Server hold first: any earlier request for this coupon and member, from any campaign, blocks until resolved.
       const holds = holdsFor(`issue:${couponNo}:${memberId}`);
       if (holds.length) reasons.push(`server record exists (${holds.map(r => r.status).join(", ")}); resolve it with verify or an approved release`);
-      const m = await adapter.readMember(memberId);
+      if (batchIssue) await adapter.paceIssueBatch?.();
+      const m = await adapter.readMember(memberId).catch(error => {
+        if (!batchIssue) throw error;
+        return { status: "UNVERIFIED" };
+      });
       if (m.status !== "FOUND") reasons.push(m.status === "NOT_FOUND" ? "member not found or withdrawn" : "member lookup unverified");
       else if (m.row?.use_blacklist === "T") reasons.push("member is blacklisted");
+      else if (batchIssue && (m.row?.member_id !== memberId || m.row?.use_blacklist !== "F")) reasons.push("member identity or blacklist status UNVERIFIED");
       // Grade restriction (STEP 07-G): a coupon limited to a member grade is issued only to members of that grade.
       else if (grade.restricted) {
         const memberGrade = m.row?.group_no === undefined || m.row?.group_no === null || m.row?.group_no === "" ? null : String(m.row.group_no);
@@ -352,18 +367,23 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         else if (memberGrade !== grade.no) reasons.push(`member grade ${memberGrade} is not the coupon's grade ${grade.no}`);
       }
       // Duplicate guard: the Cafe24 issue ledger for this coupon and member, never the held-coupon list.
+      if (batchIssue) await adapter.paceIssueBatch?.();
       const ledger = await adapter.readIssues(couponNo, memberId);
       if (!ledger.complete) reasons.push("issue ledger read incomplete or failed (UNVERIFIED)");
       else if (ledger.rows.some(r => r.member_id !== memberId)) reasons.push("issue ledger ignored the member filter (UNVERIFIED)");
       else if (ledger.rows.length) reasons.push(`already issued (issue_no ${ledger.rows.map(r => r.issue_no).join(", ")})`);
       members.push({ memberId, ok: !reasons.length, reasons });
     }
-    for (const m of members) if (!m.ok) blocked.push(`${m.memberId}: ${m.reasons.join("; ")}`);
+    const confirmed = selectEligible ? members.filter(m => m.ok).map(m => m.memberId) : memberIds;
+    if (!selectEligible || !confirmed.length) {
+      for (const m of members) if (!m.ok) blocked.push(`${m.memberId}: ${m.reasons.join("; ")}`);
+    }
     const shown = couponTermsOf(coupon);
     if (coupon && missingTerms(shown).length) blocked.push(`approval terms incomplete: ${missingTerms(shown).join(", ")} not readable`);
     if (shown?.period.type === "F" && Date.parse(shown.period.end ?? "") <= now()) blocked.push("coupon usable period has ended");
     return { blocked, conditionHash: conditionHash(coupon), members,
-      terms: { couponNo, coupon: shown, memberIds, issueCount: memberIds.length, issuanceState: issuanceState ?? null, issueSms: false } };
+      terms: { couponNo, coupon: shown, memberIds: confirmed, issueCount: confirmed.length, issuanceState: issuanceState ?? null, issueSms: false,
+        ...(batchIssue ? { batchIssue: true, campaignId, issueEmail: false } : {}) } };
   }
   async function statusChecks({ couponNo, status }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
@@ -470,12 +490,12 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   function validate(kind, input) {
     if (!CAMPAIGN_ID.test(String(input?.campaignId ?? ""))) refuse("VALIDATION_FAILED", "campaignId must be 3-64 letters, digits, _ or -");
     if (kind === "issue") {
-      if (!COUPON_NO.test(String(input.couponNo ?? ""))) refuse("VALIDATION_FAILED", "couponNo must be digits");
+      if (typeof input.couponNo !== "string" || !COUPON_NO.test(input.couponNo)) refuse("VALIDATION_FAILED", "couponNo must be digits");
       const ids = input.memberIds;
-      if (!Array.isArray(ids) || ids.length < 1 || ids.length > maxMembers || !ids.every(id => MEMBER_ID.test(String(id))) || new Set(ids).size !== ids.length) {
-        refuse("VALIDATION_FAILED", `memberIds must be 1-${maxMembers} distinct exact member IDs`);
+      if (!Array.isArray(ids) || ids.length < 1 || ids.length > Math.min(maxMembers, MAX_ISSUE_MEMBERS) || !ids.every(id => typeof id === "string" && MEMBER_ID.test(id))) {
+        refuse("VALIDATION_FAILED", `memberIds must contain 1-${Math.min(maxMembers, MAX_ISSUE_MEMBERS)} exact member IDs`);
       }
-      return { campaignId: input.campaignId, couponNo: input.couponNo, memberIds: [...ids].sort() };
+      return { campaignId: input.campaignId, couponNo: input.couponNo, memberIds: [...ids] };
     }
     if (kind === "status") {
       if (!COUPON_NO.test(String(input.couponNo ?? ""))) refuse("VALIDATION_FAILED", "couponNo must be digits");
@@ -508,7 +528,24 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   async function preview(kind, rawInput, ctx) {
     const input = validate(kind, rawInput);
     needScope(scopeKind(kind, input), ctx);
-    const checks = await checksFor[kind](input);
+    const excluded = [];
+    if (kind === "issue") {
+      const seen = new Set();
+      if (input.memberIds.length > 1) input.batchIssue = true;
+      input.memberIds = input.memberIds.filter(memberId => {
+        if (seen.has(memberId)) {
+          excluded.push({ memberId, reasons: ["duplicate input"] });
+          return false;
+        }
+        seen.add(memberId);
+        return true;
+      }).sort();
+    }
+    const checks = kind === "issue" ? await issueChecks(input, input.batchIssue === true) : await checksFor[kind](input);
+    if (input.batchIssue) {
+      excluded.push(...checks.members.filter(m => !m.ok).map(({ memberId, reasons }) => ({ memberId, reasons })));
+      input.memberIds = checks.terms.memberIds;
+    }
     const id = randomUUID();
     const approvable = !checks.blocked.length;
     const expires = now() + ttlMs;
@@ -518,7 +555,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       .run(id, kind, input.campaignId, actorOf(ctx), JSON.stringify(input), JSON.stringify(terms), requestHash, now(), expires, approvable ? "previewed" : "blocked");
     audit(actorOf(ctx), id, approvable ? "previewed" : "preview_blocked", { kind, input, blocked: checks.blocked });
     return { actionId: id, kind, approvable, approvalPath: approvable ? approvalPath(id) : null, expiresAt: new Date(expires).toISOString(),
-      blocked: checks.blocked, terms, ...(checks.members ? { members: checks.members } : {}) };
+      blocked: checks.blocked, terms, ...(checks.members ? { members: checks.members } : {}), ...(input.batchIssue ? { excluded } : {}) };
   }
 
   async function execute(actionId, ctx) {
@@ -555,6 +592,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       refuse("CONFLICT", `not executed: ${reasons.join("; ")}`);
     };
     const input = JSON.parse(a.input);
+    if (input.campaignId !== a.campaign) blockedState(["campaign changed after approval"]);
     const checks = await checksFor[a.kind](input);
     const changed = requestHashOf(a.kind, input, checks) !== a.request_hash;
     if (checks.blocked.length || changed) blockedState([...checks.blocked, ...(changed ? ["conditions or request changed after approval"] : [])]);
@@ -613,6 +651,25 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     let stop = false;
     for (const it of items) {
       if (stop) { setItem(it.key, a.id, ["reserved"], "not_sent", { reason: stop === true ? "stopped after an earlier uncertain or failed write" : stop }); continue; }
+      if (a.kind === "issue" && input.batchIssue) {
+        await adapter.paceIssueBatch?.();
+        const coupon = await adapter.readCoupon(it.target.couponNo).catch(() => null);
+        let reason;
+        if (!coupon || conditionHash(coupon) !== checks.conditionHash ||
+            !isDeepStrictEqual(couponTermsOf(coupon), checks.terms.coupon) || issuanceStateOf(coupon, now()).issuanceState !== "ACTIVE") {
+          reason = "pre-dispatch coupon conditions changed or are unverified";
+        } else {
+          await adapter.paceIssueBatch?.();
+          const ledger = await adapter.readIssues(it.target.couponNo, it.target.memberId).catch(() => null);
+          if (!ledger?.complete || !Array.isArray(ledger.rows) || ledger.rows.length) reason = "pre-dispatch ledger was not confirmed empty";
+        }
+        if (reason) {
+          setItem(it.key, a.id, ["reserved"], "not_sent", { reason });
+          audit(actorOf(ctx), a.id, "dispatch_refused", { key: it.key, reason });
+          stop = reason;
+          continue;
+        }
+      }
       // Right before each call: the approval must still be within its expiry and its passkey still enrolled.
       const unusable = approvalUsable(db, a.id, now());
       if (unusable) {
@@ -621,7 +678,10 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         audit(actorOf(ctx), a.id, "dispatch_refused", { key: it.key, reason: unusable });
         continue;
       }
-      const outcome = await adapter.dispatch({ key: it.key, method: it.method, path: it.path, body: it.body });
+      const sending = adapter.dispatch({ key: it.key, method: it.method, path: it.path, body: it.body });
+      const outcome = a.kind === "issue" && input.batchIssue ? await sending.catch(() => ({
+        outcome: "uncertain", httpStatus: null, error: "dispatch response unavailable; verify and never resend"
+      })) : await sending;
       // submitted: Cafe24 answered 2xx. rejected: a definite error answer, still kept as a hold. Anything else is uncertain.
       const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";
       setItem(it.key, a.id, ["reserved", "dispatching"], status, outcome);
@@ -686,7 +746,15 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (a.kind === "release") refuse("VALIDATION_FAILED", "a release has nothing to verify");
     needScope(a.kind, ctx);
     const rows = db.prepare("SELECT * FROM items WHERE action_id = ? ORDER BY seq").all(a.id);
+    const batchIssue = a.kind === "issue" && JSON.parse(a.terms).batchIssue === true;
     for (const row of rows) {
+      if (batchIssue && row.status === "reserved") {
+        const unusable = approvalUsable(db, a.id, now());
+        if (unusable && setItem(row.key, a.id, ["reserved"], "not_sent", { reason: unusable })) {
+          audit(actorOf(ctx), a.id, "dispatch_refused", { key: row.key, reason: unusable });
+        }
+        continue;
+      }
       const legacyCreate = a.kind === "create" && legacyManualApprovalFields(JSON.parse(row.body).request).length > 0;
       if (!["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status) &&
           !(legacyCreate && row.status === "verified")) continue;
@@ -695,6 +763,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       let next = null, evidence = null;
       try {
         if (a.kind === "issue") {
+          if (batchIssue) await adapter.paceIssueBatch?.();
           ({ next, evidence } = verifyIssue(await adapter.readIssues(target.couponNo, target.memberId), target, row, result));
         } else if (a.kind === "status") {
           const coupon = await adapter.readCoupon(target.couponNo);
@@ -716,7 +785,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       const verifiedResult = { ...result, ...(priorMismatch ? { priorMismatch } : {}), verification: evidence };
       // Same state again: refresh the evidence only, keeping "updated" as the time of the last state change (release age).
       let changed = 1;
-      if (next === row.status) {
+      if (next === row.status || (batchIssue && !next)) {
         changed = db.prepare("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
           .run(JSON.stringify(verifiedResult), row.key, a.id, row.status, row.updated).changes;
       } else if (next) {
@@ -740,9 +809,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     for (const i of items) delete i.target.before;
     const count = s => items.filter(i => i.status === s).length;
     const counts = { verified: count("verified"), failed: count("failed"), uncertain: count("uncertain") + count("dispatching"),
-      mismatch: count("mismatch"), notSent: count("not_sent"), submittedUnverified: count("submitted") };
+      mismatch: count("mismatch"), ...(count("reserved") ? { pending: count("reserved") } : {}), notSent: count("not_sent"), submittedUnverified: count("submitted") };
     const outcome = items.length && counts.verified === items.length ? "VERIFIED"
-      : counts.uncertain || counts.mismatch || counts.submittedUnverified ? "UNVERIFIED"
+      : counts.uncertain || counts.mismatch || counts.submittedUnverified || counts.pending ? "UNVERIFIED"
       : counts.verified ? "PARTIAL" : "FAILED";
     return { actionId: a.id, kind: a.kind, campaignId: a.campaign, approver: a.approver, state: a.state, outcome, counts, items };
   }

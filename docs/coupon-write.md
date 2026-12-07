@@ -543,3 +543,9 @@ GARAGE SALE receipt coupon request (M/M, RATE 10 %, no cap, no-cut 0.1, 90 days 
 ```
 
 Local arithmetic only, not a checkout result: an item priced 210,000 with a 50 % sale is 105,000; 10 % of that is 10,500, which leaves 94,500.
+
+### Batch issue · one approval, up to 100 submitted IDs
+
+The MCP and server accept 1–100 exact member IDs. For a list, preview deduplicates and returns exclusions with reasons, then binds only the eligible recipient list, coupon terms, campaign and per-recipient payloads to one approval. Viewing the protected approval screen still uses the existing passkey verification, followed by one signed approval for the batch. Batch requires an exact M/M coupon with confirmed issuance email off. The issue gateway retains the existing one-member request, one coupon, no duplication and SMS off. The Cafe24 schema lists one request object and 40 requests/sec, and supplies no maximum length for its documented member array. The batch does not use that array or change the existing tested one-member wire format.
+
+The flow rechecks the approved list before reserving it, then rechecks coupon conditions and the member ledger before each sequential POST. It stops on a refused or uncertain write or a failed pre-dispatch check. Existing per-coupon/member locks, expiry and passkey rechecks apply. Batch reads are paced in the MCP process. Verification uses GET only. On interruption, eligible reservations cannot be replayed: verify can report them as pending, or classify still-reserved items as not sent once the approval expires or is revoked. Dispatching and uncertain writes must be reconciled against the ledger. A separately approved release with the existing admin evidence is required where eligible; successful issues retain their holds.

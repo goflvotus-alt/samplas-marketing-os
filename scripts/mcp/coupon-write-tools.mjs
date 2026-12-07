@@ -1,3 +1,5 @@
+import { setTimeout as wait } from "node:timers/promises";
+import { MAX_ISSUE_MEMBERS } from "../coupon-write-flow.mjs";
 // COUPON DIRECTOR STEP 07 / 07-B: coupon write tools. Separate Auth0 permissions (coupon:create, coupon:update, coupon:issue);
 // read-only permissions never list or call these tools. Every write is PREVIEW -> OPERATOR APPROVAL -> EXECUTE (reserve,
 // one dispatch, verify) through scripts/coupon-write-flow.mjs. There is no MCP approve tool: a personal approver
@@ -96,8 +98,8 @@ export const COUPON_WRITE_TOOLS = [
   },
   {
     name: "preview_coupon_issue", title: "Preview issuing a coupon to exact members",
-    description: "Check the coupon is ACTIVE target-issue (M), each member exists and is not blacklisted, and the Cafe24 issue ledger shows no issue of this coupon to the member. Starts with one member per action. No SMS. Writes nothing.",
-    input: strict({ campaignId, couponNo, memberIds: { type: "array", minItems: 1, maxItems: 1, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$" } } },
+    description: "Check the coupon is ACTIVE target-issue (M), each member exists and is not blacklisted, and the Cafe24 issue ledger shows no issue of this coupon to the member. Accepts up to 100 IDs. Duplicate and ineligible IDs are excluded from the single approval. Batch requires confirmed email OFF; SMS is disabled. Writes nothing.",
+    input: strict({ campaignId, couponNo, memberIds: { type: "array", minItems: 1, maxItems: MAX_ISSUE_MEMBERS, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$" } } },
       ["campaignId", "couponNo", "memberIds"]),
     requiredScopes: ["coupon:issue"], annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_issue", async () => previewResult("preview_coupon_issue", await flowOf(ctx).preview("issue", args, ctx)))
@@ -127,9 +129,16 @@ export const COUPON_WRITE_TOOLS = [
 
 // Adapter from the MCP upstream client to the flow: reads use the existing coupon/member read gateways,
 // writes use the dedicated write gateway.
+let nextBatchRequestAt = 0;
 export function couponWriteAdapter(up, { findMember }) {
   const page = 100;
   return {
+    async paceIssueBatch() {
+      const now = Date.now();
+      const slot = Math.max(now, nextBatchRequestAt);
+      nextBatchRequestAt = slot + 100;
+      if (slot > now) await wait(slot - now);
+    },
     async readCoupon(no) {
       const body = await up.getCouponJson("/api/coupon-director/coupons", { shop_no: 1, coupon_no: no });
       if (!Array.isArray(body.coupons)) throw new ToolError("UPSTREAM_UNAVAILABLE", "coupon read incomplete");
