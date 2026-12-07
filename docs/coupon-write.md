@@ -513,3 +513,33 @@ Now:
 ### STEP 09 · Rate coupon rounding
 
 RATE create requests always include numeric `discount_rate.benefit_percentage_round_unit: 0.1` (no cuts), including requests without a maximum discount. The gateway requires that exact number. Missing values, other numbers and numeric strings are rejected before dispatch. The operator cannot supply `benefit.roundUnit`. The existing GET verification compares Cafe24's round unit (including the response string `"0.1"`) with the approved request. Missing or different values prevent verification. AMOUNT requests keep the existing fixed-amount payload.
+
+### STEP 10 · Discount basis (`available_amount_type`)
+
+Source: the Cafe24 docs `POST /coupons` OpenAPI schema (page chunk), versions 2026-06-01 (the version coupon writes send) and 2026-09-01 (latest), read 2026-12-07. Both versions define the field in the same way:
+
+- `available_amount_type`: string, `E` = payment amount before discounts (coupons excluded), `I` = payment amount after discounts (coupons excluded). Default `E`. The `GET /coupons` response also returns it.
+- `benefit_percentage_max_price`: number, minimum 0, maximum 999,999,999, optional. The docs do not say how "no maximum" is represented. A RATE create without `maxDiscount` therefore omits the field, as before. The stored value after creation is UNVERIFIED.
+- No `POST /coupons` field controls stacking with the member-grade discount. The mall-wide setting "쿠폰 할인 동시사용: 쿠폰만 사용" controls it and is not changed here.
+
+Changes:
+
+- The spec accepts `amountBasis`: `BEFORE_DISCOUNT` (sends `E`) or `AFTER_DISCOUNT` (sends `I`). It is M/M only and refused for D/M. If omitted, the field is not sent, so existing requests stay byte-identical.
+- The gateway accepts `available_amount_type` only as `E`/`I` on M/M.
+- The read projection returns `available_amount_type`. Create verification compares it when it was requested. A missing value leaves the create uncertain.
+- The approval terms and page show the basis ("할인 계산 기준") and show an omitted cap as "지정 안 함". Because the terms are part of the approval hash, a change of the coupon's basis between issue approval and execute blocks the issue.
+- Duplicate detection: when an older stored create request lacks the STEP 09 round unit, the new request's value is used for it. `available_amount_type` is ignored whenever either the stored or the new request lacks it, so neither adding it nor omitting it bypasses an unresolved record. Two explicit, different values (`E` vs `I`) remain different requests. Stored payloads, hashes, approvals and audit rows are not changed.
+- A coupon created without `maxDiscount` has no verified "unlimited" state. After a live create, check the maximum discount in the Cafe24 admin.
+- Actions previewed before this change carry terms without the basis. Executing them after deploy re-computes the terms and is refused as "changed after approval". Preview them again.
+
+GARAGE SALE receipt coupon request (M/M, RATE 10 %, no cap, no-cut 0.1, 90 days from issue, PC+mobile, 1 per order, notifications off):
+
+```json
+{"issue_type":"M","issue_sub_type":"M","send_sms_for_issue":"F","send_email_for_issue":"F","use_notification_when_login":"F",
+ "available_amount_type":"I","coupon_name":"<name>","benefit_type":"B",
+ "discount_rate":{"benefit_percentage":10,"benefit_percentage_round_unit":0.1},
+ "available_period_type":"R","available_day_from_issued":90,"available_site":["W","M"],"available_price_type":"U",
+ "available_scope":"O","available_product":"U","available_category":"U","available_coupon_count_by_order":1}
+```
+
+Local arithmetic only, not a checkout result: an item priced 210,000 with a 50 % sale is 105,000; 10 % of that is 10,500, which leaves 94,500.

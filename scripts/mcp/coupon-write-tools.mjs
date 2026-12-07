@@ -74,6 +74,8 @@ const createSpec = { type: "object", additionalProperties: false, required: ["na
     maxIssueCount: { type: "integer", minimum: 1, maximum: 999, description: "Required total issuance limit for D/M. M/M does not support a total issuance limit; omit for M/M." },
     allowSameMemberReissue: { type: "boolean", description: "Explicit choice required for D/M. Omit or set false for M/M." },
     maxUsesPerOrder: { type: "integer", minimum: 1, maximum: 10, description: "Coupons usable per order (default 1)" },
+    amountBasis: { type: "string", enum: ["BEFORE_DISCOUNT", "AFTER_DISCOUNT"],
+      description: "M/M only. Cafe24 available_amount_type: BEFORE_DISCOUNT = E (payment amount before other discounts, coupons excluded), AFTER_DISCOUNT = I (after other discounts, e.g. the sale price). Omitted = not sent; Cafe24 default E." },
     unsupported: { type: "object", additionalProperties: false, description: "Requests Cafe24 cannot do; reported in the preview, never sent",
       properties: { stackWithOtherDiscounts: { type: "boolean" }, issuePeriod: { type: "boolean" } } } } };
 

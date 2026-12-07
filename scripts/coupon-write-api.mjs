@@ -23,7 +23,7 @@ export const CREATE_FIELDS = new Set(["issue_type", "issue_sub_type", "send_sms_
   "available_period_type", "available_begin_datetime", "available_end_datetime", "available_day_from_issued", "available_price_type",
   "available_order_price_type", "available_min_price", "available_scope", "available_product", "available_product_list",
   "available_category", "available_category_list", "issue_member_group_no",
-  "available_coupon_count_by_order", ...DOWNLOAD_CREATE_FIELDS]);
+  "available_coupon_count_by_order", "available_amount_type", ...DOWNLOAD_CREATE_FIELDS]);
 
 function send(res, status, body) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -61,6 +61,8 @@ function route(method, rest, body) {
     } else if (!isManualMemberCoupon(r) || DOWNLOAD_CREATE_FIELDS.some(field => Object.hasOwn(r, field))) return null;
     // Documented required fields and shapes (docs 2026-06-01 schema, STEP 08-E): refused here, before any Cafe24 call.
     if (CREATE_REQUIRED.some(k => r[k] === undefined || r[k] === null || r[k] === "")) return null;
+    // STEP 10: documented enum E/I; M/M only (D/M is not extended).
+    if (r.available_amount_type !== undefined && (!["E", "I"].includes(r.available_amount_type) || !isManualMemberCoupon(r))) return null;
     if (!Array.isArray(r.available_site) || !r.available_site.length || r.available_site.some(x => !["W", "M", "P"].includes(x))) return null;
     if (r.available_period_type === "F" && !(r.available_begin_datetime && r.available_end_datetime)) return null;
     if (r.available_period_type === "R" && !r.available_day_from_issued) return null;

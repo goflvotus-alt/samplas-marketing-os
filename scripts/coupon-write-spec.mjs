@@ -8,6 +8,8 @@
 //   discount_rate {benefit_percentage, benefit_percentage_max_price}. GET /coupons returns them flat and
 //   available_site as a "W,M" string; flatCreate() and norm() compare the two forms.
 // M/M manual target and D/M member download creation are supported; SMS, e-mail and login alerts are forced off.
+// STEP 10: available_amount_type (적용 계산 기준; POST /coupons 2026-06-01 and 2026-09-01 schemas, enum E/I, default E):
+//   E = 할인(쿠폰 제외) 적용 전 결제 금액, I = 할인(쿠폰 제외) 적용 후 결제 금액. M/M only; omitted = not sent (Cafe24 default E).
 
 const ymdhm = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?\+09:00$/;
 const productNo = /^\d{1,10}$/;
@@ -34,6 +36,7 @@ export function applicableCreateFields(request) {
 }
 
 export const RATE_ROUND_UNIT = 0.1;
+export const AMOUNT_BASIS = { BEFORE_DISCOUNT: "E", AFTER_DISCOUNT: "I" };
 
 export class SpecError extends Error {}
 const fail = message => { throw new SpecError(message); };
@@ -52,7 +55,7 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("spec must be an object");
   const allowed = new Set(["name", "benefit", "availablePeriod", "sites", "minPurchase", "scope", "products", "categories",
     "memberGradeNo", "maxIssueCount", "allowSameMemberReissue", "maxUsesPerOrder", "unsupported",
-    "issuanceType", "showProductDetail", "maxIssueCountByUser"]);
+    "issuanceType", "showProductDetail", "maxIssueCountByUser", "amountBasis"]);
   for (const key of Object.keys(spec)) if (!allowed.has(key)) fail(`unknown spec field: ${key}`);
   const issuanceType = spec.issuanceType === undefined ? "MANUAL" : spec.issuanceType;
   if (!["MANUAL", "DOWNLOAD"].includes(issuanceType)) fail("issuanceType must be MANUAL or DOWNLOAD");
@@ -72,6 +75,11 @@ export function buildCreateRequest(spec, { now = Date.now() } = {}) {
       fail("Same-member reissue is not supported in the M/M flow");
     }
     if (spec.showProductDetail !== undefined || spec.maxIssueCountByUser !== undefined) fail("Download options are only supported for D/M");
+  }
+  if (spec.amountBasis !== undefined) {
+    if (download) fail("amountBasis is only supported for M/M");
+    if (!AMOUNT_BASIS[spec.amountBasis]) fail("amountBasis must be BEFORE_DISCOUNT or AFTER_DISCOUNT");
+    request.available_amount_type = AMOUNT_BASIS[spec.amountBasis];
   }
 
   const name = typeof spec.name === "string" ? spec.name.trim() : "";
@@ -149,7 +157,7 @@ export const COMPARED_FIELDS = ["coupon_name", "benefit_type", "benefit_price", 
   "available_day_from_issued", "available_price_type", "available_order_price_type", "available_min_price", "available_scope",
   "available_product", "available_product_list", "available_category", "available_category_list", "issue_type", "issue_sub_type",
   "issue_member_group_no", "issue_limit", "same_user_reissue", "issue_max_count", "available_coupon_count_by_order",
-  "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login",
+  "send_sms_for_issue", "send_email_for_issue", "use_notification_when_login", "available_amount_type",
   "show_product_detail", "issue_reserved", "issue_max_count_by_user"];
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)$/;
 // ponytail: Cafe24's list shape for available_product_list is unverified; numbers or {product_no|category_no} rows are accepted.
