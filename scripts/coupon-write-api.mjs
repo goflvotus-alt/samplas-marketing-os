@@ -73,11 +73,11 @@ function route(method, rest, body) {
     return { cafe24Method: "POST", cafe24Path: "/coupons", cafe24Body: { shop_no: 1, request: r } };
   }
   if (method === "POST" && (m = /^coupons\/(\d{1,30})\/issues$/.exec(rest))) {
-    // STEP 4-E: an array is the Native Bulk live test (docs: member_id is an array of strings): exactly two unique IDs.
+    // An array is Native Bulk (docs: member_id is an array of strings): 2-11 unique IDs (STEP 5).
     // Which IDs is fixed by the reservation claim (exact approved array, TEST coupon); scope stays M below.
     const ids = body?.member_id;
     if (!exactKeys(body, ["member_id"]) || !(Array.isArray(ids)
-      ? ids.length === 2 && ids.every(id => typeof id === "string" && MEMBER_ID.test(id)) && new Set(ids).size === 2
+      ? ids.length >= 2 && ids.length <= 11 && ids.every(id => typeof id === "string" && MEMBER_ID.test(id)) && new Set(ids).size === ids.length
       : MEMBER_ID.test(String(ids)))) return null;
     return { cafe24Method: "POST", cafe24Path: `/coupons/${m[1]}/issues`,
       cafe24Body: { shop_no: 1, request: { issued_member_scope: "M", member_id: body.member_id, send_sms_for_issue: "F",
