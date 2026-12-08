@@ -2102,3 +2102,19 @@ test("native bulk: issue evidence saved after the release checks blocks the appr
   answer({ outcome: "rejected", httpStatus: 422 });
   await running;
 });
+
+test("MCP: nativeBulk true passes argument validation as a boolean and reaches the native bulk preview; strings and numbers are refused", async t => {
+  const s = bulkSetup(t);
+  const ctx = { ...ALL, writeFlow: () => s.flow };
+  const preview = await runReadTool("preview_coupon_issue", bulkInput(), {}, ctx);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.deepEqual([preview.data.approvable, preview.data.terms.nativeBulk, preview.data.terms.memberIds], [true, true, BULK]);
+  const off = await runReadTool("preview_coupon_issue", bulkInput({ nativeBulk: false, campaignId: "test-native-bulk-off" }), {}, ctx);
+  assert.equal(off.ok, true, JSON.stringify(off));
+  assert.equal(off.data.terms.nativeBulk, undefined, "false keeps the sequential batch");
+  for (const bad of ["true", "false", 1, 0, null, {}]) {
+    const r = await runReadTool("preview_coupon_issue", bulkInput({ nativeBulk: bad }), {}, ctx);
+    assert.deepEqual([r.ok, r.error?.code], [false, "VALIDATION_FAILED"], JSON.stringify(bad));
+    assert.match(r.error.message, /nativeBulk: must be a boolean/);
+  }
+});

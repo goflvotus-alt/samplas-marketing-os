@@ -25,6 +25,8 @@ function checkValue(rule, value) {
     return null;
   }
   if (rule.type === "object") return value && typeof value === "object" && !Array.isArray(value) ? null : "must be an object";
+  // JSON true/false only (nativeBulk); "true", 1 and the like are refused, never coerced.
+  if (rule.type === "boolean") return typeof value === "boolean" ? null : "must be a boolean";
   if (rule.type === "integer") {
     if (!Number.isInteger(value)) return "must be an integer";
     if (value < rule.minimum) return `must be >= ${rule.minimum}`;
