@@ -61,6 +61,7 @@ function operationalMetadata(candidate, canonical, aliases = [], evidence = revi
   if (candidate.reviewReason === "CODE_NAME_CONFLICT") return none("CODE_NAME_CONFLICT");
   if (candidate.relatedCandidateIds?.length || candidate.reviewReason === "DUPLICATE_IDENTITY_CONFLICT") return none("DUPLICATE_IDENTITY_CONFLICT");
   if (candidate.collabCandidates?.length || ["COLLABORATION", "COLLAB_REVIEW"].includes(candidate.reviewReason)) return none("COLLAB_REVIEW");
+  if (candidate.reviewReason === "ECOUNT_ALIAS_REVIEW") return none("ECOUNT_ALIAS_REVIEW");
   if (candidate.reviewReason === "ALIAS_CONFLICT") return none("ALIAS_CONFLICT");
   if (candidate.reviewReason === "RECENT_AUTO_SEEDED_REVIEW") return {
     ...none("RECENT_AUTO_SEEDED_REVIEW"),

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -317,4 +318,73 @@ test("PERSONSOUL / UNDER THE SIGN / PRAYING type reuse is never reassigned by bu
       assert.equal(await readFile(join(dir, "brand-master.json"), "utf8"), masterBefore, `${args[2]} Brand Master untouched`);
     } finally { await rm(dir, { recursive: true, force: true }); }
   }
+});
+
+test("verified ECOUNT spellings onboard once, retain source spelling and review history", async () => {
+  const targets = [
+    ["B0000BER", "HARTEORDEMN", "HARTE ORDEMN", 12, 19],
+    ["B0000BFV", "GINZI", "GINJI", 8, 9]
+  ];
+  const sources = { canonical: { brands: [] }, cafe24Brands: [], products: [], ecountLines: [], ecountProducts: [] };
+  for (const [code, name, alias, productCount, rowCount] of targets) {
+    sources.cafe24Brands.push({ brand_code: code, brand_name: name });
+    for (let i = 0; i < productCount; i++) sources.products.push({ brand_code: code, brand_name: name, product_name: `[${name}] Style ${code} ${i}`, product_no: `${code}-${i}` });
+    for (let i = 0; i < rowCount; i++) sources.ecountProducts.push({ productCode: `${code}-ERP-${i}`, productName: `${alias} / Style ${code} ${i % productCount}` });
+  }
+  sources.ecountLines = [sources.ecountProducts[0]];
+  const { dir } = await setup(sources);
+  try {
+    const before = await queue.readPendingBrands(dir);
+    const pass = queue.detectPendingBrands(sources).candidates.find(c => c.sourceBrandCode === "B0000BFV");
+    assert.equal(pass.autoApprovalBlockReason, "ECOUNT_ALIAS_REVIEW");
+    assert.deepEqual(pass.ecountAliasReviewNames, ["GINJI"]);
+    assert.equal(queue.isAutoSafePendingDecision(pass, sources.canonical, sources), null);
+    const old = before.candidates.find(c => c.rawBrandName === "HARTE ORDEMN");
+    assert.ok(old);
+    assert.equal(before.candidates.find(c => c.sourceBrandCode === "B0000BFV").reviewReason, "ECOUNT_ALIAS_REVIEW");
+    const reviewedAliases = targets.map(([brandId, cafe24Name, alias]) => ({ brandId, cafe24Name, alias }));
+    const load = () => ({ ...sources, reviewedAliases });
+    const file = join(dir, "brand-master.json");
+    const files = ["brand-master.json", "intelligence/brand-aliases.json", "intelligence/brand-master-list.json", "pending-brand-queue.json"];
+    const hashes = () => Promise.all(files.map(async path => createHash("sha256").update(await readFile(join(dir, path))).digest("hex")));
+    const beforeHashes = await hashes();
+    const preview = await queue.refreshPendingBrands(dir, load, { dryRun: true, autoApprove: true, buildCompatibility: build });
+    assert.deepEqual(await hashes(), beforeHashes);
+    assert.deepEqual(await queue.readPendingBrands(dir), before);
+    for (const [code, , alias] of targets) {
+      const candidate = preview.candidates.find(c => c.sourceBrandCode === code);
+      assert.equal(candidate.source, "BOTH");
+      assert.equal(candidate.autoApprovalBlockReason, null);
+      assert.deepEqual(candidate.ecountVariants, [alias]);
+      assert.equal(queue.isAutoSafePendingDecision(candidate, sources.canonical, load())?.action, "NEW");
+      const stale = queue.detectPendingBrands({ ...load(), ecountLines: [], ecountProducts: [], previous: preview });
+      const staleCandidate = stale.candidates.find(c => c.id === candidate.id);
+      assert.equal(staleCandidate.source, "CAFE24");
+      assert.equal(staleCandidate.autoApprovalBlockReason, "ECOUNT_EVIDENCE_MISSING");
+      for (const patch of [{ heldAt: "2026-12-08" }, { collabCandidates: ["A", "B"] }, { requiresIdentitySplit: true }]) {
+        assert.equal(queue.isAutoSafePendingDecision({ ...candidate, ...patch }, sources.canonical, load()), null);
+      }
+      for (const patch of [
+        { ecountLines: [], ecountProducts: [] },
+        { aliases: [{ alias, brandId: "OTHER" }] },
+        { reviewedAliases: [...reviewedAliases, { alias, brandId: "OTHER", cafe24Name: "OTHER" }] },
+        { cafe24Brands: [...sources.cafe24Brands, { brand_code: code, brand_name: "Wrong owner" }] }
+      ]) assert.equal(queue.isAutoSafePendingDecision(candidate, sources.canonical, { ...load(), ...patch }), null);
+    }
+    const held = structuredClone(before);
+    held.candidates.find(c => c.id === old.id).heldAt = "2026-12-08";
+    const blocked = queue.detectPendingBrands({ ...load(), previous: held }).candidates.find(c => c.sourceBrandCode === "B0000BER");
+    assert.equal(blocked.autoApprovalBlockReason, "RELATED_CANDIDATES");
+    const result = await queue.refreshPendingBrands(dir, load, { autoApprove: true, buildCompatibility: build });
+    assert.deepEqual(result.onboarding.map(r => r.candidate.canonicalBrandCode).sort(), targets.map(([code]) => code));
+    const history = result.candidates.find(c => c.id === old.id);
+    assert.equal(history.status, "LINKED");
+    assert.equal(history.detectedAt, old.detectedAt);
+    assert.equal(history.canonicalBrandCode, "B0000BER");
+    const canonical = JSON.parse(await readFile(file, "utf8"));
+    for (const [code, , alias] of targets) assert.ok(canonical.brands.find(b => b.brand_code === code).name_aliases.includes(alias));
+    const repeated = await queue.refreshPendingBrands(dir, () => ({ ...load(), canonical }), { autoApprove: true, buildCompatibility: build });
+    assert.equal(repeated.onboarding.length, 0);
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), canonical);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
