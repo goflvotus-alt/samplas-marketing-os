@@ -15,7 +15,7 @@ import { buildCreateRequest, diffFields, verifyFields } from "../scripts/coupon-
 // How GET /coupons returns a created coupon (docs 2026-06-01): benefit values flat, available_site as "W,M".
 const cafe24Row = ({ discount_amount, discount_rate, available_site, ...rest }) => ({ ...rest, ...discount_amount, ...discount_rate,
   ...(available_site ? { available_site: available_site.join(",") } : {}) });
-import { COUPON_WRITE_TOOLS } from "../scripts/mcp/coupon-write-tools.mjs";
+import { COUPON_WRITE_TOOLS, couponWriteAdapter } from "../scripts/mcp/coupon-write-tools.mjs";
 import { READ_TOOLS, runReadTool } from "../scripts/mcp/read-tools.mjs";
 import { handleRpcMessage, toolDescriptors, visibleToolsForScopes } from "../scripts/mcp/mcp-route.mjs";
 
@@ -1486,4 +1486,70 @@ test("batch rechecks current member blacklist, existence and restricted grade be
     assert.deepEqual((await s.flow.execute(id, ALL)).items.map(item => item.status), ["verified", "not_sent"], changed);
     assert.equal(s.fake.state.dispatched.length, 1);
   }
+});
+
+test("batch reconciles an accepted issue missing from the member filter using a complete coupon ledger", async t => {
+  for (const mode of ["inline", "later", "partial", "count", "member", "coupon", "issueNo", "time", "later-time", "duplicate", "post-count"]) {
+    const ids = batchIds(2);
+    let fullReads = 0;
+    const s = setup(t, { members: batchMembers(ids), coupon: activeCoupon({ issued_count: "2" }) }, { waitForIssueRead: async () => {} });
+    const filtered = s.fake.adapter.readIssues;
+    s.fake.adapter.readIssues = async (no, id) => id === ids[0] ? { complete: true, rows: [] } : filtered(no, id);
+    let visible = mode !== "later";
+    const dispatch = s.fake.adapter.dispatch;
+    s.fake.adapter.dispatch = async item => {
+      const result = await dispatch(item);
+      return mode === "post-count" ? { ...result, count: 2 } : result;
+    };
+    s.fake.adapter.readAllIssues = async no => {
+      fullReads++;
+      if (!visible) return { complete: true, rows: [] };
+      const target = (await filtered(no, ids[0])).rows[0];
+      const other = { member_id: "other-fixture", issue_no: "811", coupon_no: COUPON, issued_date: new Date(NOW - HOUR).toISOString() };
+      if (mode === "member") target.member_id = "another-fixture";
+      if (mode === "coupon") target.coupon_no = "123";
+      if (mode === "issueNo") target.issue_no = "";
+      if (mode === "time") target.issued_date = new Date(NOW - MIN).toISOString();
+      if (mode === "later-time") target.issued_date = new Date(NOW + MIN).toISOString();
+      if (mode === "duplicate") other.issue_no = target.issue_no;
+      return { complete: mode !== "partial", rows: mode === "count" ? [target] : [other, target] };
+    };
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    const r = await s.flow.execute(id, ALL);
+    assert.equal(fullReads, mode === "post-count" ? 0 : 1, mode);
+    if (mode === "inline") {
+      assert.equal(r.outcome, "VERIFIED");
+      assert.equal(r.items[0].result.verification.source, "full_coupon_ledger");
+      assert.equal(s.fake.state.dispatched.length, 2);
+    } else {
+      assert.notEqual(r.items[0].status, "verified", mode);
+      assert.equal(r.items[1].status, "not_sent", mode);
+      assert.equal(s.fake.state.dispatched.length, 1);
+    }
+    if (mode === "later") {
+      visible = true;
+      const recovered = await s.flow.verify(id, ALL);
+      assert.deepEqual(recovered.items.map(i => i.status), ["verified", "not_sent"]);
+      assert.equal(recovered.items[0].result.verification.source, "full_coupon_ledger");
+      assert.equal(s.fake.state.dispatched.length, 1);
+    }
+  }
+});
+
+
+test("unfiltered issue adapter requires a short terminal page and never forwards member_id", async () => {
+  const queries = [];
+  let capped = false;
+  const adapter = couponWriteAdapter({ async getCouponJson(path, params) {
+    assert.equal(path, `/api/coupon-director/coupons/${COUPON}/issues`);
+    assert.equal(Object.hasOwn(params, "member_id"), false);
+    queries.push(params.offset);
+    return { issues: Array(capped || params.offset === 0 ? 100 : 1).fill({}) };
+  } }, {});
+  adapter.paceIssueBatch = async () => {};
+  const complete = await adapter.readAllIssues(COUPON);
+  assert.deepEqual([complete.complete, complete.rows.length, queries.splice(0)], [true, 101, [0, 100]]);
+  capped = true;
+  const limited = await adapter.readAllIssues(COUPON);
+  assert.deepEqual([limited.complete, limited.rows.length, queries], [false, 300, [0, 100, 200]]);
 });

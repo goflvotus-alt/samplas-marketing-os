@@ -279,6 +279,11 @@ export function recordApproval(db, { actionId, requestHash, formToken, approver,
 // issue, for exactly this member and coupon, with an issue_no, issued no earlier than the reservation (10-minute clock
 // skew allowed), and Cafe24 did not report another count. Anything else is a mismatch or stays unresolved.
 const ISSUE_SKEW_MS = 10 * 60 * 1000;
+function singleIssueCount(count, couponNo) {
+  return count === 1 || (count !== null && typeof count === "object" && !Array.isArray(count) &&
+    Object.keys(count).length === 1 && Object.hasOwn(count, couponNo) && count[couponNo] === 1);
+}
+
 export function verifyIssue(ledger, target, row, result) {
   if (!ledger?.complete) return { next: null, evidence: { reason: "issue ledger read incomplete" } };
   if (ledger.rows.some(r => r.member_id !== target.memberId)) return { next: null, evidence: { reason: "issue ledger ignored the member filter (UNVERIFIED)" } };
@@ -292,13 +297,9 @@ export function verifyIssue(ledger, target, row, result) {
   if (!/^\d{1,40}$/.test(issueNos[0])) problems.push(issueNos[0] ? "ledger issue_no is not a Cafe24 issue number" : "ledger row has no issue_no");
   if (issue.coupon_no !== undefined && issue.coupon_no !== null && issue.coupon_no !== "" && String(issue.coupon_no) !== String(target.couponNo)) problems.push("ledger row is for another coupon");
   if (Number.isFinite(issuedAt) && issuedAt < Number(target.reservedAt ?? 0) - ISSUE_SKEW_MS) problems.push("issue is older than this request");
-  const count = result?.count;
-  const couponNo = String(target.couponNo);
-  const keyedCountMatches = count !== null && typeof count === "object" && !Array.isArray(count) &&
-    Object.keys(count).length === 1 && Object.hasOwn(count, couponNo) && count[couponNo] === 1;
   // A lost response can still be resolved by the ledger. A submitted response must report exactly one issue.
-  const countRequired = row.status === "submitted" || result?.outcome === "submitted" || count != null;
-  if (countRequired && count !== 1 && !keyedCountMatches) {
+  const countRequired = row.status === "submitted" || result?.outcome === "submitted" || result?.count != null;
+  if (countRequired && !singleIssueCount(result?.count, target.couponNo)) {
     problems.push("Cafe24 count does not confirm exactly one issue for the target coupon");
   }
   const evidence = { issueNo: issueNos[0] || null, issuedDate: issue.issued_date ?? null };
@@ -710,22 +711,70 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   }
 
   async function verifyBatchIssue(item, actionId, outcome, ctx) {
-    let checked;
+    let checked, ledger;
     let attempts = 0;
     for (const delay of [0, ...ISSUE_READ_DELAYS_MS]) {
       if (delay) await waitForIssueRead(delay);
       await adapter.paceIssueBatch?.();
       attempts++;
-      const ledger = await adapter.readIssues(item.target.couponNo, item.target.memberId).catch(() => null);
+      ledger = await adapter.readIssues(item.target.couponNo, item.target.memberId).catch(() => null);
       const readable = ledger?.complete && Array.isArray(ledger.rows);
       checked = verifyIssue(readable ? ledger : null, item.target, { status: "submitted" }, outcome);
       if (!readable || ledger.rows.length) break;
     }
+    checked = await reconcileEmptyIssueLedger(ledger, checked, item.target, actionId, item.key, outcome);
     const status = checked.next ?? "uncertain";
     const evidence = { ...checked.evidence, attempts };
     const saved = setItem(item.key, actionId, ["submitted"], status, { ...outcome, verification: evidence });
     audit(actorOf(ctx), actionId, "verify", { key: item.key, result: saved ? status : "stale", evidence });
     return saved && status === "verified";
+  }
+
+  // A filtered empty result is not proof of absence. The full ledger is positive evidence only.
+  async function reconcileEmptyIssueLedger(filtered, checked, target, actionId, key, result) {
+    if (!filtered?.complete || !Array.isArray(filtered.rows) || filtered.rows.length || !adapter.readAllIssues ||
+        result?.outcome !== "submitted" || !(result.httpStatus >= 200 && result.httpStatus < 300) ||
+        !singleIssueCount(result.count, target.couponNo)) return checked;
+    const dispatch = db.prepare(`SELECT time FROM audit WHERE action_id = ? AND event = 'dispatch_submitted'
+      AND json_extract(detail, '$.key') = ? ORDER BY seq LIMIT 1`).get(actionId, key);
+    const reservedAt = target.reservedAt;
+    if (!Number.isFinite(reservedAt) || !dispatch || dispatch.time < reservedAt) return checked;
+
+    const unresolved = reason => ({ ...checked, evidence: { ...checked.evidence, fullLedger: reason } });
+    const readIssuedCount = async () => {
+      await adapter.paceIssueBatch?.();
+      const coupon = await adapter.readCoupon(target.couponNo);
+      const count = coupon?.issued_count;
+      return String(coupon?.coupon_no) === String(target.couponNo) &&
+        (typeof count === "string" || Number.isSafeInteger(count)) && /^\d{1,15}$/.test(String(count)) ? Number(count) : null;
+    };
+    try {
+      const before = await readIssuedCount();
+      if (before === null || before > 299) return unresolved("coupon issued_count unavailable or beyond scan budget");
+      const full = await adapter.readAllIssues(target.couponNo);
+      if (!full?.complete || !Array.isArray(full.rows) || full.rows.length !== before || before !== await readIssuedCount()) {
+        return unresolved("coupon issue pages incomplete or issued_count not reconciled");
+      }
+      const seen = new Set();
+      for (const row of full.rows) {
+        if (String(row?.coupon_no ?? "") !== String(target.couponNo) || typeof row.member_id !== "string" ||
+            !MEMBER_ID.test(row.member_id) || typeof row.issue_no !== "string" || !/^\d{1,40}$/.test(row.issue_no) ||
+            seen.has(row.issue_no)) return unresolved("coupon issue ledger has invalid or duplicate identities");
+        seen.add(row.issue_no);
+      }
+      const own = full.rows.filter(row => row.member_id === target.memberId);
+      if (own.length !== 1) return unresolved("coupon ledger does not contain exactly one issue for the member");
+      const issuedAt = Date.parse(own[0].issued_date ?? "");
+      // Cafe24 rounds issue times to seconds. An older or later issue cannot prove this dispatch.
+      if (!(issuedAt >= Math.floor(reservedAt / 1000) * 1000 && issuedAt <= dispatch.time)) {
+        return unresolved("issue time does not match the accepted dispatch window");
+      }
+      const verified = verifyIssue({ complete: true, rows: own }, target, { status: "submitted" }, result);
+      return verified.next === "verified" ?
+        { ...verified, evidence: { ...verified.evidence, source: "full_coupon_ledger", issuedCount: before } } : checked;
+    } catch {
+      return unresolved("coupon issue ledger read failed");
+    }
   }
 
   // Every item update names the action and the state it expects (STEP 07-G): a stale verify or release can never change
@@ -800,7 +849,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       try {
         if (a.kind === "issue") {
           if (batchIssue) await adapter.paceIssueBatch?.();
-          ({ next, evidence } = verifyIssue(await adapter.readIssues(target.couponNo, target.memberId), target, row, result));
+          const ledger = await adapter.readIssues(target.couponNo, target.memberId);
+          const checked = verifyIssue(ledger, target, row, result);
+          ({ next, evidence } = batchIssue ? await reconcileEmptyIssueLedger(ledger, checked, target, a.id, row.key, result) : checked);
         } else if (a.kind === "status") {
           const coupon = await adapter.readCoupon(target.couponNo);
           const state = coupon && String(coupon.coupon_no ?? "") === String(target.couponNo) ? issuanceStateOf(coupon, now()).issuanceState : null;
