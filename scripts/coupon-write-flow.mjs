@@ -23,6 +23,12 @@ export const TTL_MS = 10 * 60 * 1000;
 // STEP 07-C: Cafe24 documents no upper bound for issue-ledger lag, so a release needs 24 hours since the last change,
 // an empty Cafe24 re-read AND the operator's recorded check of the admin issue history. Time alone never releases.
 export const RELEASE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+// Test-mode release (off by default): an issue hold for a coupon this store classifies TEST (testCouponNos) AND a member
+// listed exactly in the server setting COUPON_TEST_RELEASE_MEMBERS skips only the waiting period. The ledger re-read,
+// admin evidence, passkey approval and every other check stay. No prefix of a campaign or member ID grants it.
+export function parseTestReleaseMembers(value) {
+  return [...new Set(String(value ?? "").split(",").map(id => id.trim()).filter(id => MEMBER_ID.test(id)))];
+}
 export const ADMIN_RESULT_NO_ISSUE = "NO_ISSUE_IN_ADMIN_HISTORY";
 export const KIND_SCOPE = { create: "coupon:create", status: "coupon:update", issue: "coupon:issue" };
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
@@ -327,7 +333,7 @@ function issueMemberProblem(member, memberId, gradeNo, batchIssue) {
 }
 
 export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = MAX_ISSUE_MEMBERS, writesEnabled = () => true,
-  downloadWritesEnabled = () => false, waitForIssueRead = wait, releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
+  downloadWritesEnabled = () => false, waitForIssueRead = wait, releaseMinAgeMs = RELEASE_MIN_AGE_MS, testReleaseMembers = () => [], approvalPath = id => `/api/coupon-approvals/${id}` }) {
   const db = openStore(path);
   const tx = action => transaction(db, action);
   const audit = (actor, actionId, event, detail) => auditRow(db, now(), actor, actionId, event, detail);
@@ -473,7 +479,10 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (!rows.length) blocked.push("no open server record for this action");
     // STEP 11: a create that Cafe24 definitely refused for a missing required field wrote nothing, so it needs no ledger-lag
     // wait. Every other failure (uncertain, submitted, mismatch, 5xx, timeout, other 4xx or 422 messages) keeps the wait.
-    const waitFor = row => target.kind === "create" && row.status === "failed" && requiredFieldRefusal(row.result) ? 0 : releaseMinAgeMs;
+    const testMembers = new Set(target.kind === "issue" ? testReleaseMembers() ?? [] : []);
+    const testCoupons = testMembers.size ? testCouponNos(db) : new Set();
+    const testExempt = row => { const t = JSON.parse(row.target); return testMembers.has(t.memberId) && testCoupons.has(String(t.couponNo)); };
+    const waitFor = row => (target.kind === "create" && row.status === "failed" && requiredFieldRefusal(row.result)) || testExempt(row) ? 0 : releaseMinAgeMs;
     for (const row of rows) {
       const t = JSON.parse(row.target);
       if (now() - row.updated < waitFor(row)) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 3_600_000} hours ago; wait, then verify`); continue; }
@@ -499,6 +508,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     return { blocked, conditionHash: sha(releasable), releasable, snapshot, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable,
       targets: rows.filter(row => releasable.includes(row.key)).map(row => ({ ...JSON.parse(row.target), status: row.status, before: undefined })),
       adminCheckNotBefore: new Date(latest).toISOString(),
+      // Shown on the approval page and bound by the request hash; absent unless the test-mode exemption applied.
+      ...(rows.some(testExempt) ? { testWaitExempt: rows.filter(row => releasable.includes(row.key) && testExempt(row)).map(row => row.key) } : {}),
       evidenceRequired: "Operator checks the Cafe24 admin issue history (쿠폰 발급내역) for each target and records time, result and a reference." } };
   }
   const checksFor = { issue: issueChecks, status: statusChecks, create: createChecks, release: releaseChecks };
