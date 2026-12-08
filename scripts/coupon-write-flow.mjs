@@ -210,7 +210,7 @@ function requiredFieldRefusal(resultText) {
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
-export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEnabled = false) {
+export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEnabled = false, testReleaseMembers = []) {
   return transaction(db, () => {
     const item = db.prepare(`SELECT i.action_id, i.body, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
       WHERE i.key = ? AND i.status = 'reserved' AND i.payload_hash = ?`).get(key, hash);
@@ -232,7 +232,9 @@ export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEna
       const rows = db.prepare("SELECT key, status FROM items WHERE action_id = ? ORDER BY seq").all(item.action_id);
       if (String(terms.couponNo) !== issueCouponNo || !Array.isArray(members) || !isDeepStrictEqual(JSON.parse(item.body).member_id, members) ||
           !isDeepStrictEqual(rows.map(r => r.key), members.map(m => `issue:${issueCouponNo}:${m}`)) || rows[0].key !== key ||
-          rows.some(r => r.status !== "reserved") || !testCouponNos(db).has(issueCouponNo) || terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+          rows.some(r => r.status !== "reserved") || !testCouponNos(db).has(issueCouponNo) ||
+          // STEP 6: the server allowlist is read again at claim time (the gateway passes COUPON_TEST_RELEASE_MEMBERS).
+          !members.every(m => testReleaseMembers.includes(m)) || terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
       const moved = db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE action_id = ? AND status = 'reserved'").run(now, item.action_id).changes;
       if (moved !== rows.length) throw new FlowError("CONFLICT", "native bulk claim raced");
       return true;
@@ -840,6 +842,16 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       .filter(row => ["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status));
     if (!open.length) return;
     const full = await readFullLedger(couponNo);
+    // STEP 6 same-second rule. Cafe24 stamps issue times in whole seconds, so an issue stamped with the second the POST
+    // started in may still be this POST's. It is accepted only as ONE batch: every approved member has exactly one row in
+    // the whole ledger, the issue numbers are distinct, and all rows carry that same second. The member check before the
+    // POST found no issue for any member, and with allow_duplication F an issue made by anyone else in that gap would
+    // have stopped Cafe24 from issuing that member, so the count of exactly n (checked per member below) rules it out.
+    const batchRows = full.rows ? terms.memberIds.map(m => full.rows.filter(r => r.member_id === m)) : [];
+    const batchSeconds = new Set(batchRows.map(rows => rows.length === 1 ? Date.parse(rows[0].issued_date ?? "") : NaN));
+    const sameSecondBatch = batchRows.length === terms.memberIds.length && batchRows.every(rows => rows.length === 1) &&
+      new Set(batchRows.map(rows => String(rows[0].issue_no))).size === terms.memberIds.length &&
+      batchSeconds.size === 1 && [...batchSeconds].every(t => Number.isFinite(t) && t % 1000 === 0);
     for (const row of open) {
       const target = JSON.parse(row.target);
       const result = JSON.parse(row.result ?? "null");
@@ -868,7 +880,15 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         Object.assign(evidence, { issueNo: String(issue.issue_no ?? ""), issuedDate: issue.issued_date ?? null });
         const same = String(issue.issue_no) === fullOwn[0].issue_no && /^\d{1,40}$/.test(String(issue.issue_no)) &&
           (issue.coupon_no == null || issue.coupon_no === "" || String(issue.coupon_no) === couponNo);
-        const inWindow = Number.isFinite(window?.sentAt) && issuedAt >= Math.ceil(window.sentAt / 1000) * 1000 && issuedAt <= window.answeredAt;
+        // Strictly inside: the whole stamped second lies in the window. Same second as the POST start: the second
+        // [issuedAt, issuedAt + 1000) overlaps the window and the batch rule above holds. Earlier seconds and anything
+        // stamped after the answer stay outside.
+        const sent = window?.sentAt;
+        const strictly = Number.isFinite(sent) && issuedAt >= Math.ceil(sent / 1000) * 1000 && issuedAt <= window.answeredAt;
+        const sameSecond = Number.isFinite(sent) && sameSecondBatch && batchSeconds.has(issuedAt) && issuedAt === Math.floor(sent / 1000) * 1000 &&
+          issuedAt <= window.answeredAt && row.status !== "uncertain";
+        const inWindow = strictly || sameSecond;
+        if (sameSecond && !strictly) evidence.windowRule = "same-second batch";
         if (!same) [next, evidence.reason] = ["mismatch", "member ledger and whole coupon ledger disagree"];
         else if (!inWindow) evidence.reason = "issue time not strictly inside this POST's window; stays unverified";
         else if (!countOk) [next, evidence.reason] = ["mismatch", "issued, but the Cafe24 answer does not confirm every member (partial or unknown)"];

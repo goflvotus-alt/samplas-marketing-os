@@ -131,7 +131,7 @@ import { resolveCrossBrandPeriodCutoff } from "./scripts/cross-brand-period-cuto
 import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-read-api.mjs";
 import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-read-api.mjs";
 import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } from "./scripts/coupon-write-api.mjs";
-import { claimDispatch, openStore as openCouponWriteStore } from "./scripts/coupon-write-flow.mjs";
+import { claimDispatch, openStore as openCouponWriteStore, parseTestReleaseMembers } from "./scripts/coupon-write-flow.mjs";
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
@@ -273,7 +273,8 @@ const server = isMainModule ? createServer(async (req, res) => {
       enabled: env.COUPON_WRITES === "on" && !env.CAFE24_PROXY_BASE_URL,
       downloadWritesEnabled: env.COUPON_DOWNLOAD_WRITES === "on",
       claim: (key, hash, downloadWritesEnabled) =>
-        claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash, Date.now(), downloadWritesEnabled),
+        claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash, Date.now(), downloadWritesEnabled,
+          parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS)),
       cafe24Write: cafe24CouponWrite });
     // STEP 07-G approval page: personal passkeys (WebAuthn, Touch ID) enrolled with a one-time shell invite
     // (scripts/coupon-passkey-admin.mjs). Loopback, Basic/Bearer credentials and the MCP bearer never approve.
