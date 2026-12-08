@@ -548,3 +548,20 @@ test("STEP 10 approval page shows the discount basis, an omitted cap and the no-
     for (const text of ["할인 계산 기준", label, "지정 안 함 (요청에 포함하지 않음)", "0.1", "발급일부터 90일", "PC 웹, 모바일 웹"]) assert.ok(res.body.includes(text), text);
   }
 });
+
+test("batch approval page shows ten recipients and binds them with one signed approval", async t => {
+  const ids = Array.from({ length: 10 }, (_, i) => `review${i}`);
+  const members = Object.fromEntries(ids.map(id => [id, { member_id: id, use_blacklist: "F" }]));
+  const s = setup(t, { members, coupon: { send_email_for_issue: "F" } });
+  const mac = authenticator();
+  await enroll(s, mac);
+  const p = await s.flow.preview("issue", issueInput(ids), ALL);
+  assert.equal(p.approvable, true);
+  const { terms, res } = await approveWith(s, p.actionId, mac);
+  assert.ok([200, 303].includes(res.status), res.body);
+  for (const value of [COUPON, "VIP 10%", ...ids, "10건", "SMS 발송 안 함", "이메일 발송 안 함"]) {
+    assert.ok(terms.body.includes(value), value);
+  }
+  assert.equal((await s.flow.execute(p.actionId, ALL)).counts.verified, 10);
+  assert.equal(s.flow.auditLog(p.actionId).filter(e => e.event === "approved").length, 1);
+});
