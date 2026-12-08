@@ -1814,7 +1814,7 @@ const TEST12 = Array.from({ length: 12 }, (_, i) => `tester${String(i + 1).padSt
 function bulkSetup(t, { flowOptions = {}, issue = BULK, count, lag = false, answer, test = true, members } = {}) {
   const lagged = [];
   const s = setup(t, { members: members ? batchMembers(members) : BULK_MEMBERS, onDispatch: async (item, state) => {
-    s.claims.push(claimDispatch(s.flow.db, item.key, payloadHash(item.method, item.path, item.body), s.clock.now));
+    s.claims.push(claimDispatch(s.flow.db, item.key, payloadHash(item.method, item.path, item.body), s.clock.now, false, (flowOptions.testReleaseMembers ?? (() => TEST_MEMBERS))()));
     if (!s.claims.at(-1)) return { outcome: "rejected", httpStatus: 409, error: "No matching reservation, or it was already dispatched" };
     if (answer) return answer(item, state);
     s.tick(400);
@@ -1890,7 +1890,7 @@ test("native bulk claim: a changed array, a non-lead item or a second claim neve
   const id = await approved(s, "issue", bulkInput());
   const tries = [];
   s.fake.adapter.dispatch = async item => {
-    const claim = (key, body) => claimDispatch(s.flow.db, key, payloadHash(item.method, item.path, body), s.clock.now);
+    const claim = (key, body, list = TEST_MEMBERS) => claimDispatch(s.flow.db, key, payloadHash(item.method, item.path, body), s.clock.now, false, list);
     // A stored reservation rewritten to another array (body and hash together) still differs from the approved terms.
     const forged = { member_id: ["goflvotus", "test1234"] };
     const setLead = body => s.flow.db.prepare("UPDATE items SET body = ?, payload_hash = ? WHERE key = ?").run(JSON.stringify(body), payloadHash(item.method, item.path, body), item.key);
@@ -1898,11 +1898,14 @@ test("native bulk claim: a changed array, a non-lead item or a second claim neve
     tries.push(claim(item.key, forged));
     setLead(item.body);
     tries.push(claim(item.key, { member_id: [...BULK].reverse() }), claim(item.key, { member_id: [...BULK, "goflvotus"] }),
-      claim(`issue:${COUPON}:test12345`, { member_id: "test12345", bulkOf: item.key }), claim(item.key, item.body), claim(item.key, item.body));
+      claim(`issue:${COUPON}:test12345`, { member_id: "test12345", bulkOf: item.key }),
+      // STEP 6: the claim reads the server allowlist itself; a member missing from it (or no list) refuses the POST.
+      claim(item.key, item.body, ["test1234"]), claim(item.key, item.body, []), claimDispatch(s.flow.db, item.key, payloadHash(item.method, item.path, item.body), s.clock.now),
+      claim(item.key, item.body), claim(item.key, item.body));
     return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: 2 } };
   };
   await s.flow.execute(id, ALL);
-  assert.deepEqual(tries, [false, false, false, false, true, false]);
+  assert.deepEqual(tries, [false, false, false, false, false, false, false, true, false]);
   // Gateway: the array passes unchanged with scope M; anything but two unique valid IDs is refused before the claim.
   const calls = [];
   const gw = async b => {
@@ -2182,25 +2185,110 @@ test("native bulk: issue evidence a verify stores while the POST is under way su
   assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /recorded evidence shows issue_no 9500/);
 });
 
-test("native bulk second precision: an issue stamped in the POST's own second stays SUBMITTED_UNVERIFIED with evidence; the next second verifies", async t => {
-  // Cafe24 rounds issue times down to whole seconds. The POST starts 300 ms into a second.
-  for (const [answerAfterMs, want] of [[400, "submitted"], [900, "verified"]]) {
-    const s = bulkSetup(t, { answer: async (item, state) => {
-      s.tick(answerAfterMs);
-      for (const [i, m] of BULK.entries()) {
-        const no = String(9600 + i);
-        state.issued[no] = Math.floor(s.clock.now / 1000) * 1000;
-        (state.ledger[`${COUPON}:${m}`] ||= []).push(no);
-      }
-      return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: 2 } };
-    } });
-    const id = await approved(s, "issue", bulkInput());
-    s.tick(300);
-    const report = await s.flow.execute(id, ALL);
-    assert.deepEqual(statusOf(report), { test1234: want, test12345: want }, `answer after ${answerAfterMs} ms`);
-    if (want === "submitted") {
-      assert.match(report.items[0].result.verification.reason, /not strictly inside/);
-      assert.deepEqual(report.items.map(i => i.result.verification.seenIssueNos), [["9600"], ["9601"]]);
+// ---- STEP 6: same-second issue times (Cafe24 stamps whole seconds) ----
+// Live case 2026-12-08 (action 871a7feb): POST 21:47:11.190, answer 21:47:11.508 (318 ms), Cafe24 issued_date 21:47:11.000.
+const SEC3 = ["goflvotus", "test1234", "test12345"];
+function secondSetup(t, { members = SEC3, stamp = sent => Math.floor(sent / 1000) * 1000, count, issue = members, answerMs = 318 } = {}) {
+  let sent;
+  const s = bulkSetup(t, { flowOptions: { testReleaseMembers: () => members }, members, answer: async (item, state) => {
+    sent = s.clock.now;
+    s.tick(answerMs);
+    for (const [i, m] of issue.entries()) {
+      const no = String(6086983483101831368n + BigInt(i));
+      state.issued[no] = typeof stamp === "function" ? stamp(sent, m) : stamp;
+      (state.ledger[`${COUPON}:${m}`] ||= []).push(no);
+    }
+    return { outcome: "submitted", httpStatus: 201, count: count ?? { [COUPON]: issue.length } };
+  } });
+  s.run = async (beforeExecute = () => {}) => {
+    const id = await approved(s, "issue", bulkInput({ memberIds: members }));
+    beforeExecute();
+    s.tick((1190 - (s.clock.now % 1000)) % 1000);
+    assert.equal(s.clock.now % 1000, 190);
+    return [id, await s.flow.execute(id, ALL)];
+  };
+  return s;
+}
+const statuses = report => report.items.map(i => i.status);
+
+test("STEP 6 live replay: 3 members, POST .190, answer .508, issued .000 of the same second -> VERIFIED 3/3 by the batch rule", async t => {
+  const s = secondSetup(t);
+  const [, report] = await s.run();
+  assert.deepEqual([report.outcome, report.counts.verified, s.fake.state.dispatched.length], ["VERIFIED", 3, 1]);
+  assert.ok(report.items.every(i => i.result.verification.windowRule === "same-second batch"));
+  assert.deepEqual(report.items.map(i => i.result.verification.issueNo), ["6086983483101831368", "6086983483101831369", "6086983483101831370"]);
+});
+
+test("STEP 6: the 2-member next-second case still verifies by the strict rule", async t => {
+  const s = secondSetup(t, { members: BULK, answerMs: 900, stamp: sent => Math.floor(sent / 1000) * 1000 + 1000 });
+  const [, report] = await s.run();
+  assert.deepEqual([report.outcome, report.counts.verified], ["VERIFIED", 2]);
+  assert.ok(report.items.every(i => i.result.verification.windowRule === undefined));
+});
+
+test("STEP 6: an earlier second, a time after the answer, a split second or a short count never verifies", async t => {
+  const cases = [
+    ["previous second", { stamp: sent => Math.floor(sent / 1000) * 1000 - 1000 }, ["submitted", "submitted", "submitted"]],
+    ["after the answer", { stamp: sent => Math.floor(sent / 1000) * 1000 + 1000 }, ["submitted", "submitted", "submitted"]],
+    ["one member in another second", { stamp: (sent, m) => Math.floor(sent / 1000) * 1000 - (m === "test12345" ? 1000 : 0) }, ["submitted", "submitted", "submitted"]],
+    ["count 2 for 3 members", { count: { [COUPON]: 2 } }, ["mismatch", "mismatch", "mismatch"]],
+    ["count 3 but only 2 issued", { issue: SEC3.slice(0, 2), count: { [COUPON]: 3 } }, ["submitted", "submitted", "submitted"]]
+  ];
+  for (const [name, options, want] of cases) {
+    const s = secondSetup(t, options);
+    const [id, report] = await s.run();
+    assert.deepEqual(statuses(report), want, name);
+    assert.equal(report.counts.verified, 0, name);
+    assert.equal(s.fake.state.dispatched.length, 1, name);
+    // Evidence of every issue seen is kept and blocks release.
+    s.tick(MIN);
+    if (report.items.some(i => i.result.verification.seenIssueNos?.length)) {
+      assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /issue_no|evidence|ledger/, name);
     }
   }
+});
+
+test("STEP 6: a same-second batch with a member issued twice or a lost answer stays unresolved", async t => {
+  const dup = secondSetup(t);
+  await assert.rejects(dup.run(() => {
+    dup.fake.state.ledger[`${COUPON}:test1234`] = ["6086983483101830001"];
+    dup.fake.state.issued["6086983483101830001"] = NOW;
+  }), /already issued \(issue_no 6086983483101830001\)/, "a pre-existing issue stops the POST");
+  assert.equal(dup.fake.state.dispatched.length, 0);
+  const lost = secondSetup(t);
+  const answer = lost.fake.adapter.dispatch;
+  lost.fake.adapter.dispatch = async item => { await answer(item); throw new Error("socket hang up"); };
+  const [, report] = await lost.run();
+  assert.deepEqual([report.counts.verified, report.items.every(i => i.status === "uncertain")], [0, true]);
+});
+
+test("STEP 6: the whole ledger must show the batch in the same second the member ledger shows", async t => {
+  const s = secondSetup(t);
+  const real = s.fake.adapter.readAllIssues;
+  const [, report] = await s.run(() => {
+    // After the POST the whole ledger stamps every row one second earlier than the member ledgers do.
+    s.fake.adapter.readAllIssues = async (...args) => {
+      const out = await real(...args);
+      if (!s.fake.state.dispatched.length) return out;
+      return { ...out, rows: out.rows.map(r => ({ ...r, issued_date: new Date(Date.parse(r.issued_date) - 1000).toISOString() })) };
+    };
+  });
+  assert.deepEqual([report.counts.verified, statuses(report)], [0, ["submitted", "submitted", "submitted"]]);
+});
+
+test("STEP 6 recovery: a same-second batch left SUBMITTED_UNVERIFIED by the old rule verifies by a read-only verify, no new POST", async t => {
+  const s = secondSetup(t);
+  // The record as the old rule left it in production: submitted, reason "not strictly inside".
+  const realVerify = s.fake.adapter.readAllIssues;
+  const [id, first] = await s.run(() => {
+    // Whole ledger lags only after the pre-dispatch check, so the first verify cannot decide.
+    s.fake.adapter.readAllIssues = async (...args) => (s.fake.state.dispatched.length ? { complete: false, rows: [] } : realVerify(...args));
+  });
+  assert.deepEqual(statuses(first), ["submitted", "submitted", "submitted"]);
+  s.flow.db.prepare("UPDATE items SET result = json_set(result, '$.verification.reason', ?) WHERE action_id = ?")
+    .run("issue time not strictly inside this POST's window; stays unverified", id);
+  s.fake.adapter.readAllIssues = realVerify;
+  s.tick(MIN);
+  const report = await s.flow.verify(id, ALL);
+  assert.deepEqual([report.outcome, report.counts.verified, s.fake.state.dispatched.length], ["VERIFIED", 3, 1]);
 });
