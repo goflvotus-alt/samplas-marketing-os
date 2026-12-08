@@ -2041,3 +2041,64 @@ test("direct gateway claim: an array body on a non-native-bulk reservation is re
   await s.flow.execute(id, ALL);
   assert.equal(s.forged, false);
 });
+
+test("native bulk: parallel verifies merge issue evidence; a later empty read never drops it", async t => {
+  const s = bulkSetup(t, { lag: true });
+  const id = await approved(s, "issue", bulkInput());
+  await s.flow.execute(id, ALL);
+  // Verify B reads empty ledgers, then stalls; verify A then sees the issues in the whole ledger only (member filter lags),
+  // which leaves both records submitted and stores their numbers; B finishes last from its older read.
+  let stall = true, resume;
+  const gate = new Promise(r => { resume = r; });
+  s.fake.adapter.readMemberCoupons = async () => { if (stall) { stall = false; await gate; } return { complete: true, rows: [] }; };
+  const b = s.flow.verify(id, ALL);
+  await new Promise(r => setTimeout(r, 5));
+  s.fake.adapter.readIssues = async () => ({ complete: true, rows: [] });
+  s.reflect();
+  await s.flow.verify(id, ALL);
+  resume();
+  const report = await b;
+  assert.deepEqual(statusOf(report), { test1234: "submitted", test12345: "submitted" });
+  assert.deepEqual(report.items.map(i => i.result.verification.seenIssueNos), [["9100"], ["9101"]]);
+  s.tick(MIN);
+  assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /recorded evidence shows issue_no 9100/);
+});
+
+test("native bulk: issue evidence saved after the release checks blocks the approved release; an in-flight POST cannot be released", async t => {
+  // A 4xx leaves both held with no evidence and empty ledgers: releasable at once under the TEST-mode rule.
+  const s = bulkSetup(t, { answer: async () => ({ outcome: "rejected", httpStatus: 422 }) });
+  const id = await approved(s, "issue", bulkInput());
+  await s.flow.execute(id, ALL);
+  s.tick(MIN);
+  const rel = await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL);
+  assert.equal(rel.approvable, true, JSON.stringify(rel.blocked));
+  operatorApproves(s, rel.actionId, "samplas-operator", adminEvidence(s));
+  // While the execute re-checks, a verify stores an issue number on the first record (status and updated unchanged).
+  const real = s.fake.adapter.readIssues;
+  s.fake.adapter.readIssues = async (no, m) => {
+    const key = `issue:${COUPON}:test1234`;
+    const row = s.flow.db.prepare("SELECT result FROM items WHERE key = ?").get(key);
+    const r = JSON.parse(row.result);
+    s.flow.db.prepare("UPDATE items SET result = ? WHERE key = ?").run(JSON.stringify({ ...r, verification: { seenIssueNos: ["9400"] } }), key);
+    return real(no, m);
+  };
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "CONFLICT" && /changed after the release checks/.test(e.message));
+  assert.equal(s.flow.db.prepare("SELECT COUNT(*) AS n FROM items WHERE action_id = ? AND status = 'released'").get(id).n, 0);
+
+  // POST in flight (claimed, no answer yet): a release preview gets no test-mode shortcut.
+  const s2 = bulkSetup(t);
+  const id2 = await approved(s2, "issue", bulkInput());
+  let answer;
+  s2.fake.adapter.dispatch = async item => {
+    claimDispatch(s2.flow.db, item.key, payloadHash(item.method, item.path, item.body), s2.clock.now);
+    return new Promise(r => { answer = r; });
+  };
+  const running = s2.flow.execute(id2, ALL);
+  while (!answer) await new Promise(r => setTimeout(r, 1));
+  s2.tick(MIN);
+  const inflight = await s2.flow.preview("release", { campaignId: "test-bulk-free", actionId: id2 }, ALL);
+  assert.equal(inflight.approvable, false);
+  assert.match(inflight.blocked.join("; "), /dispatching|changed less than 24 hours/);
+  answer({ outcome: "rejected", httpStatus: 422 });
+  await running;
+});

@@ -512,7 +512,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     // wait. Every other failure (uncertain, submitted, mismatch, 5xx, timeout, other 4xx or 422 messages) keeps the wait.
     const testMembers = new Set(target.kind === "issue" ? testReleaseMembers() ?? [] : []);
     const testCoupons = testMembers.size ? testCouponNos(db) : new Set();
-    const testExempt = row => { const t = JSON.parse(row.target); return testMembers.has(t.memberId) && testCoupons.has(String(t.couponNo)); };
+    // An in-flight record (reserved or dispatching: a POST may be under way) never gets the test-mode zero wait.
+    const testExempt = row => { const t = JSON.parse(row.target); return !["reserved", "dispatching"].includes(row.status) &&
+      testMembers.has(t.memberId) && testCoupons.has(String(t.couponNo)); };
     const waitFor = row => (target.kind === "create" && row.status === "failed" && requiredFieldRefusal(row.result)) || testExempt(row) ? 0 : releaseMinAgeMs;
     for (const row of rows) {
       const t = JSON.parse(row.target);
@@ -545,7 +547,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     const latest = Math.max(0, ...rows.map(row => row.updated + waitFor(row)));
     // Exact state each releasable record was checked in; the release changes only records still in that state.
-    const snapshot = Object.fromEntries(rows.filter(row => releasable.includes(row.key)).map(row => [row.key, { status: row.status, updated: row.updated }]));
+    // The stored result is part of it: issue evidence a verify saves after these checks blocks the release.
+    const snapshot = Object.fromEntries(rows.filter(row => releasable.includes(row.key)).map(row => [row.key, { status: row.status, updated: row.updated, result: row.result }]));
     return { blocked, conditionHash: sha(releasable), releasable, snapshot, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable,
       targets: rows.filter(row => releasable.includes(row.key)).map(row => ({ ...JSON.parse(row.target), status: row.status, before: undefined })),
       adminCheckNotBefore: new Date(latest).toISOString(),
@@ -679,8 +682,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         tx(() => {
           for (const key of checks.releasable) {
             const was = checks.snapshot[key];
-            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-              .run(`released:${randomUUID()}:${key}`, now(), key, input.actionId, was.status, was.updated).changes;
+            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ? AND result IS ?")
+              .run(`released:${randomUUID()}:${key}`, now(), key, input.actionId, was.status, was.updated, was.result ?? null).changes;
             if (changed !== 1) { raced = key; throw new FlowError("CONFLICT", "raced"); }
           }
           audit(actorOf(ctx), a.id, "released", { keys: checks.releasable, of: input.actionId, approver: a.approver, evidence: JSON.parse(a.evidence) });
@@ -854,13 +857,25 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         else if (!countOk) [next, evidence.reason] = ["mismatch", "issued, but the Cafe24 answer does not confirm every member (partial or unknown)"];
         else next = "verified";
       } else evidence.reason = own.length || fullOwn.length ? "issue visible in only one ledger; stays unverified" : "ledger not yet reflected (SUBMITTED_UNVERIFIED)";
-      const kept = { ...result, verification: evidence };
-      // mismatch is not undone here; an unresolved row keeps its status and "updated" (release age) when nothing is decided.
-      const changed = !next || next === row.status || row.status === "mismatch"
-        ? db.prepare("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-          .run(JSON.stringify(kept), row.key, a.id, row.status, row.updated).changes
-        : db.prepare("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-          .run(next, JSON.stringify(kept), now(), row.key, a.id, row.status, row.updated).changes;
+      // Merged under the write lock with the CURRENT record: a parallel verify's issue numbers are never dropped. If another
+      // writer changed the record since this read, its decision stands and only the issue numbers seen here are added.
+      const changed = tx(() => {
+        const cur = db.prepare("SELECT status, result, updated FROM items WHERE key = ? AND action_id = ?").get(row.key, a.id);
+        if (!cur) return 0;
+        const latest = JSON.parse(cur.result ?? "null") ?? {};
+        evidence.seenIssueNos = [...new Set([...(latest.verification?.seenIssueNos ?? []), ...evidence.seenIssueNos])];
+        const update = (sql, ...args) => db.prepare(sql).run(...args, row.key, a.id, cur.updated).changes;
+        if (cur.status !== row.status || cur.updated !== row.updated) {
+          update("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND updated = ?",
+            JSON.stringify({ ...latest, verification: { ...latest.verification, seenIssueNos: evidence.seenIssueNos } }));
+          return 0;
+        }
+        const kept = { ...latest, verification: evidence };
+        // mismatch is not undone here; an unresolved row keeps its status and "updated" (release age) when nothing is decided.
+        return !next || next === row.status || row.status === "mismatch"
+          ? update("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND updated = ?", JSON.stringify(kept))
+          : update("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND updated = ?", next, JSON.stringify(kept), now());
+      });
       audit(actorOf(ctx), a.id, "verify", { key: row.key, result: changed ? (row.status === "mismatch" ? "mismatch" : next ?? "unchanged") : "stale", evidence });
     }
   }
