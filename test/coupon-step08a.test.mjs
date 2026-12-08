@@ -205,7 +205,7 @@ test("test coupon end to end: MCP create (every field) and MCP issue reach Cafe2
 
 test("MCP schemas: issue and status inputs match what the gateway sends; status body is documented for PUT /coupons/{no}", () => {
   const tool = name => COUPON_WRITE_TOOLS.find(x => x.name === name).input;
-  assert.deepEqual(Object.keys(tool("preview_coupon_issue").properties).sort(), ["campaignId", "couponNo", "memberIds"]);
+  assert.deepEqual(Object.keys(tool("preview_coupon_issue").properties).sort(), ["campaignId", "couponNo", "memberIds", "nativeBulk"]);
   assert.deepEqual(tool("preview_coupon_status").properties.status.enum, ["pause", "restart"]);
   assert.deepEqual(docProblems({ status: "pause" }, DOC_PUT), []);
 });

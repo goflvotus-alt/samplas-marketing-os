@@ -29,6 +29,9 @@ export const RELEASE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 export function parseTestReleaseMembers(value) {
   return [...new Set(String(value ?? "").split(",").map(id => id.trim()).filter(id => MEMBER_ID.test(id)))];
 }
+// STEP 4-E Native Bulk live test (off unless the preview asks for nativeBulk): ONE POST with a member_id array, only for
+// exactly these members, each listed in COUPON_TEST_RELEASE_MEMBERS, and only for a coupon this store classifies TEST.
+export const NATIVE_BULK_TEST_MEMBERS = ["test1234", "test12345"];
 export const ADMIN_RESULT_NO_ISSUE = "NO_ISSUE_IN_ADMIN_HISTORY";
 export const KIND_SCOPE = { create: "coupon:create", status: "coupon:update", issue: "coupon:issue" };
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
@@ -216,6 +219,21 @@ export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEna
         (downloadWritesEnabled !== true || hasUnresolvedCreate(db, String(terms.couponNo), terms.coupon.name))) return false;
     const issueTarget = /^issue:(\d+):(.+)$/.exec(key);
     const issueCouponNo = issueTarget?.[1];
+    // An array body is only ever the Native Bulk POST: refused for any other action, and only for the fixed test pair.
+    if (issueCouponNo && (Array.isArray(JSON.parse(item.body).member_id) || terms.nativeBulk === true) &&
+        (terms.nativeBulk !== true || !isDeepStrictEqual(terms.memberIds, NATIVE_BULK_TEST_MEMBERS))) return false;
+    if (issueCouponNo && terms.nativeBulk === true) {
+      // Native Bulk: only the first member's item carries the POST, its array must be the approved list, and every member
+      // item of the action moves reserved -> dispatching together, so the one POST can never be claimed twice.
+      const members = terms.memberIds;
+      const rows = db.prepare("SELECT key, status FROM items WHERE action_id = ? ORDER BY seq").all(item.action_id);
+      if (String(terms.couponNo) !== issueCouponNo || !Array.isArray(members) || !isDeepStrictEqual(JSON.parse(item.body).member_id, members) ||
+          !isDeepStrictEqual(rows.map(r => r.key), members.map(m => `issue:${issueCouponNo}:${m}`)) || rows[0].key !== key ||
+          rows.some(r => r.status !== "reserved") || !testCouponNos(db).has(issueCouponNo) || terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+      const moved = db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE action_id = ? AND status = 'reserved'").run(now, item.action_id).changes;
+      if (moved !== rows.length) throw new FlowError("CONFLICT", "native bulk claim raced");
+      return true;
+    }
     if (issueCouponNo) {
       // The approved snapshot already carries the coupon name for reservations made by earlier versions.
       if (terms.batchIssue && (String(terms.couponNo) !== issueCouponNo ||
@@ -290,6 +308,12 @@ function singleIssueCount(count, couponNo) {
     Object.keys(count).length === 1 && Object.hasOwn(count, couponNo) && count[couponNo] === 1);
 }
 
+// Native Bulk: Cafe24 must report exactly n issues of this coupon (n, or { coupon_no: n }). Anything else is not success.
+function bulkIssueCount(count, couponNo, n) {
+  return count === n || (count !== null && typeof count === "object" && !Array.isArray(count) &&
+    Object.keys(count).length === 1 && Object.hasOwn(count, couponNo) && count[couponNo] === n);
+}
+
 export function verifyIssue(ledger, target, row, result) {
   if (!ledger?.complete) return { next: null, evidence: { reason: "issue ledger read incomplete" } };
   if (ledger.rows.some(r => r.member_id !== target.memberId)) return { next: null, evidence: { reason: "issue ledger ignored the member filter (UNVERIFIED)" } };
@@ -352,7 +376,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (coupon.deleted === "T") blocked.push("coupon deleted");
     return { coupon, issuanceState, blocked };
   }
-  async function issueChecks({ couponNo, memberIds, batchIssue, campaignId }, selectEligible = false) {
+  async function issueChecks({ couponNo, memberIds, batchIssue, campaignId, nativeBulk }, selectEligible = false) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
     if (hasUnresolvedCreate(db, couponNo, coupon?.coupon_name)) {
       blocked.push("coupon has an unresolved coupon create approval; member issuance is blocked");
@@ -396,6 +420,13 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       }
       members.push({ memberId, ok: !reasons.length, reasons });
     }
+    // Native Bulk gate, checked at preview AND again at execute (a setting change after approval blocks the POST).
+    if (nativeBulk) {
+      const allowed = new Set(testReleaseMembers() ?? []);
+      if (!isDeepStrictEqual([...memberIds].sort(), NATIVE_BULK_TEST_MEMBERS)) blocked.push(`native bulk is limited to exactly ${NATIVE_BULK_TEST_MEMBERS.join(", ")}`);
+      if (memberIds.some(memberId => !allowed.has(memberId))) blocked.push("native bulk members must each be listed in COUPON_TEST_RELEASE_MEMBERS");
+      if (!testCouponNos(db).has(String(couponNo))) blocked.push("native bulk requires a TEST coupon created by this flow under a test campaign");
+    }
     const confirmed = selectEligible ? members.filter(m => m.ok).map(m => m.memberId) : memberIds;
     if (!selectEligible || !confirmed.length) {
       for (const m of members) if (!m.ok) blocked.push(`${m.memberId}: ${m.reasons.join("; ")}`);
@@ -405,7 +436,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (shown?.period.type === "F" && Date.parse(shown.period.end ?? "") <= now()) blocked.push("coupon usable period has ended");
     return { blocked, conditionHash: conditionHash(coupon), members,
       terms: { couponNo, coupon: shown, memberIds: confirmed, issueCount: confirmed.length, issuanceState: issuanceState ?? null, issueSms: false,
-        ...(batchIssue ? { batchIssue: true, campaignId, issueEmail: false } : {}) } };
+        ...(batchIssue ? { batchIssue: true, campaignId, issueEmail: false } : {}), ...(nativeBulk ? { nativeBulk: true, nativeBulkPosts: 1 } : {}) } };
   }
   async function statusChecks({ couponNo, status }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
@@ -481,11 +512,23 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     // wait. Every other failure (uncertain, submitted, mismatch, 5xx, timeout, other 4xx or 422 messages) keeps the wait.
     const testMembers = new Set(target.kind === "issue" ? testReleaseMembers() ?? [] : []);
     const testCoupons = testMembers.size ? testCouponNos(db) : new Set();
-    const testExempt = row => { const t = JSON.parse(row.target); return testMembers.has(t.memberId) && testCoupons.has(String(t.couponNo)); };
+    // An in-flight record (reserved or dispatching: a POST may be under way) never gets the test-mode zero wait.
+    const testExempt = row => { const t = JSON.parse(row.target); return !["reserved", "dispatching"].includes(row.status) &&
+      testMembers.has(t.memberId) && testCoupons.has(String(t.couponNo)); };
     const waitFor = row => (target.kind === "create" && row.status === "failed" && requiredFieldRefusal(row.result)) || testExempt(row) ? 0 : releaseMinAgeMs;
     for (const row of rows) {
       const t = JSON.parse(row.target);
       if (now() - row.updated < waitFor(row)) { blocked.push(`${row.key}: changed less than ${releaseMinAgeMs / 3_600_000} hours ago; wait, then verify`); continue; }
+      if (target.kind === "issue" && t.nativeBulk) {
+        // Native Bulk: an issue seen by any earlier read, or now in the whole coupon ledger, keeps the hold even when the
+        // member-filtered ledger lags behind.
+        const seen = JSON.parse(row.result ?? "null")?.verification?.seenIssueNos ?? [];
+        if (seen.length) { blocked.push(`${row.key}: recorded evidence shows issue_no ${seen.join(", ")}; the hold stays`); continue; }
+        const full = await readFullLedger(t.couponNo);
+        if (full.reason) { blocked.push(`${row.key}: whole coupon issue ledger UNVERIFIED`); continue; }
+        const own = full.rows.filter(r => r.member_id === t.memberId);
+        if (own.length) { blocked.push(`${row.key}: whole coupon ledger shows issue_no ${own.map(r => r.issue_no).join(", ")}; run verify instead`); continue; }
+      }
       if (target.kind === "issue") {
         const ledger = await adapter.readIssues(t.couponNo, t.memberId);
         if (!ledger.complete || ledger.rows.some(r => r.member_id !== t.memberId)) blocked.push(`${row.key}: issue ledger UNVERIFIED`);
@@ -504,7 +547,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     const latest = Math.max(0, ...rows.map(row => row.updated + waitFor(row)));
     // Exact state each releasable record was checked in; the release changes only records still in that state.
-    const snapshot = Object.fromEntries(rows.filter(row => releasable.includes(row.key)).map(row => [row.key, { status: row.status, updated: row.updated }]));
+    // The stored result is part of it: issue evidence a verify saves after these checks blocks the release.
+    const snapshot = Object.fromEntries(rows.filter(row => releasable.includes(row.key)).map(row => [row.key, { status: row.status, updated: row.updated, result: row.result }]));
     return { blocked, conditionHash: sha(releasable), releasable, snapshot, terms: { releaseOf: actionId, targetKind: target.kind, keys: releasable,
       targets: rows.filter(row => releasable.includes(row.key)).map(row => ({ ...JSON.parse(row.target), status: row.status, before: undefined })),
       adminCheckNotBefore: new Date(latest).toISOString(),
@@ -522,7 +566,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (!Array.isArray(ids) || ids.length < 1 || ids.length > Math.min(maxMembers, MAX_ISSUE_MEMBERS) || !ids.every(id => typeof id === "string" && MEMBER_ID.test(id))) {
         refuse("VALIDATION_FAILED", `memberIds must contain 1-${Math.min(maxMembers, MAX_ISSUE_MEMBERS)} exact member IDs`);
       }
-      return { campaignId: input.campaignId, couponNo: input.couponNo, memberIds: [...ids] };
+      if (input.nativeBulk !== undefined && typeof input.nativeBulk !== "boolean") refuse("VALIDATION_FAILED", "nativeBulk must be true or false");
+      return { campaignId: input.campaignId, couponNo: input.couponNo, memberIds: [...ids], ...(input.nativeBulk === true ? { nativeBulk: true } : {}) };
     }
     if (kind === "status") {
       if (!COUPON_NO.test(String(input.couponNo ?? ""))) refuse("VALIDATION_FAILED", "couponNo must be digits");
@@ -540,6 +585,11 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   const scopeKind = (kind, input) => kind === "release" ? db.prepare("SELECT kind FROM actions WHERE id = ?").get(input.actionId)?.kind ?? "issue" : kind;
 
   function itemsFor(kind, input, checks) {
+    // Native Bulk: one hold per member as usual; only the first carries the POST (the approved array). The others name it
+    // and are never sent on their own (claimDispatch and the gateway refuse them).
+    if (kind === "issue" && input.nativeBulk) return input.memberIds.map((memberId, i) => ({ key: `issue:${input.couponNo}:${memberId}`,
+      target: { couponNo: input.couponNo, memberId, nativeBulk: true }, method: "POST", path: `/api/coupon-writer/coupons/${input.couponNo}/issues`,
+      body: i === 0 ? { member_id: [...input.memberIds] } : { member_id: memberId, bulkOf: `issue:${input.couponNo}:${input.memberIds[0]}` } }));
     if (kind === "issue") return input.memberIds.map(memberId => ({ key: `issue:${input.couponNo}:${memberId}`, target: { couponNo: input.couponNo, memberId },
       method: "POST", path: `/api/coupon-writer/coupons/${input.couponNo}/issues`, body: { member_id: memberId } }));
     if (kind === "status") return [{ key: `status:${input.couponNo}`, target: { couponNo: input.couponNo, status: input.status }, method: "PUT",
@@ -568,7 +618,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         return true;
       }).sort();
     }
-    const checks = kind === "issue" ? await issueChecks(input, input.batchIssue === true) : await checksFor[kind](input);
+    const checks = kind === "issue" ? await issueChecks(input, input.batchIssue === true && !input.nativeBulk) : await checksFor[kind](input);
     if (input.batchIssue) {
       excluded.push(...checks.members.filter(m => !m.ok).map(({ memberId, reasons }) => ({ memberId, reasons })));
       input.memberIds = checks.terms.memberIds;
@@ -632,8 +682,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         tx(() => {
           for (const key of checks.releasable) {
             const was = checks.snapshot[key];
-            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ?")
-              .run(`released:${randomUUID()}:${key}`, now(), key, input.actionId, was.status, was.updated).changes;
+            const changed = db.prepare("UPDATE items SET key = ?, status = 'released', updated = ? WHERE key = ? AND action_id = ? AND status = ? AND updated = ? AND result IS ?")
+              .run(`released:${randomUUID()}:${key}`, now(), key, input.actionId, was.status, was.updated, was.result ?? null).changes;
             if (changed !== 1) { raced = key; throw new FlowError("CONFLICT", "raced"); }
           }
           audit(actorOf(ctx), a.id, "released", { keys: checks.releasable, of: input.actionId, approver: a.approver, evidence: JSON.parse(a.evidence) });
@@ -675,31 +725,12 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (!/UNIQUE|constraint/i.test(String(e?.message))) throw e;
       blockedState(["a server record already exists for this target"]);
     }
+    if (a.kind === "issue" && input.nativeBulk) return executeNativeBulk(a, input, checks, items, ctx);
     let stop = false;
     for (const it of items) {
       if (stop) { setItem(it.key, a.id, ["reserved"], "not_sent", { reason: stop === true ? "stopped after an earlier uncertain or failed write" : stop }); continue; }
       if (a.kind === "issue" && input.batchIssue) {
-        await adapter.paceIssueBatch?.();
-        const coupon = await adapter.readCoupon(it.target.couponNo).catch(() => null);
-        let reason;
-        if (!coupon || conditionHash(coupon) !== checks.conditionHash ||
-            !isDeepStrictEqual(couponTermsOf(coupon), checks.terms.coupon) || issuanceStateOf(coupon, now()).issuanceState !== "ACTIVE") {
-          reason = "pre-dispatch coupon conditions changed or are unverified";
-        } else {
-          await adapter.paceIssueBatch?.();
-          const member = await adapter.readMember(it.target.memberId).catch(() => ({ status: "UNVERIFIED" }));
-          reason = issueMemberProblem(member, it.target.memberId, coupon.issue_member_group_no, true);
-          if (!reason) {
-            await adapter.paceIssueBatch?.();
-            const ledger = await adapter.readIssues(it.target.couponNo, it.target.memberId).catch(() => null);
-            if (!ledger?.complete || !Array.isArray(ledger.rows) || ledger.rows.length) reason = "pre-dispatch ledger was not confirmed empty";
-          }
-          if (!reason) {
-            const full = await readFullLedger(it.target.couponNo);
-            if (full.reason) reason = `pre-dispatch whole coupon ledger: ${full.reason}`;
-            else if (full.rows.some(r => r.member_id === it.target.memberId)) reason = "pre-dispatch whole coupon ledger already has an issue for this member";
-          }
-        }
+        const reason = await preDispatchProblem(it.target, checks);
         if (reason) {
           setItem(it.key, a.id, ["reserved"], "not_sent", { reason });
           audit(actorOf(ctx), a.id, "dispatch_refused", { key: it.key, reason });
@@ -732,6 +763,121 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     }
     db.prepare("UPDATE actions SET state = 'done' WHERE id = ?").run(a.id);
     return a.kind === "issue" && input.batchIssue ? report(a.id) : verify(a.id, ctx);
+  }
+
+  // Batch pre-dispatch re-check of one member, right before its POST: coupon conditions, member, member ledger, whole ledger.
+  async function preDispatchProblem(target, checks) {
+    await adapter.paceIssueBatch?.();
+    const coupon = await adapter.readCoupon(target.couponNo).catch(() => null);
+    if (!coupon || conditionHash(coupon) !== checks.conditionHash ||
+        !isDeepStrictEqual(couponTermsOf(coupon), checks.terms.coupon) || issuanceStateOf(coupon, now()).issuanceState !== "ACTIVE") {
+      return "pre-dispatch coupon conditions changed or are unverified";
+    }
+    await adapter.paceIssueBatch?.();
+    const member = await adapter.readMember(target.memberId).catch(() => ({ status: "UNVERIFIED" }));
+    const problem = issueMemberProblem(member, target.memberId, coupon.issue_member_group_no, true);
+    if (problem) return problem;
+    await adapter.paceIssueBatch?.();
+    const ledger = await adapter.readIssues(target.couponNo, target.memberId).catch(() => null);
+    if (!ledger?.complete || !Array.isArray(ledger.rows) || ledger.rows.length) return "pre-dispatch ledger was not confirmed empty";
+    const full = await readFullLedger(target.couponNo);
+    if (full.reason) return `pre-dispatch whole coupon ledger: ${full.reason}`;
+    if (full.rows.some(r => r.member_id === target.memberId)) return "pre-dispatch whole coupon ledger already has an issue for this member";
+    return null;
+  }
+
+  // Native Bulk (STEP 4-E): every member passes the batch pre-dispatch re-check, then ONE POST carries the approved array.
+  // No retry: a refusal, error or lost answer leaves every member held. Success is judged only by verifyNativeBulk.
+  async function executeNativeBulk(a, input, checks, items, ctx) {
+    const keys = items.map(it => it.key);
+    let reason = null;
+    for (const it of items) if ((reason = await preDispatchProblem(it.target, checks))) break;
+    reason ||= approvalUsable(db, a.id, now());
+    if (reason) {
+      for (const it of items) setItem(it.key, a.id, ["reserved"], "not_sent", { reason });
+      audit(actorOf(ctx), a.id, "dispatch_refused", { keys, reason });
+    } else {
+      const lead = items[0];
+      const sentAt = now();
+      audit(actorOf(ctx), a.id, "dispatch_started", { key: lead.key, keys, nativeBulk: true });
+      const outcome = await adapter.dispatch({ key: lead.key, method: lead.method, path: lead.path, body: lead.body }).catch(() => ({
+        outcome: "uncertain", httpStatus: null, error: "dispatch response unavailable; verify and never resend" }));
+      const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";
+      const result = { ...outcome, nativeBulk: { lead: lead.key, memberIds: [...input.memberIds], sentAt, answeredAt: now() } };
+      for (const it of items) setItem(it.key, a.id, ["reserved", "dispatching"], status, result);
+      audit(actorOf(ctx), a.id, `dispatch_${status}`, { key: lead.key, keys, httpStatus: outcome.httpStatus ?? null, count: outcome.count ?? null });
+    }
+    db.prepare("UPDATE actions SET state = 'done' WHERE id = ?").run(a.id);
+    if (!reason) await verifyNativeBulk(a, ctx);
+    return report(a.id);
+  }
+
+  // Read-only. A member is VERIFIED only when Cafe24 answered 2xx with a count of exactly every member AND the member ledger
+  // and the whole coupon ledger each show exactly one issue, the same issue_no, issued strictly inside this POST's window.
+  // A row not yet visible stays SUBMITTED_UNVERIFIED; an issue seen without a confirming count is kept as mismatch with its
+  // issue number (a hold the release check refuses while the ledger shows it). Member coupons are recorded as evidence only.
+  async function verifyNativeBulk(a, ctx) {
+    const terms = JSON.parse(a.terms);
+    const couponNo = String(terms.couponNo);
+    const open = db.prepare("SELECT * FROM items WHERE action_id = ? ORDER BY seq").all(a.id)
+      .filter(row => ["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status));
+    if (!open.length) return;
+    const full = await readFullLedger(couponNo);
+    for (const row of open) {
+      const target = JSON.parse(row.target);
+      const result = JSON.parse(row.result ?? "null");
+      const window = result?.nativeBulk;
+      const countOk = result?.outcome === "submitted" && result.httpStatus >= 200 && result.httpStatus < 300 &&
+        bulkIssueCount(result.count, couponNo, terms.memberIds.length);
+      await adapter.paceIssueBatch?.();
+      const ledger = await adapter.readIssues(couponNo, target.memberId).catch(() => null);
+      const held = adapter.readMemberCoupons ? await adapter.readMemberCoupons(target.memberId).catch(() => null) : null;
+      const readable = ledger?.complete === true && Array.isArray(ledger.rows) && ledger.rows.every(r => r.member_id === target.memberId);
+      const own = readable ? ledger.rows : [];
+      const fullOwn = full.rows ? full.rows.filter(r => r.member_id === target.memberId) : [];
+      const evidence = { httpStatus: result?.httpStatus ?? null, count: result?.count ?? null, countConfirmed: countOk,
+        memberLedger: readable ? own.map(r => ({ issueNo: String(r.issue_no ?? ""), issuedDate: r.issued_date ?? null })) : "UNREADABLE",
+        fullLedger: full.reason ?? { issuedCount: full.issuedCount, issueNos: fullOwn.map(r => r.issue_no) },
+        memberCoupons: !held ? "NOT_READ" : held.complete ? held.rows.filter(c => String(c.coupon_no) === couponNo).map(c => String(c.issue_no ?? "")) : "INCOMPLETE" };
+      // Every issue number any read has shown for this member is kept across verifies: later lag never erases evidence.
+      evidence.seenIssueNos = [...new Set([...(result?.verification?.seenIssueNos ?? []), ...own.map(r => String(r.issue_no ?? "")),
+        ...fullOwn.map(r => String(r.issue_no)), ...(Array.isArray(evidence.memberCoupons) ? evidence.memberCoupons : [])].filter(Boolean))];
+      let next = null;
+      if (own.length > 1 || fullOwn.length > 1) [next, evidence.reason] = ["mismatch", "more than one issue for this member"];
+      else if (!readable || full.reason) evidence.reason = "ledger read incomplete; stays unverified";
+      else if (own.length === 1 && fullOwn.length === 1) {
+        const issue = own[0];
+        const issuedAt = Date.parse(issue.issued_date ?? "");
+        Object.assign(evidence, { issueNo: String(issue.issue_no ?? ""), issuedDate: issue.issued_date ?? null });
+        const same = String(issue.issue_no) === fullOwn[0].issue_no && /^\d{1,40}$/.test(String(issue.issue_no)) &&
+          (issue.coupon_no == null || issue.coupon_no === "" || String(issue.coupon_no) === couponNo);
+        const inWindow = Number.isFinite(window?.sentAt) && issuedAt >= Math.ceil(window.sentAt / 1000) * 1000 && issuedAt <= window.answeredAt;
+        if (!same) [next, evidence.reason] = ["mismatch", "member ledger and whole coupon ledger disagree"];
+        else if (!inWindow) evidence.reason = "issue time not strictly inside this POST's window; stays unverified";
+        else if (!countOk) [next, evidence.reason] = ["mismatch", "issued, but the Cafe24 answer does not confirm every member (partial or unknown)"];
+        else next = "verified";
+      } else evidence.reason = own.length || fullOwn.length ? "issue visible in only one ledger; stays unverified" : "ledger not yet reflected (SUBMITTED_UNVERIFIED)";
+      // Merged under the write lock with the CURRENT record: a parallel verify's issue numbers are never dropped. If another
+      // writer changed the record since this read, its decision stands and only the issue numbers seen here are added.
+      const changed = tx(() => {
+        const cur = db.prepare("SELECT status, result, updated FROM items WHERE key = ? AND action_id = ?").get(row.key, a.id);
+        if (!cur) return 0;
+        const latest = JSON.parse(cur.result ?? "null") ?? {};
+        evidence.seenIssueNos = [...new Set([...(latest.verification?.seenIssueNos ?? []), ...evidence.seenIssueNos])];
+        const update = (sql, ...args) => db.prepare(sql).run(...args, row.key, a.id, cur.updated).changes;
+        if (cur.status !== row.status || cur.updated !== row.updated) {
+          update("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND updated = ?",
+            JSON.stringify({ ...latest, verification: { ...latest.verification, seenIssueNos: evidence.seenIssueNos } }));
+          return 0;
+        }
+        const kept = { ...latest, verification: evidence };
+        // mismatch is not undone here; an unresolved row keeps its status and "updated" (release age) when nothing is decided.
+        return !next || next === row.status || row.status === "mismatch"
+          ? update("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND updated = ?", JSON.stringify(kept))
+          : update("UPDATE items SET status = ?, result = ?, updated = ? WHERE key = ? AND action_id = ? AND updated = ?", next, JSON.stringify(kept), now());
+      });
+      audit(actorOf(ctx), a.id, "verify", { key: row.key, result: changed ? (row.status === "mismatch" ? "mismatch" : next ?? "unchanged") : "stale", evidence });
+    }
   }
 
   async function verifyBatchIssue(item, actionId, outcome, ctx) {
@@ -870,6 +1016,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     needScope(a.kind, ctx);
     const rows = db.prepare("SELECT * FROM items WHERE action_id = ? ORDER BY seq").all(a.id);
     const batchIssue = a.kind === "issue" && JSON.parse(a.terms).batchIssue === true;
+    const nativeBulk = a.kind === "issue" && JSON.parse(a.terms).nativeBulk === true;
     for (const row of rows) {
       if (batchIssue && row.status === "reserved") {
         const unusable = approvalUsable(db, a.id, now());
@@ -878,6 +1025,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         }
         continue;
       }
+      if (nativeBulk) continue;
       const legacyCreate = a.kind === "create" && legacyManualApprovalFields(JSON.parse(row.body).request).length > 0;
       if (!["submitted", "uncertain", "dispatching", "mismatch"].includes(row.status) &&
           !(legacyCreate && row.status === "verified")) continue;
@@ -924,6 +1072,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       }
       audit(actorOf(ctx), a.id, "verify", { key: row.key, result: changed ? next ?? "unchanged" : "stale (record changed meanwhile; nothing written)", evidence });
     }
+    if (nativeBulk) await verifyNativeBulk(a, ctx);
     return report(a.id);
   }
 
