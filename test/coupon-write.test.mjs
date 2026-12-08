@@ -15,7 +15,7 @@ import { buildCreateRequest, diffFields, verifyFields } from "../scripts/coupon-
 // How GET /coupons returns a created coupon (docs 2026-06-01): benefit values flat, available_site as "W,M".
 const cafe24Row = ({ discount_amount, discount_rate, available_site, ...rest }) => ({ ...rest, ...discount_amount, ...discount_rate,
   ...(available_site ? { available_site: available_site.join(",") } : {}) });
-import { COUPON_WRITE_TOOLS } from "../scripts/mcp/coupon-write-tools.mjs";
+import { COUPON_WRITE_TOOLS, couponWriteAdapter } from "../scripts/mcp/coupon-write-tools.mjs";
 import { READ_TOOLS, runReadTool } from "../scripts/mcp/read-tools.mjs";
 import { handleRpcMessage, toolDescriptors, visibleToolsForScopes } from "../scripts/mcp/mcp-route.mjs";
 
@@ -37,8 +37,15 @@ function fakeCafe24({ coupon = activeCoupon(), members = { goflvotus: { member_i
   const issuedDate = no => new Date(state.issued[no] ?? clock.now).toISOString();
   for (const nos of Object.values(state.ledger)) for (const no of nos) state.issued[no] = NOW - 30 * 24 * HOUR;
   const all = () => [state.coupon, ...state.others, ...state.created].filter(Boolean);
+  // The whole ledger of one coupon; Cafe24's issued_count follows it unless a test pins one.
+  const couponRows = no => Object.entries(state.ledger).filter(([k]) => k.startsWith(`${no}:`))
+    .flatMap(([k, nos]) => nos.map(issue_no => ({ issue_no, member_id: k.slice(String(no).length + 1), coupon_no: String(no), issued_date: issuedDate(issue_no) })));
   const adapter = {
-    async readCoupon(no) { return all().find(c => String(c.coupon_no) === String(no)) ?? null; },
+    async readCoupon(no) {
+      const c = all().find(c => String(c.coupon_no) === String(no));
+      return !c || Object.hasOwn(c, "issued_count") ? c ?? null : { ...c, issued_count: String(couponRows(no).length) };
+    },
+    async readAllIssues(no) { return state.ledgerFails ? { complete: false, rows: [] } : { complete: true, rows: couponRows(no) }; },
     async readMember(id) { return members[id] ? { status: "FOUND", row: members[id] } : { status: "NOT_FOUND", row: null }; },
     async readIssues(no, id) {
       if (state.ledgerFails) return { complete: false, rows: [] };
@@ -1458,6 +1465,12 @@ test("batch verifies each accepted issue before the next POST, retrying only emp
       if (mode === "mismatch") ledger.rows[0].coupon_no = "123";
       return ledger;
     };
+    // "empty": the issue is missing from the whole ledger too, so nothing can confirm it.
+    const whole = s.fake.adapter.readAllIssues;
+    s.fake.adapter.readAllIssues = async no => {
+      const full = await whole(no);
+      return mode === "empty" && s.fake.state.dispatched.length ? { ...full, rows: full.rows.filter(r => r.member_id !== ids[0]) } : full;
+    };
     const id = await approved(s, "issue", issueInput({ memberIds: ids }));
     const r = await s.flow.execute(id, ALL);
     const expected = { empty: ["mismatch", "not_sent"], delayed: ["verified", "verified"],
@@ -1486,4 +1499,210 @@ test("batch rechecks current member blacklist, existence and restricted grade be
     assert.deepEqual((await s.flow.execute(id, ALL)).items.map(item => item.status), ["verified", "not_sent"], changed);
     assert.equal(s.fake.state.dispatched.length, 1);
   }
+});
+
+test("batch reconciles an accepted issue missing from the member filter using a complete coupon ledger", async t => {
+  for (const mode of ["inline", "later", "partial", "count", "member", "coupon", "issueNo", "time", "later-time", "same-second", "duplicate", "post-count"]) {
+    const ids = batchIds(2);
+    const s = setup(t, { members: batchMembers(ids), ledger: { [`${COUPON}:other-fixture`]: ["811"] } }, { waitForIssueRead: async () => {} });
+    const filtered = s.fake.adapter.readIssues;
+    s.fake.adapter.readIssues = async (no, id) => id === ids[0] ? { complete: true, rows: [] } : filtered(no, id);
+    let visible = mode !== "later", reconcileReads = 0;
+    const dispatch = s.fake.adapter.dispatch;
+    s.fake.adapter.dispatch = async item => {
+      const result = await dispatch(item);
+      return mode === "post-count" ? { ...result, count: 2 } : result;
+    };
+    const whole = s.fake.adapter.readAllIssues;
+    s.fake.adapter.readAllIssues = async no => {
+      const full = await whole(no);
+      if (s.fake.state.dispatched.length !== 1) return full;
+      reconcileReads++;
+      const target = full.rows.find(r => r.member_id === ids[0]);
+      const other = full.rows.find(r => r.member_id === "other-fixture");
+      if (!visible) return { complete: true, rows: [other] };
+      if (mode === "member") target.member_id = "another-fixture";
+      if (mode === "coupon") target.coupon_no = "123";
+      if (mode === "issueNo") target.issue_no = "";
+      if (mode === "time") target.issued_date = new Date(NOW - MIN).toISOString();
+      if (mode === "later-time") target.issued_date = new Date(NOW + MIN).toISOString();
+      if (mode === "duplicate") other.issue_no = target.issue_no;
+      // Sent at x.300 s and issued in that second: Cafe24 shows x.000, which an issue just before the send would also show.
+      if (mode === "same-second") target.issued_date = new Date(Math.floor(s.clock.now / 1000) * 1000).toISOString();
+      return { complete: mode !== "partial", rows: mode === "count" ? [target] : [other, target] };
+    };
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    if (mode === "same-second") s.tick(300);
+    const r = await s.flow.execute(id, ALL);
+    if (mode === "inline") {
+      assert.equal(r.outcome, "VERIFIED");
+      assert.equal(r.items[0].result.verification.source, "full_coupon_ledger");
+      assert.equal(s.fake.state.dispatched.length, 2);
+    } else {
+      assert.notEqual(r.items[0].status, "verified", mode);
+      assert.equal(r.items[1].status, "not_sent", mode);
+      assert.equal(s.fake.state.dispatched.length, 1);
+      assert.equal(reconcileReads, mode === "post-count" ? 0 : 1, mode);
+    }
+    if (mode === "later") {
+      visible = true;
+      const recovered = await s.flow.verify(id, ALL);
+      assert.deepEqual(recovered.items.map(i => i.status), ["verified", "not_sent"]);
+      assert.equal(recovered.items[0].result.verification.source, "full_coupon_ledger");
+      assert.equal(s.fake.state.dispatched.length, 1);
+    }
+  }
+});
+
+test("batch preflight refuses a member already issued in the whole ledger though the member filter is empty", async t => {
+  const ids = batchIds(3);
+  const s = setup(t, { members: batchMembers(ids), ledger: { [`${COUPON}:${ids[1]}`]: ["501"] } });
+  const filtered = s.fake.adapter.readIssues;
+  s.fake.adapter.readIssues = async (no, id) => id === ids[1] || id === ids[2] ? { complete: true, rows: [] } : filtered(no, id);
+  const p = await s.flow.preview("issue", issueInput({ memberIds: ids }), ALL);
+  assert.equal(p.approvable, true, JSON.stringify(p.blocked));
+  assert.deepEqual(p.terms.memberIds, [ids[0], ids[2]]);
+  assert.match(JSON.stringify(p.excluded), /already issued in the whole coupon ledger \(issue_no 501\)/);
+  // ids[2] is issued elsewhere after approval; only the whole ledger shows it at its pre-dispatch check.
+  operatorApproves(s, p.actionId);
+  const dispatch = s.fake.adapter.dispatch;
+  s.fake.adapter.dispatch = async item => {
+    const r = await dispatch(item);
+    s.fake.state.ledger[`${COUPON}:${ids[2]}`] = ["502"];
+    return r;
+  };
+  const r = await s.flow.execute(p.actionId, ALL);
+  assert.deepEqual(r.items.map(i => i.status), ["verified", "not_sent"]);
+  assert.match(r.items[1].result.reason, /whole coupon ledger already has an issue for this member/);
+  assert.deepEqual(s.fake.state.dispatched.map(d => d.body.member_id), [ids[0]], "one POST, never a duplicate or a retry");
+  // Sequential sends: each POST has its own start record right before it.
+  const events = s.flow.auditLog(p.actionId).map(e => e.event);
+  assert.deepEqual(events.slice(events.indexOf("reserved") + 1, events.indexOf("reserved") + 4), ["dispatch_started", "dispatch_submitted", "verify"]);
+  // A later batch cannot re-send to the verified member or to the externally issued one.
+  const again = await s.flow.preview("issue", issueInput({ campaignId: "second-run", memberIds: ids }), ALL);
+  assert.equal(again.approvable, false);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("batch preflight blocks when the whole ledger is incomplete, inconsistent or beyond the scan budget", async t => {
+  for (const mode of ["incomplete", "count", "unstable", "budget", "duplicate-no", "missing"]) {
+    for (const stage of ["preview", "dispatch"]) {
+      const ids = batchIds(2);
+      const s = setup(t, { members: batchMembers(ids), ledger: { [`${COUPON}:other-fixture`]: ["811", "812"] } });
+      let on = stage === "preview";
+      const whole = s.fake.adapter.readAllIssues;
+      if (mode === "missing") { if (on) delete s.fake.adapter.readAllIssues; }
+      else s.fake.adapter.readAllIssues = async no => {
+        const full = await whole(no);
+        if (!on) return full;
+        if (mode === "incomplete") return { ...full, complete: false };
+        if (mode === "count") return { ...full, rows: full.rows.slice(1) };
+        if (mode === "unstable") s.fake.state.ledger[`${COUPON}:late-fixture`] = ["813"];
+        if (mode === "duplicate-no") full.rows[1].issue_no = full.rows[0].issue_no;
+        return full;
+      };
+      const read = s.fake.adapter.readCoupon;
+      s.fake.adapter.readCoupon = async no => {
+        const c = await read(no);
+        return on && mode === "budget" ? { ...c, issued_count: "300" } : c;
+      };
+      const p = await s.flow.preview("issue", issueInput({ memberIds: ids }), ALL);
+      if (stage === "preview") {
+        assert.equal(p.approvable, false, mode);
+        assert.match(p.blocked.join("; "), /whole coupon issue ledger/, mode);
+        continue;
+      }
+      operatorApproves(s, p.actionId);
+      // Turn the fault on after the execute recheck, right before the first POST.
+      const pace = s.fake.adapter.readIssues;
+      s.fake.adapter.readIssues = async (no, id) => { const r = await pace(no, id); if (s.flow.auditLog(p.actionId).some(e => e.event === "reserved")) on = true; return r; };
+      if (mode === "missing") s.fake.adapter.readIssues = async (no, id) => { const r = await pace(no, id); if (s.flow.auditLog(p.actionId).some(e => e.event === "reserved")) delete s.fake.adapter.readAllIssues; return r; };
+      const r = await s.flow.execute(p.actionId, ALL);
+      assert.deepEqual(r.items.map(i => i.status), ["not_sent", "not_sent"], `${mode} ${stage}`);
+      assert.match(r.items[0].result.reason, /pre-dispatch whole coupon ledger/, mode);
+      assert.equal(s.fake.state.dispatched.length, 0, mode);
+    }
+  }
+});
+
+test("batch never credits a member's dispatch with an external issue made after the list reservation", async t => {
+  const ids = batchIds(2);
+  const s = setup(t, { members: batchMembers(ids) }, { waitForIssueRead: async () => {} });
+  const filtered = s.fake.adapter.readIssues;
+  s.fake.adapter.readIssues = async (no, id) => id === ids[1] && s.fake.state.dispatched.length === 2 ? { complete: true, rows: [] } : filtered(no, id);
+  const dispatch = s.fake.adapter.dispatch;
+  s.fake.adapter.dispatch = async item => {
+    if (item.body.member_id === ids[0]) { const r = await dispatch(item); s.tick(5000); return r; }
+    // Cafe24 accepts ids[1] but its own row is not visible yet; the only ids[1] row is an external issue from NOW+1 s,
+    // after the list reservation (NOW) and before this member's own send (NOW+5 s).
+    s.fake.state.dispatched.push(item);
+    s.fake.state.ledger[`${COUPON}:${ids[1]}`] = ["5555"];
+    s.fake.state.issued["5555"] = NOW + 1000;
+    return { outcome: "submitted", httpStatus: 200, count: 1 };
+  };
+  const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+  const r = await s.flow.execute(id, ALL);
+  assert.equal(r.items[0].status, "verified");
+  assert.notEqual(r.items[1].status, "verified");
+  assert.match(r.items[1].result.verification.fullLedger, /dispatch window/);
+  const started = s.flow.auditLog(id).filter(e => e.event === "dispatch_started");
+  assert.deepEqual(started.map(e => [e.detail.key, e.time]), [[`issue:${COUPON}:${ids[0]}`, NOW], [`issue:${COUPON}:${ids[1]}`, NOW + 5000]]);
+  // A later GET verification keeps the same rule, and nothing is ever resent.
+  const again = await s.flow.verify(id, ALL);
+  assert.notEqual(again.items[1].status, "verified");
+  assert.equal(s.fake.state.dispatched.length, 2);
+});
+
+test("an action reserved before per-member start records can still be verified from its previous audit event", async t => {
+  const ids = batchIds(2);
+  const s = setup(t, { members: batchMembers(ids) }, { waitForIssueRead: async () => {} });
+  let visible = false;
+  const filtered = s.fake.adapter.readIssues;
+  s.fake.adapter.readIssues = async (no, id) => id === ids[0] && s.fake.state.dispatched.length ? { complete: true, rows: [] } : filtered(no, id);
+  const whole = s.fake.adapter.readAllIssues;
+  s.fake.adapter.readAllIssues = async no => {
+    const full = await whole(no);
+    return visible || !s.fake.state.dispatched.length ? full : { complete: false, rows: [] };
+  };
+  const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+  const r = await s.flow.execute(id, ALL);
+  assert.deepEqual(r.items.map(i => i.status), ["mismatch", "not_sent"]);
+  // Simulate the stored action of an earlier version: no dispatch_started row.
+  s.flow.db.prepare("DELETE FROM audit WHERE action_id = ? AND event = 'dispatch_started'").run(id);
+  visible = true;
+  const recovered = await s.flow.verify(id, ALL);
+  assert.deepEqual(recovered.items.map(i => i.status), ["verified", "not_sent"]);
+  assert.equal(recovered.items[0].result.verification.source, "full_coupon_ledger");
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("batch stops before the POST that would scan a whole ledger beyond 299 issues", async t => {
+  const ids = batchIds(3);
+  const ledger = Object.fromEntries(Array.from({ length: 298 }, (_, i) => [`${COUPON}:old${i}`, [String(1000 + i)]]));
+  const s = setup(t, { members: batchMembers(ids), ledger });
+  const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+  const r = await s.flow.execute(id, ALL);
+  // 298 + 1 = 299 still scans; the third member would need a 300-row scan, so it is not sent.
+  assert.deepEqual(r.items.map(i => i.status), ["verified", "verified", "not_sent"]);
+  assert.match(r.items[2].result.reason, /beyond scan budget/);
+  assert.equal(s.fake.state.dispatched.length, 2);
+  s.fake.state.ledger[`${COUPON}:old298`] = ["2000"];
+  assert.match((await s.flow.preview("issue", issueInput({ campaignId: "over-budget", memberIds: batchIds(5).slice(3) }), ALL)).blocked.join("; "), /beyond scan budget/);
+});
+
+test("unfiltered issue adapter requires a short terminal page and never forwards member_id", async () => {
+  const queries = [];
+  let capped = false;
+  const adapter = couponWriteAdapter({ async getCouponJson(path, params) {
+    assert.equal(path, `/api/coupon-director/coupons/${COUPON}/issues`);
+    assert.equal(Object.hasOwn(params, "member_id"), false);
+    queries.push(params.offset);
+    return { issues: Array(capped || params.offset === 0 ? 100 : 1).fill({}) };
+  } }, {});
+  adapter.paceIssueBatch = async () => {};
+  const complete = await adapter.readAllIssues(COUPON);
+  assert.deepEqual([complete.complete, complete.rows.length, queries.splice(0)], [true, 101, [0, 100]]);
+  capped = true;
+  const limited = await adapter.readAllIssues(COUPON);
+  assert.deepEqual([limited.complete, limited.rows.length, queries], [false, 300, [0, 100, 200]]);
 });

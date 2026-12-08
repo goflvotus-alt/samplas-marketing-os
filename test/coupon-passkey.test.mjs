@@ -72,7 +72,14 @@ function fakeCafe24({ coupon = {}, members = { goflvotus: { member_id: "goflvotu
     benefit_type: "B", benefit_percentage: "10", available_period_type: "R", available_day_from_issued: "30", issue_member_group_no: null, available_site: "W,M", ...coupon },
     ledger: {}, dispatched: [], created: [], ledgerOverride: null };
   return { state, adapter: {
-    async readCoupon(no) { return String(no) === COUPON ? state.coupon : state.created.find(c => String(c.coupon_no) === String(no)) ?? null; },
+    async readCoupon(no) {
+      const c = String(no) === COUPON ? state.coupon : state.created.find(c => String(c.coupon_no) === String(no)) ?? null;
+      return c && { issued_count: String((await this.readAllIssues(no)).rows.length), ...c };
+    },
+    async readAllIssues(no) {
+      return { complete: true, rows: Object.entries(state.ledger).filter(([k]) => k.startsWith(`${no}:`))
+        .flatMap(([k, rows]) => rows.map(r => ({ coupon_no: String(no), member_id: k.slice(String(no).length + 1), ...r }))) };
+    },
     async readMember(id) { return members[id] ? { status: "FOUND", row: members[id] } : { status: "NOT_FOUND", row: null }; },
     async readIssues(no, id) {
       if (state.ledgerOverride) return state.ledgerOverride(no, id);

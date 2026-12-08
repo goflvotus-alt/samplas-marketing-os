@@ -145,12 +145,15 @@ export function couponWriteAdapter(up, { findMember }) {
       return body.coupons.find(c => String(c.coupon_no) === String(no)) ?? null;
     },
     readMember: id => findMember(up, id),
+    readAllIssues(no) { return this.readIssues(no); },
     async readIssues(no, memberId) {
       const rows = [];
       try {
         for (let p = 0; p < 3; p++) {
-          const body = await up.getCouponJson(`/api/coupon-director/coupons/${no}/issues`, { shop_no: 1, member_id: memberId, limit: page, offset: p * page });
-          if (!Array.isArray(body.issues)) return { complete: false, rows };
+          if (memberId === undefined) await this.paceIssueBatch();
+          const body = await up.getCouponJson(`/api/coupon-director/coupons/${no}/issues`,
+            { shop_no: 1, ...(memberId === undefined ? {} : { member_id: memberId }), limit: page, offset: p * page });
+          if (!Array.isArray(body.issues) || body.issues.length > page) return { complete: false, rows };
           rows.push(...body.issues);
           if (body.issues.length < page) return { complete: true, rows };
         }
