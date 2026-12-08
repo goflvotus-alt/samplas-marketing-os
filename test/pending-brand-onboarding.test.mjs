@@ -87,6 +87,20 @@ test("AUTO_SAFE NEW rebuild retains UNKNOWN rather than inventing sourcing evide
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("ECOUNT 04:00 run (autoApprove false): a NEW brand is recorded PENDING and nothing is approved", async () => {
+  const sources = { ...fixture(), canonical: { brands: [] } }; const { dir } = await setup(sources);
+  try {
+    const before = await readFile(join(dir, "brand-master.json"), "utf8");
+    const result = await queue.refreshPendingBrands(dir, async () => sources, { autoApprove: false, buildCompatibility: build });
+    assert.equal(queue.isAutoSafePendingDecision(result.candidates[0], sources.canonical, sources)?.action, "NEW", "auto-safe NEW, so only the flag kept it pending");
+    assert.equal(result.candidates[0].status, "PENDING");
+    assert.equal(result.onboarding, undefined);
+    assert.equal(await readFile(join(dir, "brand-master.json"), "utf8"), before, "brand master untouched");
+    const saved = JSON.parse(await readFile(join(dir, "pending-brand-queue.json"), "utf8"));
+    assert.equal(saved.candidates[0].status, "PENDING", "queue written, so the brand stays visible for review");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("true new BOTH observation uses NEW; old BOTH history does not count as fresh evidence", () => {
   const sources = { ...fixture(), canonical: { brands: [] } };
   const first = queue.detectPendingBrands(sources);

@@ -1,0 +1,177 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { applyNewCollectionFilter } from "../scripts/new-collection-meta-write.mjs";
+import { appendVerifiedNumbers, approvalSha256, filterParts, kstDate, productSetId, sha256 } from "../scripts/new-collection-sync.mjs";
+
+const original = JSON.stringify({ and: [{ retailer_product_group_id: { is_any: ["11", "12"] } }, { not: { or: [{ brand: { i_contains: "X" } }] } }] });
+const now = () => new Date("2026-12-09T01:00:00Z");
+const runDate = kstDate(now());
+const SRC = "a".repeat(64), APPROVED = "b".repeat(64);
+const current = ["o11", "o12"].map(id => id.replace("o", "9"));
+const added = ["9201", "9202"];
+
+// Fake Meta: the set selects the current members, plus the added options once the new filter is live.
+function harness({ onPost, membersAfter, master = { complete: true, fetchedAt: "2026-12-08T19:20:00Z" } } = {}) {
+  const state = { filter: original, posts: [], backups: [] };
+  const meta = {
+    async readSet() {
+      const applied = state.filter !== original;
+      return { filter: state.filter, ids: new Set(applied ? (membersAfter ?? [...current, ...added]) : current) };
+    },
+    async postFilter(filter) {
+      state.posts.push(filter);
+      if (onPost) return onPost(filter, state);
+      state.filter = filter;
+      return { success: true };
+    }
+  };
+  const deps = { meta, productMaster: async () => master, saveBackup: async record => { state.backups.push({ record, posts: state.posts.length }); return "backup.json"; },
+    now, wait: async () => {}, verifyAttempts: 2, verifyDelayMs: 0 };
+  return { state, deps };
+}
+
+function request(overrides = {}) {
+  const filter = appendVerifiedNumbers(original, ["201"]);
+  const expected = [...current, ...added];
+  const body = { productSetId, mode: "initial", runDate, currentFilterSha256: sha256(original), filter, filterSha256: sha256(filter),
+    approvedSha256: APPROVED, sourcesSha256: SRC, expected, ...overrides };
+  body.approval ??= approvalSha256({ mode: body.mode, runDate: body.runDate, currentFilter: original, filter: body.filter, expected: body.expected, approvedSha256: body.approvedSha256, sourcesSha256: body.sourcesSha256 });
+  return body;
+}
+
+test("normal: backup before the one POST, filter and every member verified", async () => {
+  const { state, deps } = harness();
+  const result = await applyNewCollectionFilter(request(), deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.deepEqual([result.removed, result.missing, result.unexpected, result.members], [0, 0, 0, 4]);
+  assert.equal(state.posts.length, 1);
+  assert.equal(state.backups[0].posts, 0, "backup written before the write");
+  assert.equal(state.backups[0].record.filter, original);
+  assert.deepEqual(state.backups[0].record.members, [...current].sort());
+});
+
+test("refusals before any write: set ID, filter SHA, live SHA, approval, shape, members, stale ECOUNT, stale date", async () => {
+  const cases = [
+    [request({ productSetId: "1729035771952716" }), "INVALID_REQUEST"],
+    [request({ filterSha256: "c".repeat(64) }), "FILTER_SHA_MISMATCH"],
+    [request({ currentFilterSha256: "d".repeat(64) }), "FILTER_CHANGED"],
+    [request({ approval: "e".repeat(64) }), "APPROVAL_MISMATCH"],
+    [request({ approvedSha256: "f".repeat(64), approval: request().approval }), "APPROVAL_MISMATCH"],
+    [request({ expected: [current[0], ...added] }), "WOULD_REMOVE_MEMBERS"],
+    [request({ runDate: "2026-12-08" }), "STALE_APPROVAL"]
+  ];
+  const other = JSON.stringify({ or: [JSON.parse(original), { and: [{ retailer_product_group_id: { is_any: ["201"] } }] }] });
+  cases.push([request({ filter: other, filterSha256: sha256(other) }), "FILTER_SHAPE"]);
+  for (const [body, status] of cases) {
+    const { state, deps } = harness();
+    const result = await applyNewCollectionFilter(body, deps);
+    assert.equal(result.status, status, status);
+    assert.equal(result.ok, false);
+    assert.equal(state.posts.length + state.backups.length, 0, status + ": nothing written");
+  }
+  for (const master of [{ complete: true, fetchedAt: "2026-12-06T02:27:20Z" }, { complete: false, fetchedAt: "2026-12-08T19:20:00Z" }, null]) {
+    const { state, deps } = harness({ master });
+    assert.equal((await applyNewCollectionFilter(request(), deps)).status, "ECOUNT_STALE");
+    assert.equal(state.posts.length, 0);
+  }
+});
+
+test("duplicate: a concurrent request is BUSY and a repeat after success sees FILTER_CHANGED", async () => {
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const { deps } = harness({ onPost: async (filter, state) => { await gate; state.filter = filter; return { success: true }; } });
+  const first = applyNewCollectionFilter(request(), deps);
+  await new Promise(r => setImmediate(r));
+  assert.equal((await applyNewCollectionFilter(request(), deps)).status, "BUSY");
+  release();
+  assert.equal((await first).status, "VERIFIED");
+  assert.equal((await applyNewCollectionFilter(request(), deps)).status, "FILTER_CHANGED");
+});
+
+test("Meta write failure with nothing changed: WRITE_FAILED, no restore POST", async () => {
+  const { state, deps } = harness({ onPost: async () => { throw new Error("HTTP 500"); } });
+  const result = await applyNewCollectionFilter(request(), deps);
+  assert.equal(result.status, "WRITE_FAILED");
+  assert.equal(state.posts.length, 1);
+});
+
+test("verification failure (a member lost) restores the backed-up filter: ROLLED_BACK, never success", async () => {
+  const { state, deps } = harness({ membersAfter: [current[0], ...added] });
+  const result = await applyNewCollectionFilter(request(), deps);
+  assert.equal(result.status, "ROLLED_BACK");
+  assert.equal(result.detail.comparison.removed, 1);
+  assert.deepEqual(state.posts, [request().filter, original]);
+  assert.equal(state.filter, original);
+});
+
+test("unexpected product after the write is also rolled back; a failed restore is ROLLBACK_FAILED", async () => {
+  const { deps } = harness({ membersAfter: [...current, ...added, "9999"] });
+  assert.equal((await applyNewCollectionFilter(request(), deps)).status, "ROLLED_BACK");
+  const broken = harness({ membersAfter: [current[0]], onPost: async (filter, state) => { if (state.posts.length > 1) throw new Error("HTTP 500"); state.filter = filter; return { success: true }; } });
+  const result = await applyNewCollectionFilter(request(), broken.deps);
+  assert.equal(result.status, "ROLLBACK_FAILED");
+  assert.equal(result.ok, false);
+});
+
+test("manual rollback: only back to the original branch and exactly the backed-up members", async () => {
+  const applied = appendVerifiedNumbers(original, ["201"]);
+  const { state, deps } = harness();
+  state.filter = applied;
+  const body = { productSetId, mode: "rollback", runDate, currentFilterSha256: sha256(applied), filter: original, filterSha256: sha256(original), expected: current };
+  body.approval = approvalSha256({ mode: "rollback", runDate, currentFilter: applied, filter: original, expected: current });
+  const result = await applyNewCollectionFilter(body, deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.filter, original);
+  assert.deepEqual(JSON.parse(original), filterParts(applied).original);
+  const other = { ...body, filter: applied, filterSha256: sha256(applied) };
+  assert.equal((await applyNewCollectionFilter(other, deps)).status, "FILTER_CHANGED");
+});
+
+test("Render route: internal Basic POST only, off switch, no proxy mode; Meta POST goes to the one set", async () => {
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const start = source.indexOf('if (url.pathname === "/api/meta/new-collection/filter") {');
+  const route = source.slice(start, source.indexOf('if (url.pathname === "/api/meta/permissions-check") {', start));
+  assert.match(route, /req\.method !== "POST" \|\| !env\.CAFE24_PROXY_BASIC_AUTH \|\| !isAuthorizedInternalRequest\(req\)\) return json\(res, \{ ok: false, error: "forbidden" \}, 403\)/);
+  assert.match(route, /env\.NEW_COLLECTION_META_WRITES !== "on"/);
+  const at = text => route.indexOf(text);
+  assert.ok(at('"forbidden"') < at("env.NEW_COLLECTION_META_WRITES") && at("env.NEW_COLLECTION_META_WRITES") < at("metaGraphProxyMode()") && at("metaGraphProxyMode()") < at("applyNewCollectionFilter("));
+  const post = source.slice(source.indexOf("async function graphPostNewCollectionFilter"), source.indexOf("function newCollectionWriteDeps"));
+  assert.match(post, /graph\.facebook\.com\/\$\{graphVersion\}\/648461198260362`/);
+  assert.match(post, /body: new URLSearchParams\(\{ filter \}\)/);
+  assert.equal((source.match(/graphPostNewCollectionFilter/g) || []).length, 2, "defined once, used only by the route deps");
+});
+
+test("live server with the switch unset: no auth 403, GET 403, authorized POST 409 off, nothing written", async t => {
+  const { spawn } = await import("node:child_process");
+  const { createServer } = await import("node:net");
+  const { mkdtemp, rm, readdir, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = await mkdtemp(join(tmpdir(), "newcoll-route-"));
+  // Existing (empty) registry files in WORK_DIR, so the bootstrap does not need the repo's untracked work/ seeds.
+  for (const name of ["product-registry.json", "product-registry-review-queue.json"]) await writeFile(join(dir, name), JSON.stringify({ entries: [], items: [] }));
+  const port = await new Promise(resolve => { const s = createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+  const env = { ...process.env, ECOUNT_AUTO_SYNC: "off", WORK_DIR: dir, HOST: "127.0.0.1", PORT: String(port), CAFE24_PROXY_BASIC_AUTH: "test:only",
+    META_ACCESS_TOKEN: "", INSTAGRAM_ACCESS_TOKEN: "", META_GRAPH_PROXY: "", NEW_COLLECTION_META_WRITES: "" };
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../server.mjs", import.meta.url))], { cwd: fileURLToPath(new URL("..", import.meta.url)), env, stdio: ["ignore", "pipe", "pipe"] });
+  t.after(async () => { child.kill(); await rm(dir, { recursive: true, force: true }); });
+  let stderr = "";
+  child.stderr.on("data", c => { stderr = (stderr + c).slice(-400); });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error("server timeout")), 15000);
+    child.stdout.on("data", c => { if (String(c).includes("running at")) { clearTimeout(timer); resolve(); } });
+    child.once("exit", code => { clearTimeout(timer); reject(Error(`server exit ${code}: ${stderr.replace(/\s+/g, " ").slice(-300)}`)); });
+  });
+  const url = `http://127.0.0.1:${port}/api/meta/new-collection/filter`;
+  const basic = { authorization: "Basic " + Buffer.from("test:only").toString("base64"), "content-type": "application/json" };
+  const body = JSON.stringify(request());
+  assert.equal((await fetch(url, { method: "POST", body })).status, 403);
+  assert.equal((await fetch(url, { method: "POST", headers: { ...basic, authorization: "Basic " + Buffer.from("x:y").toString("base64") }, body })).status, 403);
+  assert.equal((await fetch(url, { headers: basic })).status, 403);
+  const off = await fetch(url, { method: "POST", headers: basic, body });
+  assert.equal(off.status, 409);
+  assert.match((await off.json()).error, /NEW_COLLECTION_META_WRITES is off/);
+  assert.equal((await readdir(dir)).includes("new-collection-backups"), false);
+});

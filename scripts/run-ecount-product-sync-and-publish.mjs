@@ -8,6 +8,7 @@
 // Usage: node scripts/run-ecount-product-sync-and-publish.mjs [--dry-run | --mirror-only]
 // --dry-run: no ECOUNT call, no upload, Production refresh with ?dryRun=1 (no writes).
 // --mirror-only: Production GETs only, then the local brand/policy mirror (see runMirrorOnly).
+// --no-auto-approve: sync, upload and pending refresh as usual; new brands are detected and stay PENDING (no approval).
 import { readFile, writeFile, unlink, mkdir, rename, copyFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,7 +193,7 @@ const formatMirrorOnlySummary = (r) => r.ok
   : `MIRROR ONLY FAILED — 로컬 파일은 바뀌지 않았습니다.\n\n${r.error}`;
 
 // sync/upload/production/mirror are injected so tests run without ECOUNT or Render.
-export async function runEcountSyncAndPublish({ workDir, sync, upload, production, mirror = null, dryRun = false, log = () => {}, verifyAttempts = 3, retryDelayMs = 5000, sleep }) {
+export async function runEcountSyncAndPublish({ workDir, sync, upload, production, mirror = null, dryRun = false, autoApprove = true, log = () => {}, verifyAttempts = 3, retryDelayMs = 5000, sleep }) {
   const result = { ok: false, dryRun, stage: "start" };
   const release = await acquireLock(workDir);
   try {
@@ -229,9 +230,10 @@ export async function runEcountSyncAndPublish({ workDir, sync, upload, productio
     }
 
     result.stage = "onboarding";
-    log("[4/5] Production pending refresh (NEW만 자동 승인)…");
+    log(dryRun || autoApprove ? "[4/5] Production pending refresh (NEW만 자동 승인)…" : "[4/5] Production pending refresh (신규 브랜드 감지만, 자동 승인 없음)…");
     try {
-      const refresh = await production("POST", `/api/pending-brands/refresh${dryRun ? "?dryRun=1" : ""}`, dryRun ? {} : { autoApprove: true });
+      // autoApprove false still records new brands in the pending queue; it only skips the unattended approval.
+      const refresh = await production("POST", `/api/pending-brands/refresh${dryRun ? "?dryRun=1" : ""}`, dryRun ? {} : { autoApprove });
       result.onboarding = { ...summarizePending(refresh), provenance: refresh.provenance || null };
     } catch (error) {
       // Inventory is already published and valid; only onboarding is reported as failed.
@@ -329,13 +331,13 @@ export function formatSummary(r) {
 }
 
 async function main() {
-  const { result, summary } = await runEcountProductSyncFromEnv({ dryRun: process.argv.includes("--dry-run"), mirrorOnly: process.argv.includes("--mirror-only"), log: (line) => console.log(line) });
+  const { result, summary } = await runEcountProductSyncFromEnv({ dryRun: process.argv.includes("--dry-run"), mirrorOnly: process.argv.includes("--mirror-only"), autoApprove: !process.argv.includes("--no-auto-approve"), log: (line) => console.log(line) });
   console.log(`\n${summary}\n`);
   if (!result.ok) process.exitCode = 1;
 }
 
 // Wiring shared by the CLI/.command and the local Marketing OS helper route.
-export async function runEcountProductSyncFromEnv({ dryRun = false, mirrorOnly = false, log = () => {} } = {}) {
+export async function runEcountProductSyncFromEnv({ dryRun = false, mirrorOnly = false, autoApprove = true, log = () => {} } = {}) {
   const env = await loadEnv();
   const workDir = join(root, "work");
   const production = async (method, path, body) => {
@@ -357,6 +359,7 @@ export async function runEcountProductSyncFromEnv({ dryRun = false, mirrorOnly =
   const result = await runEcountSyncAndPublish({
     workDir,
     dryRun,
+    autoApprove,
     sync: () => syncEcountInventory({ env, outDir: join(workDir, "ecount-inventory") }),
     upload: (relativePaths) => uploadWorkSnapshots({ relativePaths, overwrite: true, env, workDir }),
     production,

@@ -158,11 +158,11 @@ test("multi-file replace is all-or-nothing: a failed second rename restores the 
 });
 
 // Runner stage 6: only after a verified publish, inside the shared lock; a mirror failure fails the run.
-async function runnerWith(mirror, { verifyCount } = {}) {
+async function runnerWith(mirror, { verifyCount, autoApprove, prodCalls = [], bodies = [] } = {}) {
   const local = await localWork();
-  const prodCalls = [];
-  const production = async (method, path) => {
+  const production = async (method, path, body) => {
     prodCalls.push(`${method} ${path}`);
+    bodies.push(body);
     if (path.startsWith("/api/pending-brands/refresh")) return { ok: true, candidates: [], onboarding: [], provenance: { ecountProductSource: "ecount-inventory/product-master.json", ecountProductCount: verifyCount ?? 3, ecountProductsAt: "2026-10-09T10:09:49.828Z" } };
     if (path === "/api/brand-master") return { brands: [] };
     if (path === "/api/brands/new?coverage=0") return { count: 0, brands: [] };
@@ -170,7 +170,7 @@ async function runnerWith(mirror, { verifyCount } = {}) {
     throw new Error(`unexpected ${path}`);
   };
   let lockHeld = null;
-  const result = await runEcountSyncAndPublish({ workDir: local, verifyAttempts: 1, production,
+  const result = await runEcountSyncAndPublish({ workDir: local, verifyAttempts: 1, production, ...(autoApprove === undefined ? {} : { autoApprove }),
     sync: () => syncEcountInventory({ env, outDir: join(local, "ecount-inventory"), request: ecount(), delayMs: 0 }),
     upload: async () => {},
     mirror: async () => { lockHeld = (await readdir(join(local, "ecount-inventory"))).includes(".sync-publish.lock"); return mirror(); } });
@@ -194,10 +194,26 @@ test("runner: mirror runs after verification inside the lock; verification failu
   assert.match(broken.result.verification.failures.at(-1), /^Local brand mirror: /);
 });
 
+test("--no-auto-approve: sync, upload and pending detection run; the refresh asks for no approval", async () => {
+  const prodCalls = [], bodies = [];
+  const { result } = await runnerWith(async () => ({ files: [...MIRROR_FILES], brands: 3, policies: 1 }), { autoApprove: false, prodCalls, bodies });
+  assert.equal(result.ok, true);
+  assert.ok(result.sync, "ECOUNT sync still ran");
+  const refresh = prodCalls.indexOf("POST /api/pending-brands/refresh");
+  assert.ok(refresh >= 0, "pending refresh is a real (non-dry) refresh, so new brands are recorded");
+  assert.deepEqual(bodies[refresh], { autoApprove: false });
+  assert.deepEqual(result.onboarding.approved, []);
+  const normal = { prodCalls: [], bodies: [] };
+  await runnerWith(async () => ({}), normal);
+  assert.deepEqual(normal.bodies[normal.prodCalls.indexOf("POST /api/pending-brands/refresh")], { autoApprove: true }, "default unchanged");
+  const source = await readFile(new URL("../scripts/run-ecount-product-sync-and-publish.mjs", import.meta.url), "utf8");
+  assert.match(source, /autoApprove: !process\.argv\.includes\("--no-auto-approve"\)/);
+});
+
 test("wiring: the shared runner (auto 04:00, button, .command) mirrors with the same Production reader", async () => {
   const source = await readFile(new URL("../scripts/run-ecount-product-sync-and-publish.mjs", import.meta.url), "utf8");
   assert.match(source, /mirror: \(\) => mirrorProductionBrandPolicy\(\{ workDir, production \}\)/);
-  assert.match(await readFile(new URL("../server.mjs", import.meta.url), "utf8"), /runPublish: \(\) => runEcountRunner\(\{ log: \(line\) => console\.log\(`\[ECOUNT_AUTO_SYNC\] \$\{line\}`\) \}\)/);
+  assert.match(await readFile(new URL("../server.mjs", import.meta.url), "utf8"), /runPublish: \(\) => runEcountRunner\(\{ autoApprove: false, log: \(line\) => console\.log\(`\[ECOUNT_AUTO_SYNC\] \$\{line\}`\) \}\)/);
 });
 
 test("--mirror-only: Production GETs only, no ECOUNT/upload/refresh; failures keep local files; lock shared", async () => {
