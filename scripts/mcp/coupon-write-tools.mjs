@@ -99,7 +99,8 @@ export const COUPON_WRITE_TOOLS = [
   {
     name: "preview_coupon_issue", title: "Preview issuing a coupon to exact members",
     description: "Check the coupon is ACTIVE target-issue (M), each member exists and is not blacklisted, and the Cafe24 issue ledger shows no issue of this coupon to the member. Accepts up to 100 IDs. Duplicate and ineligible IDs are excluded from the single approval. Batch requires confirmed email OFF; SMS is disabled. Writes nothing.",
-    input: strict({ campaignId, couponNo, memberIds: { type: "array", minItems: 1, maxItems: MAX_ISSUE_MEMBERS, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$" } } },
+    input: strict({ campaignId, couponNo, memberIds: { type: "array", minItems: 1, maxItems: MAX_ISSUE_MEMBERS, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$" } },
+      nativeBulk: { type: "boolean", description: "Live test only (default false): one Cafe24 POST with a member_id array. Only a TEST coupon and exactly the server-listed test members test1234 and test12345." } },
       ["campaignId", "couponNo", "memberIds"]),
     requiredScopes: ["coupon:issue"], annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_issue", async () => previewResult("preview_coupon_issue", await flowOf(ctx).preview("issue", args, ctx)))
@@ -145,6 +146,11 @@ export function couponWriteAdapter(up, { findMember }) {
       return body.coupons.find(c => String(c.coupon_no) === String(no)) ?? null;
     },
     readMember: id => findMember(up, id),
+    // Evidence only (Native Bulk verify): the member's held coupons, one 100-row page.
+    async readMemberCoupons(id) {
+      const body = await up.getMemberJson(`/api/member-director/customers/${id}/coupons`, { shop_no: 1, limit: page });
+      return Array.isArray(body.coupons) ? { complete: body.coupons.length < page, rows: body.coupons } : { complete: false, rows: [] };
+    },
     readAllIssues(no) { return this.readIssues(no); },
     async readIssues(no, memberId) {
       const rows = [];
