@@ -1706,3 +1706,101 @@ test("unfiltered issue adapter requires a short terminal page and never forwards
   const limited = await adapter.readAllIssues(COUPON);
   assert.deepEqual([limited.complete, limited.rows.length, queries], [false, 300, [0, 100, 200]]);
 });
+
+// Test-mode release: only a TEST coupon (created by this store under a test campaign) AND an exactly listed member skip the
+// 24-hour wait, and only while the server setting lists that member. Evidence, ledger re-read and approval stay required.
+const TEST_MEMBERS = ["goflvotus", "test1234", "test12345"];
+function markTestCoupon(s, couponNo = COUPON, campaign = "test-receipt") {
+  const id = `00000000-0000-4000-8000-${String(couponNo).slice(-12).padStart(12, "0")}`;
+  s.flow.db.prepare(`INSERT INTO actions (id, kind, campaign, requester, input, terms, request_hash, created, expires, state)
+    VALUES (?, 'create', ?, 'test', '{}', '{}', 'h', 0, 0, 'executed')`).run(id, campaign);
+  s.flow.db.prepare(`INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, result, updated)
+    VALUES (?, ?, 0, '{}', 'POST', '/api/coupon-writer/coupons', '{}', 'h', 'verified', ?, 0)`).run(`create:${id}`, id, JSON.stringify({ couponNo }));
+}
+// goflvotus verified, test1234 refused (failed), test12345 never sent (not_sent): the shape of the live test12345 record.
+async function failedTestBatch(t, flowOptions, members = TEST_MEMBERS) {
+  const s = setup(t, { members: batchMembers(members), onDispatch: async item => item.body.member_id === members[1] ? { outcome: "rejected", httpStatus: 422 } : null }, flowOptions);
+  const id = await approved(s, "issue", issueInput({ campaignId: "test-release", memberIds: members }));
+  // Items run in member-ID order; the refused member fails and every later member is never sent.
+  const statuses = Object.fromEntries((await s.flow.execute(id, ALL)).items.map(i => [i.target.memberId, i.status]));
+  assert.equal(statuses[members[1]], "failed");
+  assert.ok(Object.values(statuses).every(v => ["verified", "failed", "not_sent"].includes(v)), JSON.stringify(statuses));
+  s.tick(MIN);
+  return { s, id, release: { campaignId: "test-release-free", actionId: id } };
+}
+
+test("test-mode release: TEST coupon + listed test members (incl. not_sent test12345) release without the wait, still with evidence and passkey", async t => {
+  const { s, release } = await failedTestBatch(t, { testReleaseMembers: () => TEST_MEMBERS });
+  markTestCoupon(s);
+  const rel = await s.flow.preview("release", release, ALL);
+  assert.equal(rel.approvable, true, JSON.stringify(rel.blocked));
+  assert.deepEqual(rel.terms.keys, [`issue:${COUPON}:test1234`, `issue:${COUPON}:test12345`]);
+  assert.deepEqual(rel.terms.testWaitExempt, rel.terms.keys);
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), { code: "NOT_APPROVED" });
+  assert.throws(() => operatorApproves(s, rel.actionId), { code: "EVIDENCE_REQUIRED" });
+  operatorApproves(s, rel.actionId, "samplas-operator", adminEvidence(s));
+  assert.deepEqual((await s.flow.execute(rel.actionId, ALL)).released, rel.terms.keys);
+  assert.equal(s.fake.state.dispatched.length, 2, "release never sends");
+  // The verified goflvotus issue keeps its hold; a new issue for the others needs a fresh preview and approval.
+  const next = await s.flow.preview("issue", issueInput({ campaignId: "test-release-2", memberIds: TEST_MEMBERS }), ALL);
+  assert.deepEqual(next.terms.memberIds, ["test1234", "test12345"]);
+});
+
+test("test-mode release: turning the setting off after approval refuses the approved release, nothing sent", async t => {
+  let members = TEST_MEMBERS;
+  const { s, release } = await failedTestBatch(t, { testReleaseMembers: () => members });
+  markTestCoupon(s);
+  const rel = await s.flow.preview("release", release, ALL);
+  operatorApproves(s, rel.actionId, "samplas-operator", adminEvidence(s));
+  members = [];
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), { code: "CONFLICT", message: /changed after approval/ });
+  assert.equal(s.fake.state.dispatched.length, 2);
+});
+
+test("test-mode release still re-reads the ledger: a late issue blocks it", async t => {
+  const { s, release } = await failedTestBatch(t, { testReleaseMembers: () => TEST_MEMBERS });
+  markTestCoupon(s);
+  s.fake.state.ledger[`${COUPON}:test1234`] = ["777"];
+  assert.match((await s.flow.preview("release", release, ALL)).blocked.join(), /ledger shows issue_no 777/);
+});
+
+test("test-mode release never applies to real coupons, unlisted customers, the default-off setting or name prefixes", async t => {
+  const cases = [
+    ["setting off (default)", {}, true, TEST_MEMBERS],
+    ["setting empty", { testReleaseMembers: () => [] }, true, TEST_MEMBERS],
+    ["real (non-TEST) coupon", { testReleaseMembers: () => TEST_MEMBERS }, false, TEST_MEMBERS],
+    ["customers not listed", { testReleaseMembers: () => TEST_MEMBERS }, true, ["customer00", "customer01", "customer02"]],
+    ["member ID prefix only", { testReleaseMembers: () => TEST_MEMBERS }, true, ["test12340", "test123456", "test12345x"]]
+  ];
+  for (const [label, flowOptions, testCoupon, members] of cases) {
+    const { s, release } = await failedTestBatch(t, flowOptions, members);
+    if (testCoupon) markTestCoupon(s);
+    const rel = await s.flow.preview("release", release, ALL);
+    assert.equal(rel.approvable, false, label);
+    assert.match(rel.blocked.join(), /less than 24 hours/, label);
+    assert.equal(rel.terms.testWaitExempt, undefined, label);
+  }
+  // A test- campaign on the issue itself does not make the coupon TEST: only a create recorded by this store does.
+  const { s, release } = await failedTestBatch(t, { testReleaseMembers: () => TEST_MEMBERS });
+  markTestCoupon(s, "6086921361800009999");
+  assert.match((await s.flow.preview("release", release, ALL)).blocked.join(), /less than 24 hours/);
+  // A mixed batch: the listed test member is exempt, the customer still waits, so nothing is approvable before 24 hours.
+  const mixed = await failedTestBatch(t, { testReleaseMembers: () => TEST_MEMBERS }, ["customer00", "customer01", "test1234"]);
+  markTestCoupon(mixed.s);
+  const m = await mixed.s.flow.preview("release", mixed.release, ALL);
+  assert.equal(m.approvable, false);
+  assert.match(m.blocked.join(), new RegExp(`issue:${COUPON}:customer01: changed less than 24 hours`));
+  mixed.s.tick(25 * HOUR);
+  const later = await mixed.s.flow.preview("release", mixed.release, ALL);
+  assert.equal(later.approvable, true);
+  assert.deepEqual(later.terms.testWaitExempt, [`issue:${COUPON}:test1234`], "only the listed member is marked exempt");
+});
+
+test("test-mode release setting: exact IDs from the server env only, off when unset", async () => {
+  const { parseTestReleaseMembers } = await import("../scripts/coupon-write-flow.mjs");
+  const { mcpConfigFromEnv } = await import("../scripts/mcp/mcp-route.mjs");
+  assert.deepEqual(parseTestReleaseMembers(" goflvotus, test1234 ,test12345,, bad id ,test*"), TEST_MEMBERS);
+  assert.deepEqual(parseTestReleaseMembers(undefined), []);
+  assert.deepEqual(mcpConfigFromEnv({}, 8787).couponTestReleaseMembers(), []);
+  assert.deepEqual(mcpConfigFromEnv({ COUPON_TEST_RELEASE_MEMBERS: "test12345" }, 8787).couponTestReleaseMembers(), ["test12345"]);
+});

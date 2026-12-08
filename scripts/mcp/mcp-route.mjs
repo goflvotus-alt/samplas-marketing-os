@@ -7,7 +7,7 @@ import { READ_TOOLS, runReadTool } from "./read-tools.mjs";
 import { createUpstream } from "./upstream.mjs";
 import { couponWriteAdapter } from "./coupon-write-tools.mjs";
 import { findMember } from "./member-tools.mjs";
-import { openCouponWriteFlow } from "../coupon-write-flow.mjs";
+import { openCouponWriteFlow, parseTestReleaseMembers } from "../coupon-write-flow.mjs";
 import { READ_SCOPE, createMcpAuth } from "./mcp-auth.mjs";
 
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -130,6 +130,8 @@ export function mcpConfigFromEnv(env, port) {
     // STEP 07-B: execute refuses before consuming anything unless COUPON_WRITES=on (the write gateway checks it again).
     couponWritesEnabled: () => env.COUPON_WRITES === "on",
     couponDownloadWritesEnabled: () => env.COUPON_DOWNLOAD_WRITES === "on",
+    // Exact test member IDs for the test-mode release (no wait); unset or empty = off.
+    couponTestReleaseMembers: () => parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS),
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
@@ -145,7 +147,7 @@ export function mcpConfigFromEnv(env, port) {
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
 export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
-  couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, timeoutMs = 20_000 }) {
+  couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, couponTestReleaseMembers = () => [], timeoutMs = 20_000 }) {
   const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential });
   // STEP 07: the write flow store opens on first use only (no file for servers that never write).
   let flow = null;
@@ -154,7 +156,7 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
     let origin = "";
     try { origin = new URL(authConfig?.resourceUrl || "").origin; } catch { /* relative approval paths */ }
     flow ||= openCouponWriteFlow({ path: couponWriteDb, adapter: couponWriteAdapter(upstream, { findMember }), writesEnabled: couponWritesEnabled, downloadWritesEnabled: couponDownloadWritesEnabled,
-      approvalPath: id => `${origin}/api/coupon-approvals/${id}` });
+      testReleaseMembers: couponTestReleaseMembers, approvalPath: id => `${origin}/api/coupon-approvals/${id}` });
     return flow;
   };
   const auth = createMcpAuth(authConfig);

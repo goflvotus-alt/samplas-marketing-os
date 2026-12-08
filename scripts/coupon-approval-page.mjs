@@ -119,6 +119,7 @@ function termsTable(view) {
   if (t.replaces) rows.push(["기존 쿠폰 대비 변경", `<pre>${escape(JSON.stringify(t.replaces, null, 2))}</pre>`]);
   if (t.keys) rows.push(["해제할 보류", t.keys.join(", ")], ["대상", `<pre>${escape(JSON.stringify(t.targets, null, 2))}</pre>`],
     ["관리자 확인 가능 시각", `${t.adminCheckNotBefore} 이후`]);
+  if (t.testWaitExempt?.length) rows.push(["TEST 모드 대기 면제 (24시간 대기 없음)", t.testWaitExempt.join(", ")]);
   rows.push(["요청 해시", `<code>${escape(view.requestHash)}</code>`], ["미리보기 만료", view.expiresAt]);
   return `<table>${rows.map(([k, v]) => `<tr><th>${escape(k)}</th><td>${/^<(pre|code)>/.test(v) ? v : escape(v)}</td></tr>`).join("")}</table>`;
 }
