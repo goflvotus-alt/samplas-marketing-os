@@ -46,6 +46,40 @@ function candidateFrom(row, source) {
     collabCandidates: collaboration?.type === "collab" ? collaboration.candidates : [] };
 }
 
+// Reviewed rows use the existing alias/brandId shape, scoped to the current
+// Cafe24 name because a Cafe24 code can be recycled before onboarding.
+function reviewedAliasIndex(canonical, sources) {
+  const brands = Array.isArray(canonical) ? canonical : canonical?.brands || [];
+  const cafe = (sources.cafe24Brands || []).map(row => candidateFrom(row, "CAFE24"));
+  const reviewed = sources.reviewedAliases || [];
+  if (!reviewed.length) return new Map();
+  const index = new Map();
+  for (const row of reviewed) {
+    const alias = normalizeBrandKey(row.alias);
+    const code = normalizeBrandKey(row.brandId);
+    const name = normalizeBrandKey(row.cafe24Name);
+    if (!alias || !code || code === "b0000000" || !name || alias === name ||
+        extractBracketBrandCandidate(`[${row.alias}]`)?.type === "collab" ||
+        reviewed.filter(other => normalizeBrandKey(other.alias) === alias).length !== 1) continue;
+    const matches = cafe.filter(brand => normalizeBrandKey(brand.sourceBrandCode) === code);
+    if (matches.length !== 1 || normalizeBrandKey(matches[0].rawBrandName) !== name ||
+        cafe.some(brand => brand !== matches[0] && [alias, name].includes(normalizeBrandKey(brand.rawBrandName))) ||
+        brands.some(brand => [brand.brand_code, brand.brand_name, ...parseBrandAliases(brand.name_aliases), ...(brand.sourceCafe24Codes || [])].some(value => normalizeBrandKey(value) === alias) && normalizeBrandKey(brand.brand_code) !== code) ||
+        (sources.aliases || []).some(other => normalizeBrandKey(other.alias) === alias && normalizeBrandKey(other.brandId) !== code) ||
+        (sources.compatibility || []).some(brand => [brand.id, brand.name].some(value => normalizeBrandKey(value) === alias) && normalizeBrandKey(brand.id) !== code)) continue;
+    index.set(alias, { code, name });
+  }
+  return index;
+}
+
+function exactProductTitle(observation) {
+  const name = observation.productName;
+  // This title is used for review hints only.
+  if (observation.source === "CAFE24") return normalizeBrandKey(name.replace(/^\[[^\]]+\]\s*/, ""));
+  const slash = name.indexOf(" / ");
+  return slash < 0 ? "" : normalizeBrandKey(name.slice(slash + 3));
+}
+
 // Normalized names with non-collaboration ECOUNT evidence (sales lines + product master),
 // built once per source arrays. The auto-safe check runs for every candidate; re-parsing all
 // 14,842 product rows each time blocked the event loop past Render's 5 s health check (2026-10-06).
@@ -70,44 +104,63 @@ function ecountEvidenceNames(lines, products = NO_ROWS) {
 
 // Fresh source rows, not persisted BOTH/eligibility hints, authorize onboarding.
 export function isAutoSafePendingDecision(candidate, canonical, sources) {
+  const decision = evaluatePendingDecision(candidate, canonical, sources);
+  return decision.blocked ? null : decision;
+}
+
+function evaluatePendingDecision(candidate, canonical, sources, aliasIndex) {
+  const blocked = reason => ({ blocked: reason });
   const brands = Array.isArray(canonical) ? canonical : canonical?.brands;
-  if (!Array.isArray(brands) || !Array.isArray(sources?.cafe24Brands) || !Array.isArray(sources?.ecountLines) ||
-      candidate.status !== "PENDING" || candidate.source !== "BOTH" || candidate.heldAt || candidate.requiresIdentitySplit ||
-      candidate.collabCandidates?.length || candidate.relatedCandidateIds?.length ||
-      !["UNRESOLVED", "CODE_NAME_CONFLICT", "INACTIVE_CODE_REUSED"].includes(candidate.reviewReason)) return null;
+  if (!Array.isArray(brands) || !Array.isArray(sources?.cafe24Brands) || !Array.isArray(sources?.ecountLines)) return blocked("SOURCE_UNAVAILABLE");
+  if (candidate.status !== "PENDING") return blocked("ALREADY_REVIEWED");
+  if (candidate.heldAt) return blocked("HELD");
+  if (candidate.requiresIdentitySplit) return blocked("CODE_REUSE_SPLIT_REQUIRED");
+  if (candidate.collabCandidates?.length) return blocked("COLLABORATION");
+  if (!["UNRESOLVED", "CODE_NAME_CONFLICT", "INACTIVE_CODE_REUSED"].includes(candidate.reviewReason)) return blocked(candidate.reviewReason || "REVIEW_REQUIRED");
   const code = normalizeBrandKey(candidate.sourceBrandCode);
   const name = normalizeBrandKey(candidate.rawBrandName);
   if (!code || code === "B0000000" || !name || candidate.rawBrandName.length > 200 ||
-      extractBracketBrandCandidate(`[${candidate.rawBrandName}]`)?.type === "collab") return null;
+      extractBracketBrandCandidate(`[${candidate.rawBrandName}]`)?.type === "collab") return blocked("INVALID_CANDIDATE");
   const live = sources.cafe24Brands.map(row => candidateFrom({ ...row, brand_name: row.brand_name || row.brandName || row.name }, "CAFE24"));
   const current = live.filter(row => normalizeBrandKey(row.sourceBrandCode) === code);
   if (!current.length || current.some(row => normalizeBrandKey(row.rawBrandName) !== name || row.collabCandidates.length) ||
-      live.some(row => normalizeBrandKey(row.rawBrandName) === name && normalizeBrandKey(row.sourceBrandCode) !== code)) return null;
+      live.some(row => normalizeBrandKey(row.rawBrandName) === name && normalizeBrandKey(row.sourceBrandCode) !== code)) return blocked("CAFE24_BRAND_MISSING_OR_CONFLICT");
   const products = (sources.products || []).map(row => candidateFrom(row, "CAFE24"));
   if (products.some(row => (normalizeBrandKey(row.sourceBrandCode) === code && normalizeBrandKey(row.rawBrandName) !== name) ||
-      (normalizeBrandKey(row.rawBrandName) === name && normalizeBrandKey(row.sourceBrandCode) !== code))) return null;
+      (normalizeBrandKey(row.rawBrandName) === name && normalizeBrandKey(row.sourceBrandCode) !== code))) return blocked("CAFE24_PRODUCT_CONFLICT");
   // Current ECOUNT product master counts as ECOUNT evidence; sales are optional.
-  if (!ecountEvidenceNames(sources.ecountLines, sources.ecountProducts || NO_ROWS).has(name) ||
-      [...(candidate.cafe24Variants || []), ...(candidate.ecountVariants || [])].some(n => normalizeBrandKey(n) !== name)) return null;
+  aliasIndex ??= reviewedAliasIndex(canonical, sources);
+  const matches = key => key === name || (aliasIndex.get(key)?.code === code && aliasIndex.get(key)?.name === name);
+  const evidenceNames = ecountEvidenceNames(sources.ecountLines, sources.ecountProducts || NO_ROWS);
+  if (!evidenceNames.has(name) && ![...aliasIndex.keys()].some(key => matches(key) && evidenceNames.has(key))) return blocked("ECOUNT_EVIDENCE_MISSING");
+  if (candidate.source !== "BOTH") return blocked("BOTH_SOURCES_REQUIRED");
+  if (candidate.relatedCandidateIds?.length) return blocked("RELATED_CANDIDATES");
+  if ((candidate.cafe24Variants || []).some(n => normalizeBrandKey(n) !== name) ||
+      (candidate.ecountVariants || []).some(n => {
+        const key = normalizeBrandKey(n);
+        return !matches(key) || (key !== name && !evidenceNames.has(key));
+      })) return blocked("ALIAS_OR_NAME_CONFLICT");
   const owners = brands.filter(b => normalizeBrandKey(b.brand_code) === code);
-  if (owners.length > 1 || owners.some(b => b.active !== false || b.supersededBy)) return null;
+  if (owners.length > 1 || owners.some(b => b.active !== false || b.supersededBy)) return blocked("CODE_ALREADY_OWNED");
   const legacy = owners[0];
   for (const b of brands) {
     const names = [b.brand_name, ...parseBrandAliases(b.name_aliases)].map(normalizeBrandKey);
     const codes = [b.brand_code, ...(b.sourceCafe24Codes || [])].map(normalizeBrandKey);
-    if (names.includes(name) || codes.includes(name) || names.includes(code) || (b !== legacy && codes.includes(code))) return null;
+    if (names.includes(name) || codes.includes(name) || names.includes(code) || (b !== legacy && codes.includes(code))) return blocked("CANONICAL_IDENTITY_CONFLICT");
   }
   if ((sources.aliases || []).some(a => normalizeBrandKey(a.alias) === name ||
       (normalizeBrandKey(a.alias) === code && a.brandId !== legacy?.brand_code)) ||
       (sources.compatibility || []).some(b => normalizeBrandKey(b.name) === name ||
-        (normalizeBrandKey(b.id) === code && b.id !== legacy?.brand_code))) return null;
+        (normalizeBrandKey(b.id) === code && b.id !== legacy?.brand_code))) return blocked("COMPATIBILITY_IDENTITY_CONFLICT");
   return { action: legacy ? "REASSIGN_INACTIVE_CODE" : "NEW", ...(legacy ? { legacyBrandCode: legacy.brand_code } : {}) };
 }
 
 // Detection is deliberately separate from attribution: no resolver consumes this queue.
-export function detectPendingBrands({ canonical, compatibility = [], aliases = [], cafe24Brands = [], products = [], ecountLines = [], ecountProducts = [], previous = { candidates: [] }, recentReview = null, now = new Date().toISOString() }) {
+export function detectPendingBrands({ canonical, compatibility = [], aliases = [], reviewedAliases = [], cafe24Brands = [], products = [], ecountLines = [], ecountProducts = [], previous = { candidates: [] }, recentReview = null, now = new Date().toISOString() }) {
   if (!(Array.isArray(canonical) || Array.isArray(canonical?.brands)) ||
       [compatibility, aliases, cafe24Brands, products, ecountLines, ecountProducts, previous.candidates].some(value => !Array.isArray(value))) throw new Error("Invalid pending brand detection source");
+  const sources = { cafe24Brands, products, ecountLines, ecountProducts, aliases, compatibility, reviewedAliases };
+  const aliasIndex = reviewedAliasIndex(canonical, sources);
   const registry = buildBrandRegistry(canonical);
   const compat = buildBrandRegistry({ brands: compatibility.map(b => ({ brand_code: b.id, brand_name: b.name, active: b.active, name_aliases: aliases.filter(a => a.brandId === b.id).map(a => a.alias) })) });
   const conflicts = new Set();
@@ -183,16 +236,33 @@ export function detectPendingBrands({ canonical, compatibility = [], aliases = [
       observations.push({ ...c, ...(corroborateOnly ? { corroborateOnly } : {}), reviewReason: c.collabCandidates.length ? "COLLABORATION" : conflicts.has(key) ? "ALIAS_CONFLICT" : "UNRESOLVED", possibleExistingCanonical: hit && knownCodes.has(normalizeBrandKey(hit.brandId)) ? [hit.brandId] : [], ...(evidence || {}) });
     }
   }
+  const titles = new Map();
+  for (const c of observations) {
+    if (c.source !== "ECOUNT" || c.collabCandidates.length || aliasIndex.has(normalizeBrandKey(c.rawBrandName))) continue;
+    const title = exactProductTitle(c);
+    if (!title) continue;
+    if (!titles.has(title)) titles.set(title, new Set());
+    titles.get(title).add(c.rawBrandName);
+  }
+  const reviewNamesByCode = new Map();
+  for (const c of observations) {
+    if (c.source !== "CAFE24" || !c.productName || c.collabCandidates.length) continue;
+    const names = [...(titles.get(exactProductTitle(c)) || [])].filter(name => normalizeBrandKey(name) !== normalizeBrandKey(c.rawBrandName));
+    if (!names.length) continue;
+    const code = normalizeBrandKey(c.sourceBrandCode);
+    reviewNamesByCode.set(code, new Set([...(reviewNamesByCode.get(code) || []), ...names]));
+  }
   const cafe24Keys = new Set(observations.filter(c => c.source === "CAFE24").map(c => normalizeBrandKey(c.rawBrandName)));
   for (let i = observations.length - 1; i >= 0; i--) {
-    if (observations[i].corroborateOnly && !cafe24Keys.has(normalizeBrandKey(observations[i].rawBrandName))) observations.splice(i, 1);
+    const key = normalizeBrandKey(observations[i].rawBrandName);
+    if (observations[i].corroborateOnly && !cafe24Keys.has(key) && !cafe24Keys.has(aliasIndex.get(key)?.name)) observations.splice(i, 1);
   }
   // A Cafe24 code is the stable key. Join ECOUNT spelling only when there is exactly
   // one such code; equal display names must not merge competing Cafe24 identities.
   const codesByName = new Map();
   const cafe24Names = observations.filter(c => c.source === "CAFE24");
   for (const c of previous.candidates) if (c.sourceBrandCode) {
-    for (const rawBrandName of [c.rawBrandName, ...c.cafe24Variants, ...c.ecountVariants]) cafe24Names.push({ sourceBrandCode: c.sourceBrandCode, rawBrandName });
+    for (const rawBrandName of [c.rawBrandName, ...c.cafe24Variants]) cafe24Names.push({ sourceBrandCode: c.sourceBrandCode, rawBrandName });
   }
   for (const c of cafe24Names) {
     const key = normalizeBrandKey(c.rawBrandName);
@@ -202,10 +272,15 @@ export function detectPendingBrands({ canonical, compatibility = [], aliases = [
   }
   const candidates = new Map(previous.candidates.map(c => [c.id, structuredClone(c)]));
   const seenProducts = new Map();
+  const seenSources = new Map();
   const observedIds = new Set();
   for (const c of observations) {
-    const codes = codesByName.get(normalizeBrandKey(c.rawBrandName));
-    const code = c.sourceBrandCode || (codes?.size === 1 ? [...codes][0] : null);
+    const key = normalizeBrandKey(c.rawBrandName);
+    const mapped = c.source === "ECOUNT" && !c.collabCandidates.length ? aliasIndex.get(key) : null;
+    // A reviewed spelling is never rerouted via a historical variant.
+    const codes = codesByName.get(key);
+    if (mapped && !cafe24Keys.has(mapped.name)) continue;
+    const code = c.sourceBrandCode || mapped?.code || (codes?.size === 1 ? [...codes][0] : null);
     const identity = code ? `cafe24:${normalizeBrandKey(code)}` : `ecount:${normalizeBrandKey(c.rawBrandName)}`;
     const prior = [...candidates.values()].filter(p => (p.status === "PENDING" ||
       [p.rawBrandName, ...(p.cafe24Variants || []), ...(p.ecountVariants || [])].some(n => normalizeBrandKey(n) === normalizeBrandKey(c.rawBrandName))) && (code ?
@@ -219,7 +294,14 @@ export function detectPendingBrands({ canonical, compatibility = [], aliases = [
     const candidate = candidates.get(id) || { id, detectedAt: now, source: c.source, rawBrandName: c.rawBrandName, sourceBrandCode: c.sourceBrandCode,
       cafe24Variants: [], ecountVariants: [], relatedProductCount: 0, relatedProductExamples: [], possibleExistingCanonical: [], status: "PENDING" };
     candidate.lastSeenAt = now;
-    if (candidate.source !== c.source) candidate.source = "BOTH";
+    if (!seenSources.has(id)) seenSources.set(id, new Set());
+    seenSources.get(id).add(c.source);
+    if (candidate.status === "PENDING") {
+      const current = liveByCode.get(normalizeBrandKey(code));
+      const cafeName = current && normalizeBrandKey(candidateFrom(current, "CAFE24").rawBrandName);
+      const both = seenSources.get(id).size === 2 && cafeName === normalizeBrandKey(candidate.rawBrandName);
+      candidate.source = both ? "BOTH" : seenSources.get(id).has("CAFE24") ? "CAFE24" : "ECOUNT";
+    }
     candidate.sourceBrandCode ||= c.sourceBrandCode;
     candidate.rawBrandName ||= c.rawBrandName;
     const variants = c.source === "CAFE24" ? candidate.cafe24Variants : candidate.ecountVariants;
@@ -243,12 +325,29 @@ export function detectPendingBrands({ canonical, compatibility = [], aliases = [
     candidates.set(id, candidate);
   }
   const all = [...candidates.values()].sort((a, b) => a.id.localeCompare(b.id));
-  // Do not merge ambiguous source-code ownership; expose exact-name relations.
+  // Keep reviewed records and held independent candidates intact.
   for (const candidate of all.filter(c => c.status === "PENDING")) {
+    const code = normalizeBrandKey(candidate.sourceBrandCode);
+    const name = normalizeBrandKey(candidate.rawBrandName);
     const names = new Set([candidate.rawBrandName, ...(candidate.cafe24Variants || []), ...(candidate.ecountVariants || [])].map(normalizeBrandKey));
-    candidate.relatedCandidateIds = all.filter(c => c.id !== candidate.id &&
-      ((candidate.sourceBrandCode && normalizeBrandKey(c.sourceBrandCode) === normalizeBrandKey(candidate.sourceBrandCode)) ||
-      [c.rawBrandName, ...(c.cafe24Variants || []), ...(c.ecountVariants || [])].some(n => names.has(normalizeBrandKey(n))))).map(c => c.id);
+    const related = all.filter(other => other.id !== candidate.id && other.mergedIntoCandidateId !== candidate.id &&
+      ((code && normalizeBrandKey(other.sourceBrandCode) === code) ||
+       [other.rawBrandName, ...(other.cafe24Variants || []), ...(other.ecountVariants || [])].some(value => names.has(normalizeBrandKey(value)))));
+    const mergeable = related.filter(other => {
+      const key = normalizeBrandKey(other.rawBrandName);
+      const mapping = aliasIndex.get(key);
+      return candidate.source === "BOTH" && mapping?.code === code && mapping?.name === name &&
+        names.has(key) && !other.sourceBrandCode && other.source === "ECOUNT" && other.status === "PENDING" &&
+        other.reviewReason === "UNRESOLVED" && !other.heldAt && !other.requiresIdentitySplit &&
+        !other.collabCandidates?.length && !other.possibleExistingCanonical?.length;
+    });
+    candidate.verifiedAliasCandidateIds = mergeable.map(other => other.id);
+    candidate.relatedCandidateIds = related.filter(other => !mergeable.includes(other)).map(other => other.id);
+    if (!observedIds.has(candidate.id) && candidate.source === "BOTH") candidate.source = null;
+    const hints = candidate.source === "CAFE24" ? [...(reviewNamesByCode.get(code) || [])].sort() : [];
+    if (hints.length && candidate.reviewReason === "UNRESOLVED") candidate.reviewReason = "ECOUNT_ALIAS_REVIEW";
+    if (!hints.length && candidate.reviewReason === "ECOUNT_ALIAS_REVIEW") candidate.reviewReason = "UNRESOLVED";
+    candidate.ecountAliasReviewNames = hints;
   }
   for (const candidate of all.filter(c => observedIds.has(c.id))) {
     // A Cafe24 code owned by a different, inactive canonical identity is code reuse: it needs an
@@ -262,11 +361,15 @@ export function detectPendingBrands({ canonical, compatibility = [], aliases = [
       for (const field of ["canonicalName", "canonicalAliases", "recentReviewEvidence"]) delete candidate[field];
       continue;
     }
-    const decision = isAutoSafePendingDecision(candidate, canonical, { cafe24Brands, products, ecountLines, ecountProducts, aliases, compatibility });
-    if (decision?.action === "REASSIGN_INACTIVE_CODE") {
+    const decision = evaluatePendingDecision(candidate, canonical, sources, aliasIndex);
+    if (decision.action === "REASSIGN_INACTIVE_CODE") {
       candidate.reviewReason = "INACTIVE_CODE_REUSED";
       for (const field of ["canonicalName", "canonicalAliases", "recentReviewEvidence"]) delete candidate[field];
     }
+  }
+  for (const candidate of all.filter(c => c.status === "PENDING")) {
+    const decision = evaluatePendingDecision(candidate, canonical, sources, aliasIndex);
+    candidate.autoApprovalBlockReason = decision.blocked || (decision.action === "NEW" ? null : "NEW_ONLY");
   }
   const observed = all.filter(c => observedIds.has(c.id));
   return { version: 1, updatedAt: now, candidates: all,
@@ -286,7 +389,8 @@ export async function loadPendingBrandSources(workDir, month) {
   const snapshot = await readEcountOfflineSalesSnapshot(month, { workDir });
   const ecountMaster = await readEcountProductMaster(workDir);
   const ecountProducts = (ecountMaster?.products || []).map(p => ({ productName: stripConsignmentPrefix(p.productName), productCode: p.productCode }));
-  return { canonical, compatibility, aliases, products, ecountLines: snapshot?.salesLines || [], ecountProducts, provenance: { month, productCount: products.length, ecountLineCount: snapshot?.salesLines?.length || 0,
+  const reviewedAliases = await readJson(new URL("./reviewed-ecount-aliases.json", import.meta.url), []);
+  return { canonical, compatibility, aliases, reviewedAliases, products, ecountLines: snapshot?.salesLines || [], ecountProducts, provenance: { month, productCount: products.length, ecountLineCount: snapshot?.salesLines?.length || 0,
     ecountProductCount: ecountProducts.length, ecountProductsAt: ecountMaster?.fetchedAt || null, ecountProductSource: ecountMaster?.source || null, ecountAvailable: Boolean(snapshot), catalogGeneratedAt: catalog.generatedAt || catalog.updatedAt || null, ecountSources: snapshot?.sources || [], ecountImportedAt: snapshot?.importedAt || null } };
 }
 
@@ -323,8 +427,8 @@ export function refreshPendingBrands(workDir, loadSources, { dryRun = false, aut
       const onboarding = [];
       for (const candidate of result.candidates) {
         const canonical = await readJson(join(workDir, "brand-master.json"), null);
-        const decision = isAutoSafePendingDecision(candidate, canonical, sources);
-        if (!decision || !UNATTENDED_AUTO_APPROVE_ACTIONS.includes(decision.action)) continue;
+        const decision = evaluatePendingDecision(candidate, canonical, sources);
+        if (!UNATTENDED_AUTO_APPROVE_ACTIONS.includes(decision.action)) continue;
         try {
           onboarding.push(await reviewPendingBrandUnlocked(workDir, { id: candidate.id, action: decision.action, brandName: candidate.rawBrandName }, buildCompatibility, { sources }));
         } catch (error) {
@@ -461,6 +565,17 @@ export function planPendingBrandDecision(canonical, queue, input, now = new Date
   }
   Object.assign(candidate, { status: { NEW: "APPROVED", REASSIGN_INACTIVE_CODE: "APPROVED", LINK: "LINKED", IGNORE: "IGNORED", CONFIRM_EXISTING: "APPROVED" }[input.action], approvalAction: input.action,
     approvedAt: now, canonicalBrandCode: target?.brand_code || null, note: input.note || "" });
+  if (input.action === "NEW" && sources && isAutoSafePendingDecision(queue.candidates.find(c => c.id === input.id), canonical, sources)?.action === "NEW") {
+    const verified = reviewedAliasIndex(canonical, sources);
+    for (const id of candidate.verifiedAliasCandidateIds || []) {
+      const prior = nextQueue.candidates.find(c => c.id === id);
+      if (!prior || prior.status !== "PENDING" || prior.heldAt || prior.source !== "ECOUNT" || prior.sourceBrandCode ||
+          verified.get(normalizeBrandKey(prior.rawBrandName))?.code !== normalizeBrandKey(target.brand_code)) continue;
+      Object.assign(prior, { status: "LINKED", approvalAction: "LINK", approvedAt: now,
+        canonicalBrandCode: target.brand_code, mergedIntoCandidateId: candidate.id });
+    }
+  }
+  candidate.autoApprovalBlockReason = null;
   nextQueue.updatedAt = now;
   return { canonical: nextCanonical, queue: nextQueue, candidate };
 }

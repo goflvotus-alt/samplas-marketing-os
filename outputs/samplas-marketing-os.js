@@ -10495,7 +10495,7 @@ async function renderPendingBrandReview(brands) {
         brands.filter(b => b.brand_code === hint.reviewCanonicalTarget).length === 1) return "LINK";
     return null;
   };
-  const reasonLabels = { UNRESOLVED: "신규 / 미해결", ALIAS_CONFLICT: "별칭 충돌", COLLABORATION: "협업 검토", CODE_NAME_CONFLICT: "브랜드 코드 이름 충돌", CODE_REUSE_SPLIT_REQUIRED: "코드 재사용 감지", RECENT_AUTO_SEEDED_REVIEW: "최근 자동 등록 가능성 검토" };
+  const reasonLabels = { UNRESOLVED: "신규 / 미해결", ECOUNT_ALIAS_REVIEW: "ECOUNT 별칭 검토", ALIAS_CONFLICT: "별칭 충돌", COLLABORATION: "협업 검토", CODE_NAME_CONFLICT: "브랜드 코드 이름 충돌", CODE_REUSE_SPLIT_REQUIRED: "코드 재사용 감지", RECENT_AUTO_SEEDED_REVIEW: "최근 자동 등록 가능성 검토" };
   const identityText = matches => (matches || []).map(b => `${b.canonicalName} · ${b.brandCode}`).join(" / ") || "없음";
   const comparisonLabel = c => {
     const m = c.uiReview?.masterComparison;
@@ -10536,6 +10536,8 @@ async function renderPendingBrandReview(brands) {
         ${c.uiReview ? `<span>운영 검토: ${esc(c.uiReview.operationalClass)}</span>` : ""}
         ${c.canonicalName !== undefined ? `<span>기존: ${esc(c.canonicalName)}</span><span>Cafe24 상품: ${c.cafe24ProductCount == null ? "확인 불가" : apiNum(c.cafe24ProductCount)}개</span>` : ""}
       </div>
+      ${c.ecountAliasReviewNames?.length ? `<p>ECOUNT 별칭 검토 후보 · ${esc(c.ecountAliasReviewNames.join(" / "))}</p>` : ""}
+      ${c.status === "PENDING" && c.autoApprovalBlockReason ? `<p>자동 승인 차단 · ${esc(c.autoApprovalBlockReason)}</p>` : ""}
       <p class="pending-master-comparison">기존 비교: <strong>${esc(comparisonLabel(c))}</strong></p>
       ${c.requiresIdentitySplit ? `<p class="pending-code-reuse">코드 재사용 감지 · 기존: ${esc(c.previousCanonicalBrand)} (${esc(c.previousCanonicalCode)}) · 현재 Cafe24: ${esc(c.currentCafe24Brand)} · 권장 시작: ${esc(c.suggestedEffectiveMonth || "판단 보류")} · 분류: ${esc(c.codeReuseClassification)} · 수동 분리 필요 (자동 승인·재할당 불가) · ${c.codeReuseClassification === "MINTED_CODE_COLLISION" ? "Dry Run 검증 통과 시 분리 실행 가능" : "수동 검토 필요 (원클릭 실행 불가)"}</p>
       <div class="pending-split-actions"><button type="button" class="button secondary" data-split-dry-run>분리 검토 (Dry Run)</button>
