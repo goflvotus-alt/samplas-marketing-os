@@ -11,6 +11,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { setTimeout as wait } from "node:timers/promises";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { issuanceStateOf } from "./mcp/coupon-tools.mjs";
@@ -307,8 +308,25 @@ export function verifyIssue(ledger, target, row, result) {
   return { next: "verified", evidence };
 }
 
+// Only a complete empty ledger can be retried as propagation lag, at most twice.
+const ISSUE_READ_DELAYS_MS = [250, 750];
+
+function issueMemberProblem(member, memberId, gradeNo, batchIssue) {
+  if (member.status !== "FOUND") return member.status === "NOT_FOUND" ? "member not found or withdrawn" : "member lookup unverified";
+  if (member.row?.use_blacklist === "T") return "member is blacklisted";
+  if (batchIssue && (member.row?.member_id !== memberId || member.row?.use_blacklist !== "F")) {
+    return "member identity or blacklist status UNVERIFIED";
+  }
+  if (gradeNo != null && gradeNo !== "") {
+    const memberGrade = member.row?.group_no;
+    if (memberGrade == null || memberGrade === "") return "member grade (group_no) not readable; grade restriction UNVERIFIED";
+    if (String(memberGrade) !== String(gradeNo)) return `member grade ${memberGrade} is not the coupon's grade ${gradeNo}`;
+  }
+  return null;
+}
+
 export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = MAX_ISSUE_MEMBERS, writesEnabled = () => true,
-  downloadWritesEnabled = () => false, releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
+  downloadWritesEnabled = () => false, waitForIssueRead = wait, releaseMinAgeMs = RELEASE_MIN_AGE_MS, approvalPath = id => `/api/coupon-approvals/${id}` }) {
   const db = openStore(path);
   const tx = action => transaction(db, action);
   const audit = (actor, actionId, event, detail) => auditRow(db, now(), actor, actionId, event, detail);
@@ -343,9 +361,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       if (coupon.issue_type !== "M") blocked.push(`coupon issue_type is ${coupon.issue_type ?? "missing"}, only M (target issue) is supported`);
     }
     // The grade field must be present in the Cafe24 coupon row: absent means the restriction cannot be checked.
-    const grade = { restricted: false, no: null };
     if (coupon && !Object.hasOwn(coupon, "issue_member_group_no")) blocked.push("coupon member grade restriction (issue_member_group_no) not readable (UNVERIFIED)");
-    else if (coupon && !["", null, undefined].includes(coupon.issue_member_group_no)) Object.assign(grade, { restricted: true, no: String(coupon.issue_member_group_no) });
     const members = [];
     for (const memberId of memberIds) {
       const reasons = [];
@@ -357,15 +373,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         if (!batchIssue) throw error;
         return { status: "UNVERIFIED" };
       });
-      if (m.status !== "FOUND") reasons.push(m.status === "NOT_FOUND" ? "member not found or withdrawn" : "member lookup unverified");
-      else if (m.row?.use_blacklist === "T") reasons.push("member is blacklisted");
-      else if (batchIssue && (m.row?.member_id !== memberId || m.row?.use_blacklist !== "F")) reasons.push("member identity or blacklist status UNVERIFIED");
-      // Grade restriction (STEP 07-G): a coupon limited to a member grade is issued only to members of that grade.
-      else if (grade.restricted) {
-        const memberGrade = m.row?.group_no === undefined || m.row?.group_no === null || m.row?.group_no === "" ? null : String(m.row.group_no);
-        if (memberGrade === null) reasons.push("member grade (group_no) not readable; grade restriction UNVERIFIED");
-        else if (memberGrade !== grade.no) reasons.push(`member grade ${memberGrade} is not the coupon's grade ${grade.no}`);
-      }
+      const memberProblem = issueMemberProblem(m, memberId, coupon?.issue_member_group_no, batchIssue);
+      if (memberProblem) reasons.push(memberProblem);
       // Duplicate guard: the Cafe24 issue ledger for this coupon and member, never the held-coupon list.
       if (batchIssue) await adapter.paceIssueBatch?.();
       const ledger = await adapter.readIssues(couponNo, memberId);
@@ -660,8 +669,13 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
           reason = "pre-dispatch coupon conditions changed or are unverified";
         } else {
           await adapter.paceIssueBatch?.();
-          const ledger = await adapter.readIssues(it.target.couponNo, it.target.memberId).catch(() => null);
-          if (!ledger?.complete || !Array.isArray(ledger.rows) || ledger.rows.length) reason = "pre-dispatch ledger was not confirmed empty";
+          const member = await adapter.readMember(it.target.memberId).catch(() => ({ status: "UNVERIFIED" }));
+          reason = issueMemberProblem(member, it.target.memberId, coupon.issue_member_group_no, true);
+          if (!reason) {
+            await adapter.paceIssueBatch?.();
+            const ledger = await adapter.readIssues(it.target.couponNo, it.target.memberId).catch(() => null);
+            if (!ledger?.complete || !Array.isArray(ledger.rows) || ledger.rows.length) reason = "pre-dispatch ledger was not confirmed empty";
+          }
         }
         if (reason) {
           setItem(it.key, a.id, ["reserved"], "not_sent", { reason });
@@ -684,12 +698,34 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       })) : await sending;
       // submitted: Cafe24 answered 2xx. rejected: a definite error answer, still kept as a hold. Anything else is uncertain.
       const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";
-      setItem(it.key, a.id, ["reserved", "dispatching"], status, outcome);
+      const saved = setItem(it.key, a.id, ["reserved", "dispatching"], status, outcome);
       audit(actorOf(ctx), a.id, `dispatch_${status}`, { key: it.key, httpStatus: outcome.httpStatus ?? null });
       if (status !== "submitted") stop = true;
+      else if (a.kind === "issue" && input.batchIssue) {
+        if (!saved || !await verifyBatchIssue(it, a.id, outcome, ctx)) stop = "stopped after an unverified issue";
+      }
     }
     db.prepare("UPDATE actions SET state = 'done' WHERE id = ?").run(a.id);
-    return verify(a.id, ctx);
+    return a.kind === "issue" && input.batchIssue ? report(a.id) : verify(a.id, ctx);
+  }
+
+  async function verifyBatchIssue(item, actionId, outcome, ctx) {
+    let checked;
+    let attempts = 0;
+    for (const delay of [0, ...ISSUE_READ_DELAYS_MS]) {
+      if (delay) await waitForIssueRead(delay);
+      await adapter.paceIssueBatch?.();
+      attempts++;
+      const ledger = await adapter.readIssues(item.target.couponNo, item.target.memberId).catch(() => null);
+      const readable = ledger?.complete && Array.isArray(ledger.rows);
+      checked = verifyIssue(readable ? ledger : null, item.target, { status: "submitted" }, outcome);
+      if (!readable || ledger.rows.length) break;
+    }
+    const status = checked.next ?? "uncertain";
+    const evidence = { ...checked.evidence, attempts };
+    const saved = setItem(item.key, actionId, ["submitted"], status, { ...outcome, verification: evidence });
+    audit(actorOf(ctx), actionId, "verify", { key: item.key, result: saved ? status : "stale", evidence });
+    return saved && status === "verified";
   }
 
   // Every item update names the action and the state it expects (STEP 07-G): a stale verify or release can never change

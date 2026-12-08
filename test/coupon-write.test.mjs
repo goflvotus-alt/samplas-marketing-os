@@ -1351,8 +1351,8 @@ test("batch ambiguous response never resends and the reopened store can verify r
   } });
   const id = await approved(s, "issue", issueInput({ memberIds: ids }));
   const r = await s.flow.execute(id, ALL);
-  assert.deepEqual(r.items.map(i => i.status), ["submitted", "uncertain", "not_sent"]);
-  assert.equal(r.items[1].result.verification.reason, "issue ledger read incomplete");
+  assert.deepEqual(r.items.map(i => i.status), ["verified", "uncertain", "not_sent"]);
+  assert.equal(r.items[1].result.verification, undefined, "ambiguous POST remains held for explicit GET verification");
   // Model a crash after reservation but before the tail's local not_sent transition.
   s.flow.db.prepare("UPDATE items SET status = 'reserved', result = NULL WHERE action_id = ? AND seq = 2").run(id);
   s.flow.close();
@@ -1439,4 +1439,51 @@ test("a batch tail requires evidence, separate release and fresh approval; prior
   operatorApproves(s, next.actionId);
   assert.equal((await s.flow.execute(next.actionId, ALL)).counts.verified, 2);
   assert.equal(s.fake.state.dispatched.filter(d => d.body.member_id === ids[0]).length, 1);
+});
+
+test("batch verifies each accepted issue before the next POST, retrying only empty complete reads", async t => {
+  for (const mode of ["empty", "delayed", "mismatch", "read-failed"]) {
+    const ids = batchIds(2);
+    const delays = [];
+    let reads = 0;
+    const s = setup(t, { members: batchMembers(ids) }, { waitForIssueRead: async delay => { delays.push(delay); } });
+    const read = s.fake.adapter.readIssues;
+    s.fake.adapter.readIssues = async (couponNo, memberId) => {
+      if (memberId !== ids[0] || !s.fake.state.dispatched.length) return read(couponNo, memberId);
+      assert.equal(s.fake.state.dispatched.length, 1, "next POST must wait for the first ledger result");
+      reads++;
+      if (mode === "read-failed") throw new Error("fixture read timeout");
+      if (mode === "empty" || (mode === "delayed" && reads === 1)) return { complete: true, rows: [] };
+      const ledger = await read(couponNo, memberId);
+      if (mode === "mismatch") ledger.rows[0].coupon_no = "123";
+      return ledger;
+    };
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    const r = await s.flow.execute(id, ALL);
+    const expected = { empty: ["mismatch", "not_sent"], delayed: ["verified", "verified"],
+      mismatch: ["mismatch", "not_sent"], "read-failed": ["uncertain", "not_sent"] };
+    assert.deepEqual(r.items.map(item => item.status), expected[mode], mode);
+    assert.deepEqual(delays, mode === "empty" ? [250, 750] : mode === "delayed" ? [250] : [], mode);
+    assert.equal(reads, delays.length + 1);
+    assert.equal(s.fake.state.dispatched.length, mode === "delayed" ? 2 : 1);
+  }
+});
+
+test("batch rechecks current member blacklist, existence and restricted grade before dispatch", async t => {
+  for (const changed of ["blacklist", "withdrawn", "grade"]) {
+    const ids = batchIds(2);
+    const members = batchMembers(ids);
+    for (const member of Object.values(members)) member.group_no = "1";
+    const s = setup(t, { coupon: activeCoupon({ issue_member_group_no: "1" }), members,
+      onDispatch: async item => {
+        if (item.body.member_id !== ids[0]) return null;
+        if (changed === "blacklist") members[ids[1]].use_blacklist = "T";
+        if (changed === "withdrawn") delete members[ids[1]];
+        if (changed === "grade") members[ids[1]].group_no = "2";
+        return null;
+      } });
+    const id = await approved(s, "issue", issueInput({ memberIds: ids }));
+    assert.deepEqual((await s.flow.execute(id, ALL)).items.map(item => item.status), ["verified", "not_sent"], changed);
+    assert.equal(s.fake.state.dispatched.length, 1);
+  }
 });
