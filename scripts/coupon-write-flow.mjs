@@ -29,9 +29,12 @@ export const RELEASE_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 export function parseTestReleaseMembers(value) {
   return [...new Set(String(value ?? "").split(",").map(id => id.trim()).filter(id => MEMBER_ID.test(id)))];
 }
-// STEP 4-E Native Bulk live test (off unless the preview asks for nativeBulk): ONE POST with a member_id array, only for
-// exactly these members, each listed in COUPON_TEST_RELEASE_MEMBERS, and only for a coupon this store classifies TEST.
-export const NATIVE_BULK_TEST_MEMBERS = ["test1234", "test12345"];
+// Native Bulk (off unless the preview asks for nativeBulk): ONE POST with a member_id array. STEP 5: 2-11 unique members,
+// each listed in COUPON_TEST_RELEASE_MEMBERS, only for a coupon this store classifies TEST (live 2/2 VERIFIED, 2026-12-08).
+export const NATIVE_BULK_MIN = 2;
+export const NATIVE_BULK_MAX = 11;
+const nativeBulkSize = ids => Array.isArray(ids) && ids.length >= NATIVE_BULK_MIN && ids.length <= NATIVE_BULK_MAX &&
+  ids.every(id => typeof id === "string" && MEMBER_ID.test(id)) && new Set(ids).size === ids.length;
 export const ADMIN_RESULT_NO_ISSUE = "NO_ISSUE_IN_ADMIN_HISTORY";
 export const KIND_SCOPE = { create: "coupon:create", status: "coupon:update", issue: "coupon:issue" };
 const MEMBER_ID = /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/;
@@ -219,9 +222,9 @@ export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEna
         (downloadWritesEnabled !== true || hasUnresolvedCreate(db, String(terms.couponNo), terms.coupon.name))) return false;
     const issueTarget = /^issue:(\d+):(.+)$/.exec(key);
     const issueCouponNo = issueTarget?.[1];
-    // An array body is only ever the Native Bulk POST: refused for any other action, and only for the fixed test pair.
+    // An array body is only ever the Native Bulk POST: refused for any other action, and only for 2-11 approved members.
     if (issueCouponNo && (Array.isArray(JSON.parse(item.body).member_id) || terms.nativeBulk === true) &&
-        (terms.nativeBulk !== true || !isDeepStrictEqual(terms.memberIds, NATIVE_BULK_TEST_MEMBERS))) return false;
+        (terms.nativeBulk !== true || !nativeBulkSize(terms.memberIds))) return false;
     if (issueCouponNo && terms.nativeBulk === true) {
       // Native Bulk: only the first member's item carries the POST, its array must be the approved list, and every member
       // item of the action moves reserved -> dispatching together, so the one POST can never be claimed twice.
@@ -423,7 +426,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     // Native Bulk gate, checked at preview AND again at execute (a setting change after approval blocks the POST).
     if (nativeBulk) {
       const allowed = new Set(testReleaseMembers() ?? []);
-      if (!isDeepStrictEqual([...memberIds].sort(), NATIVE_BULK_TEST_MEMBERS)) blocked.push(`native bulk is limited to exactly ${NATIVE_BULK_TEST_MEMBERS.join(", ")}`);
+      if (!nativeBulkSize(memberIds)) blocked.push(`native bulk needs ${NATIVE_BULK_MIN}-${NATIVE_BULK_MAX} unique members`);
       if (memberIds.some(memberId => !allowed.has(memberId))) blocked.push("native bulk members must each be listed in COUPON_TEST_RELEASE_MEMBERS");
       if (!testCouponNos(db).has(String(couponNo))) blocked.push("native bulk requires a TEST coupon created by this flow under a test campaign");
     }
@@ -619,6 +622,8 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       }).sort();
     }
     const checks = kind === "issue" ? await issueChecks(input, input.batchIssue === true && !input.nativeBulk) : await checksFor[kind](input);
+    // Native Bulk is all or nothing: a duplicate (or any excluded) ID blocks the whole approval.
+    if (input.nativeBulk && excluded.length) checks.blocked.push(`native bulk refuses excluded members: ${excluded.map(e => e.memberId).join(", ")}`);
     if (input.batchIssue) {
       excluded.push(...checks.members.filter(m => !m.ok).map(({ memberId, reasons }) => ({ memberId, reasons })));
       input.memberIds = checks.terms.memberIds;
@@ -804,7 +809,19 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
         outcome: "uncertain", httpStatus: null, error: "dispatch response unavailable; verify and never resend" }));
       const status = outcome.outcome === "submitted" ? "submitted" : outcome.outcome === "rejected" ? "failed" : "uncertain";
       const result = { ...outcome, nativeBulk: { lead: lead.key, memberIds: [...input.memberIds], sentAt, answeredAt: now() } };
-      for (const it of items) setItem(it.key, a.id, ["reserved", "dispatching"], status, result);
+      // Saved under the write lock against the CURRENT record: issue numbers a parallel verify stored while the POST was
+      // under way are kept, and a record another writer already moved keeps its status and gains the answer.
+      tx(() => {
+        for (const it of items) {
+          const cur = db.prepare("SELECT status, result FROM items WHERE key = ? AND action_id = ?").get(it.key, a.id);
+          if (!cur) continue;
+          const latest = JSON.parse(cur.result ?? "null") ?? {};
+          const seen = latest.verification?.seenIssueNos;
+          const merged = { ...latest, ...result, ...(seen?.length ? { verification: { ...latest.verification, seenIssueNos: seen } } : {}) };
+          if (["reserved", "dispatching"].includes(cur.status)) setItem(it.key, a.id, [cur.status], status, merged);
+          else db.prepare("UPDATE items SET result = ? WHERE key = ? AND action_id = ? AND status = ?").run(JSON.stringify(merged), it.key, a.id, cur.status);
+        }
+      });
       audit(actorOf(ctx), a.id, `dispatch_${status}`, { key: lead.key, keys, httpStatus: outcome.httpStatus ?? null, count: outcome.count ?? null });
     }
     db.prepare("UPDATE actions SET state = 'done' WHERE id = ?").run(a.id);
