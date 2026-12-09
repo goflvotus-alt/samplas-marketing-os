@@ -11,7 +11,7 @@ export function publicationInputs({dropbox, preflightStore, productTags, graph, 
     return source;
   }
   async function revisions(source) {
-    if((!Array.isArray(source.manifest.items)||source.manifest.items.length<2||source.manifest.items.length>19)||source.manifest.items.some((item,i)=>item.savedAsset!==`assets/${String(i+1).padStart(2,'0')}.jpg`))throw Error('READY_MANIFEST_INVALID');
+    if((!Array.isArray(source.manifest.items)||source.manifest.items.length<2||source.manifest.items.length>20)||source.manifest.items.some((item,i)=>item.savedAsset!==`assets/${String(i+1).padStart(2,'0')}.jpg`))throw Error('READY_MANIFEST_INVALID');
     return Promise.all(source.manifest.items.map(async item=>{
       const data = await dropbox.readFeedImage(source.path,item.savedAsset);
       if(typeof data!=='string'||!data.startsWith('data:image/jpeg;base64,'))throw Error('READY_IMAGE_INVALID');

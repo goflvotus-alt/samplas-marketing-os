@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -49,13 +49,13 @@ async function fixture(t,count=19) {
       return response({status_code:'FINISHED'});
     }};
   const make=()=>marketingOsPublication(options);
-  const req={folderName:name,slotIso:slot,approvalHash:validatePublication(plan,19).identity,approve:true,exclusiveApiOwner:true};
+  const req={folderName:name,slotIso:slot,approvalHash:validatePublication(plan,20).identity,approve:true,exclusiveApiOwner:true};
   const call=async(service,method,body=req,authorized=true)=>{
     let result;await service.handle({req:{method,authorized},url:new URL('https://fixture.invalid/api/new-arrivals/publications?folder='+name),
       readBody:async()=>body,reply:(code,value)=>{result={code,value};}});
     return result;
   };
-  return {root,make,call,req,time:()=>{time=moment;},stock:()=>{stock=false;},dup:()=>{duplicate=true;},lost:()=>{responseLost=true;},token:()=>{expiredToken=true;},
+  return {root,options,make,call,req,time:()=>{time=moment;},stock:()=>{stock=false;},dup:()=>{duplicate=true;},lost:()=>{responseLost=true;},token:()=>{expiredToken=true;},
     counts:()=>({creates,publishes,pins}),getRecord:()=>record,plan,parent:()=>String(sequence),wrongOrder:()=>{wrongOrder=true;}};
 }
 
@@ -133,14 +133,22 @@ test('prepare binds the real READY image bytes and stored targets; changed stock
     readStatus:async()=>candidate}))[0].apiMediaId,'777');
 });
 
-test('2-image carousel has one tag and 20 images cannot be accepted',async t=>{
+test('2-image carousel has one tag and 21 images cannot be accepted',async t=>{
   const f=await fixture(t,2), service=f.make();
   assert.equal((await f.call(service,'POST')).code,202);
   await service.check(); f.time(); await service.check();
   assert.deepEqual(f.counts(),{creates:3,publishes:1,pins:1});
   assert.equal(f.getRecord().mappingProposal.mappings.length,1);
-  const tooMany={...f.plan,manifest:{...f.plan.manifest,items:Array.from({length:20},(_,i)=>({order:i+1}))}};
-  assert.throws(()=>validatePublication(tooMany,19),/INVALID_MANIFEST_OR_MAPPING/);
+  const tooMany={...f.plan,manifest:{...f.plan.manifest,items:Array.from({length:21},(_,i)=>({order:i+1}))}};
+  assert.throws(()=>validatePublication(tooMany,20),/INVALID_MANIFEST_OR_MAPPING/);
+});
+
+test('GRID cover plus 19 products (20 slides) prepares 20 children and publishes once',async t=>{
+  const f=await fixture(t,20), service=f.make();
+  assert.equal((await f.call(service,'POST')).code,202);
+  await service.check(); f.time(); await service.check();
+  assert.deepEqual(f.counts(),{creates:21,publishes:1,pins:1});
+  assert.equal(f.getRecord().mappingProposal.mappings.length,19);
 });
 
 test('Chrome and API claims are mutually exclusive in both directions and Chrome cannot reclick',async t=>{
@@ -183,4 +191,44 @@ test('mismatched actual child order holds the published media ID without registe
   assert.equal(f.counts().publishes,1);
   assert.equal(f.counts().pins,0);
   assert.equal((await f.call(service,'GET')).value.state,'MEDIA_PINNED');
+});
+
+test('changed READY after approval: prepare supersedes the unpublished queue, re-approval publishes only the new plan, and a published episode stays locked',async t=>{
+  const f=await fixture(t,20), service=f.make();
+  assert.equal((await f.call(service,'POST')).code,202);
+  await service.check();
+  assert.equal(f.counts().creates,21);
+  // Product swap on the last slide: a new product number at the same position.
+  const swap=(label,productNo)=>{
+    const mappings=f.plan.mappingProposal.mappings.map((m,i,all)=>i===all.length-1?{...m,productNo}:m);
+    const mappingProposal={...f.plan.mappingProposal,mappings};
+    // The fixture serves one image for every slide, so the swap is modelled by the tag mapping alone.
+    return {...f.plan,mappingProposal,approval:{...f.plan.approval,proposalSha256:sha(JSON.stringify(mappingProposal))}};
+  };
+  const changed=swap('swapped image',99001);
+  f.options.prepare=async()=>changed;
+  const operator=f.make();
+  const prepared=await f.call(operator,'POST',{mode:'prepare',folderName:name,slotIso:slot});
+  assert.equal(prepared.code,200);
+  assert.notEqual(prepared.value.approvalHash,f.req.approvalHash);
+  assert.equal(prepared.value.approvalHash,validatePublication(changed,20).identity);
+  const aside=await readdir(join(f.root,'new-arrivals-api','superseded'));
+  assert.equal(aside.length,1);
+  assert.deepEqual((await readdir(join(f.root,'new-arrivals-api','superseded',aside[0]))).sort(),['approval.json','job.json','queue.owner.json','queue.request.json','queue.status.json']);
+  assert.equal((await f.call(operator,'POST',{...f.req,approvalHash:prepared.value.approvalHash})).code,202);
+  f.time(); await operator.check(); await operator.check();
+  assert.deepEqual(f.counts(),{creates:42,publishes:1,pins:1});
+  const approvedNow=()=>readFile(join(f.root,'new-arrivals-api','approvals',name+'.json'),'utf8').then(JSON.parse);
+  assert.equal((await approvedNow()).mappingProposal.mappings.at(-1).productNo,99001);
+  assert.equal(f.getRecord().mappingProposal.mappings.at(-1).productNo,99001);
+  f.options.prepare=async()=>swap('too late',99002);
+  assert.equal((await f.call(f.make(),'POST',{mode:'prepare',folderName:name,slotIso:slot})).code,409);
+  assert.equal((await approvedNow()).mappingProposal.mappings.at(-1).productNo,99001);
+});
+
+test('Chrome-owned episode cannot be superseded by an API prepare',async t=>{
+  const f=await fixture(t), service=f.make();
+  assert.equal((await f.call(service,'POST',{mode:'claim-chrome',folderName:name,slotIso:slot,captionSha256:sha('fixture')})).code,200);
+  f.options.prepare=async()=>({...f.plan,caption:'api takeover',approval:{...f.plan.approval,captionSha256:sha('api takeover')}});
+  assert.equal((await f.call(f.make(),'POST',{mode:'prepare',folderName:name,slotIso:slot})).code,409);
 });

@@ -6,12 +6,13 @@ if(save&&review){
   const group=document.createElement('details'), summary=document.createElement('summary');
   const identity=document.createElement('p'), caption=document.createElement('p');
   const button=document.createElement('button'), status=document.createElement('button'), output=document.createElement('output');
+  caption.style.whiteSpace='pre-wrap';
   summary.textContent='API 자동 게시';
   button.type=status.type='button';button.textContent='자동 게시 승인';status.textContent='상태 확인';
   button.disabled=status.disabled=true;
   output.setAttribute('aria-live','polite');
   group.append(summary,identity,caption,button,status,output);
-  save.after(group);
+  (save.closest('.tray-actions')||save).after(group);
   let plan=null, revision=0;
   async function load() {
     const current=++revision, id=review.dataset.episode;
@@ -25,7 +26,7 @@ if(save&&review){
       if(current!==revision)return;
       if(!response.ok||data.folderName!==folder||!data.caption)throw Error('APPROVED_CAPTION_UNAVAILABLE');
       plan=data;
-      caption.textContent=data.caption;
+      caption.textContent=(data.captionSource==='template'?'[기본 캡션] ':'')+data.caption;
       button.disabled=status.disabled=false;
     }catch{
       if(current===revision)output.textContent='이 회차의 READY 확정 캡션을 확인할 수 없습니다.';

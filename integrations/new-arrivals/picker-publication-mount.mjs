@@ -4,6 +4,13 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { mountPickerPublication } from './picker-publication.mjs';
 
+export function newArrivalsCaption(meta) {
+  const season=String(meta?.cover?.season??'').trim();
+  if(!season)return '';
+  return [`NEW ARRIVALS | ${season}`,'','SAMPLAS의 새로운 셀렉션을 소개합니다.','온·오프라인 스토어에서 만나보세요.','',
+    'AVAILABLE NOW AT SAMPLAS','WWW.SAMPLAS.CO.KR'].join('\n');
+}
+
 export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}) {
   mountPickerPublication(app,{
     authorize(req,res,next) {
@@ -17,10 +24,13 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         const meta=JSON.parse(await readFile(join(saveRoot,folder,'new-arrivals.json'),'utf8'));
         if(meta.folderName!==folder||!Number.isFinite(Date.parse(meta.slotIso)))return {status:409,body:{error:'READY_IDENTITY_MISMATCH'}};
         const fromFile=async path=>readFile(path,'utf8').catch(error=>error.code==='ENOENT'?'':Promise.reject(error));
-        const caption=(meta.caption || await fromFile(join(saveRoot,folder,'caption.txt')) ||
+        const saved=(meta.caption || await fromFile(join(saveRoot,folder,'caption.txt')) ||
           await fromFile(join(homedir(),'Library/SAMPLAS/ig-automation/schedules',folder,'caption.txt'))).trim();
+        // No saved caption: the fixed NEW ARRIVALS caption (operator-approved 2026-11-29, season from the cover).
+        // The operator sees it and confirms it in the approval dialog before anything is sent.
+        const caption=saved||newArrivalsCaption(meta);
         if(!caption||caption.length>2200)return {status:409,body:{error:'APPROVED_CAPTION_UNAVAILABLE'}};
-        return {status:200,body:{folderName:folder,slotIso:meta.slotIso,caption}};
+        return {status:200,body:{folderName:folder,slotIso:meta.slotIso,caption,captionSource:saved?'saved':'template'}};
       }
       const credential=await mosCredential();
       if(!credential)return {status:503,body:{error:'marketing_os_unavailable'}};
@@ -36,7 +46,7 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         const folderDir=join(saveRoot,folder);
         const json=async name=>JSON.parse(await readFile(join(folderDir,name),'utf8'));
         const [manifest,metadata]=await Promise.all([json('manifest.json'),json('new-arrivals.json')]);
-        if(manifest.folderName!==folder||metadata.folderName!==folder||(!Array.isArray(metadata.slides)||metadata.slides.length<2||metadata.slides.length>19||manifest.items?.length!==metadata.slides.length)||
+        if(manifest.folderName!==folder||metadata.folderName!==folder||(!Array.isArray(metadata.slides)||metadata.slides.length<2||metadata.slides.length>20||manifest.items?.length!==metadata.slides.length)||
           !Number.isFinite(Date.parse(metadata.slotIso))||Date.parse(metadata.slotIso)!==Date.parse(input.slotIso)||
           typeof input.caption!=='string'||!input.caption.trim()||input.caption.length>2200)throw Error('READY_IDENTITY_MISMATCH');
         const proposal=tagProposal(metadata);
@@ -49,7 +59,7 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         if(preflight.status!==200||preflight.body.attested!==true||preflight.body.ready!==proposal.mappings.length)return {status:409,body:{error:'preflight_failed'}};
         return call('/api/new-arrivals/publications','POST',{...input,caption,proposal,slotIso:metadata.slotIso},120000);
       }
-      return call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder),method,input);
+      return call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder),method,method==='POST'?input:undefined);
     }
   });
 }
