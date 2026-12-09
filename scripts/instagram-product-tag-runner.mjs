@@ -91,7 +91,8 @@ export async function findPublishedMedia(graph, record, { now = Date.now(), expe
   const found = { mediaId: String(m.id), permalink: m.permalink, timestamp: m.timestamp };
   if (!(Date.parse(m.timestamp) >= slot - SLOT_EARLY_MS)) return { state: "MISMATCH", reason: "published_before_slot", ...found };
   if (slides !== record.slideCount) return { state: "MISMATCH", reason: `slide_count:${slides}!=${record.slideCount}`, ...found };
-  return { state: "PUBLISHED", ...found };
+  return { state: "PUBLISHED", ...found,
+    ...(pinned && record.apiPublication?.mediaId === pinned && NEW_ARRIVALS_RE.test(record.folderName ?? '') ? {childIds:list(m.children?.data).map(child=>String(child.id))} : {}) };
 }
 
 const mappingExclusions = (mapping) => list(mapping?.slides).flatMap((slide) => {
@@ -234,6 +235,10 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       const previous = rec.tags;
       const writeRuns = previous?.writeRuns || 0;
       let plan = await buildTagPlan({ graph, mapping, manifest, mediaId: rec.publish.mediaId, getCafe24Product, expected });
+      if (rec.apiPublication?.childIds && JSON.stringify(plan.slides.map(slide=>String(slide.mediaId))) !==
+          JSON.stringify(rec.apiPublication.childIds)) {
+        return { record:rec, step:"new_arrivals_published_child_order_changed" };
+      }
       if (scopedAttestation) {
         const tags = summarize(plan).tags;
         if (tags.length !== scopedAttestation.targets.length || !scopedAttestation.targets.every((target) =>
@@ -722,6 +727,28 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     retryExcluded,
     preflight: preflightCheck,
     newArrivalsTick,
+    createOrMatch(record) {
+      return serial(record.folderName, async () => {
+        if (!NEW_ARRIVALS_RE.test(record.folderName) ||
+            !/^\d+$/.test(record.apiPublication?.mediaId || "") ||
+            record.publish?.state !== "PUBLISHED" ||
+            record.publish.mediaId !== record.apiPublication.mediaId) throw new Error("invalid_api_publication");
+        const existing = await store.get(record.folderName);
+        if (existing) {
+          const identity = r => JSON.stringify([r.folderName, r.slotIso, r.captionSha256, r.slideCount,
+            r.mappingProposal, r.apiPublication?.mediaId]);
+          if (identity(existing) !== identity(record)) throw new Error("registration_conflict");
+          return existing;
+        }
+        for (const otherName of await store.list()) {
+          if (otherName === record.folderName) continue;
+          const other = await store.get(otherName);
+          if (other?.publish?.mediaId === record.apiPublication.mediaId) throw new Error("api_media_already_bound");
+        }
+        await store.put(record);
+        return record;
+      }, true);
+    },
     register(input) {
       const made = newPostRecord(input);
       if (!made.ok) return Promise.resolve(made);
