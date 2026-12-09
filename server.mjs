@@ -61,6 +61,9 @@ import { generateWeeklyInstagramReport } from "./scripts/instagram-weekly-report
 import { createGraphClient, toTagCafe24View, SAMPLAS_META } from "./scripts/instagram-product-tags.mjs";
 import { createFeedDropbox, createPostStore, createProductTagService } from "./scripts/instagram-product-tag-runner.mjs";
 import { publishStatus } from "./scripts/instagram-publish-status.mjs";
+import { marketingOsPublication } from "./scripts/marketing-os-publication.mjs";
+import { publicationInputs } from "./scripts/new-arrivals-publication-input.mjs";
+import { NEW_FEED } from "./scripts/feed-path-policy.mjs";
 import { getDropboxAccessToken } from "./scripts/dropbox-report-uploader.mjs";
 import { getVeilFoundStatus, runVeilFoundPublisher, fetchInstagramFeed, veilFoundConfig } from "./scripts/veil-found-publisher.mjs";
 import { runVeilSoldOutAudit } from "./scripts/veil-found-soldout-audit.mjs";
@@ -196,13 +199,31 @@ const veilControl=createVeilControl({env,workDir,soldOutAudit:({number})=>{
 // The 10-minute autorun is off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on.
 const productTagGraph = createGraphClient({ getToken: () => resolveMetaAccessToken(), onResult: (error, token) => noteMetaTokenResult(error, token) });
 const productTagDropbox = createFeedDropbox({ getToken: () => getDropboxAccessToken({ env }) });
+const productTagPreflightStore = createPostStore(join(workDir, "instagram-product-tags", "preflight"));
 const productTags = createProductTagService({
   graph: productTagGraph,
   dropbox: productTagDropbox,
   getCafe24Product: (productNo) => fetchTagCafe24View(productNo),
   store: createPostStore(join(workDir, "instagram-product-tags", "posts")),
-  preflightStore: createPostStore(join(workDir, "instagram-product-tags", "preflight")),
+  preflightStore: productTagPreflightStore,
   env
+});
+const apiReadyRoot = NEW_FEED + "/READY";
+const apiPublication = marketingOsPublication({
+  workDir, version: graphVersion, readyRoot: apiReadyRoot, expected: SAMPLAS_META, tagService: productTags,
+  enabled: () => env.NEW_ARRIVALS_API_PUBLISH === "on" && !metaGraphProxyMode() &&
+    env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO === "on",
+  authorize: req => Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req),
+  getPageToken: async () => {
+    const response = await graphGet("me/accounts", {fields:"id,access_token,tasks,instagram_business_account",limit:100});
+    const page = response.data?.find(row => String(row.id) === String(env.FACEBOOK_PAGE_ID));
+    if (!page?.access_token || String(page.instagram_business_account?.id) !== SAMPLAS_META.igUserId ||
+        !page.tasks?.some(task => task === "MANAGE" || task === "CREATE_CONTENT")) throw Error("PUBLISH_PAGE_UNAVAILABLE");
+    return page.access_token;
+  },
+  getDropboxToken: () => getDropboxAccessToken({env}),
+  ...publicationInputs({dropbox:productTagDropbox,preflightStore:productTagPreflightStore,
+    productTags,graph:productTagGraph,expected:SAMPLAS_META,readyRoot:apiReadyRoot})
 });
 const veilFoundPublisherScheduler = {
   intervalMs: 5 * 60 * 1000,
@@ -731,6 +752,9 @@ const server = isMainModule ? createServer(async (req, res) => {
         return json(res, { error: safeErrorMessage(error) }, error.status === 502 ? 502 : 500);
       }
     }
+    if (url.pathname === "/api/new-arrivals/publications") return apiPublication.handle({
+      req, url, readBody: () => readJsonBody(req), reply: (status, body) => json(res, body, status)
+    });
     // Read-only publish check of one registered folder for the Mac archive runner (READY -> UPLOADED).
     // Internal auth or the publish-status credential (GET of this path only). Never writes the record.
     if (url.pathname === "/api/instagram-product-tags/publish-status") {
@@ -762,6 +786,9 @@ const server = isMainModule ? createServer(async (req, res) => {
           const body = await readJsonBody(req);
           const { mode, planIdentity, writeRuns, targets, approvalId } = body ?? {};
           if (mode === "preflight") {
+            // A claimed API episode cannot acquire a second Chrome-path attestation.
+            if (body?.attest === true && /^NEW-ARRIVALS-\d{8}$/.test(body?.proposal?.folderName ?? "") &&
+                await apiPublication.record(body.proposal.folderName)) return json(res, {error:"api_publication_claimed"}, 409);
             const out = await productTags.preflight({ proposal: body?.proposal, manifest: body?.manifest, attest: body?.attest === true, schedule: body?.schedule });
             return json(res, out, !out.ok && !out.items?.length ? 400 : 200);
           }
@@ -1881,6 +1908,9 @@ const server = isMainModule ? createServer(async (req, res) => {
   // Poll every five minutes; durable slot state prevents duplicate publication.
   runVeilFoundScheduledCheck();
   setInterval(runVeilFoundScheduledCheck, veilFoundPublisherScheduler.intervalMs);
+  if (env.NEW_ARRIVALS_API_PUBLISH === "on") setInterval(() => {
+    apiPublication.check().catch(() => console.error("[NEW_ARRIVALS_API] scheduler failed"));
+  }, 15_000);
   // One-time uploads are separately opt-in; existing Friday automation is unchanged.
   if(env.VEIL_FOUND_ONCE_ENABLED === "true") setInterval(()=>veilControl.tick().catch(()=>console.error("[VEIL_FOUND_ONCE] check failed; inspect history")),60000);
   // Shopping tags autorun: off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on (writes have their own gate).

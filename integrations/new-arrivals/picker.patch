@@ -1,0 +1,24 @@
+--- a/server.js
++++ b/server.js
+@@ -1392,6 +1392,12 @@
+
+ // NEW ARRIVALS add-on (2026-11-27): own routes under /api/new-arrivals only; saves go through /api/save above.
+ require('./new-arrivals').createNewArrivals({ SAVE_ROOT, STORAGE_ROOT, PORT, HOST, ROOT }).mount(app);
++if (process.env.NEW_ARRIVALS_PICKER_API_PUBLISH === 'on') {
++  Promise.all([import('./picker-publication-mount.mjs'),import('./new-arrivals-preflight.mjs')])
++    .then(([{attachPickerPublication},{mosCredential}]) =>
++      attachPickerPublication(app,{saveRoot:SAVE_ROOT,mosCredential,tagProposal:require('./new-arrivals').tagProposal}))
++    .catch(() => console.error('[NEW_ARRIVALS_API] Picker integration unavailable'));
++}
+
+ // Global fallback error handler (2026-09-05, Phase 3 acceptance audit): every route
+ // above already has its own try/catch for expected failures and returns JSON - this is
+--- a/public/new-arrivals.html
++++ b/public/new-arrivals.html
+@@ -139,5 +139,6 @@
+     </div>
+     <div id="status" class="toast" role="status" hidden></div>
+     <script src="/new-arrivals.js"></script>
++    <script type="module" src="/picker-publication-review.mjs"></script>
+   </body>
+ </html>
