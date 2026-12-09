@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { findTab, orderCheck, verify } from "./composer.mjs";
 import { planFromEnv } from "./plan.mjs";
-import { isNewArrivalsSchedule, requireNewArrivalsRegistration, verifyNewArrivalsSchedule } from "./new-arrivals-gate.mjs";
+import { isNewArrivalsSchedule, requireNewArrivalsRegistration, verifyNewArrivalsSchedule, claimChromeEpisode } from "./new-arrivals-gate.mjs";
 
 export default async (page, ctx) => {
   const plan = await planFromEnv();
@@ -27,7 +27,7 @@ export default async (page, ctx) => {
   if (!order.every((x, i) => x && x[0] === i + 1 && x[1] <= 25)) return fail("slide order");
   if (isNewArrivals) {
     if (Date.now() - checkedAt >= 60 * 60e3 || Date.now() >= Date.parse(plan.slot.iso)) return fail("NEW ARRIVALS preflight expired");
-    try { await requireNewArrivalsRegistration(plan); }
+    try { await requireNewArrivalsRegistration(plan); await claimChromeEpisode(plan); }
     catch { return fail("NEW ARRIVALS registration changed"); }
   }
   await tab.locator('[role="dialog"]').last().locator('div[role="button"]', { hasText: /^예약$/ }).click();

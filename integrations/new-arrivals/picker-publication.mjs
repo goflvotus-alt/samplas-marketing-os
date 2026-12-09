@@ -11,7 +11,7 @@ export function mountPickerPublication(app,{authorize,upstream}) {
         folderName:folder,slotIso:req.body.slotIso,approvalHash:req.body.approvalHash,
         ...(req.body.mode==="prepare"?{mode:"prepare",caption:req.body.caption,proposal:req.body.proposal}:{}),
         approve:req.body.approve===true,exclusiveApiOwner:req.body.exclusiveApiOwner===true
-      }:undefined);
+      }:{context:req.query.context==='1'});
       res.status(result.status).json(result.body);
     } catch(error) { next(error); }
   };

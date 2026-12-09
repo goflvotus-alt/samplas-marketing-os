@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { resolveMedia } from './instagram-product-tags.mjs';
 import { getDropboxTemporaryLink } from './veil-found-publisher.mjs';
-import { captionSha256, findPublishedMedia, newPostRecord } from './instagram-product-tag-runner.mjs';
+import { captionSha256, createPostStore, findPublishedMedia, newPostRecord } from './instagram-product-tag-runner.mjs';
 
 const episodePattern = /^NEW-ARRIVALS-\d{8}$/;
 const idPattern = /^\d+$/;
@@ -61,23 +62,24 @@ export function validatePublication(plan, maxSlides) {
 }
 
 export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurrent, approveCurrent, postStore,
-  maxSlides, now = Date.now, recoverPublishedId = async () => null }) {
+  maxSlides, now = Date.now, recoverPublishedId = async () => null, withJobLock }) {
   if (typeof sourceCurrent !== 'function' || typeof approveCurrent !== 'function') throw new Error('LIVE_GATES_REQUIRED');
   return async function tick(plan, { allowPublish = false, allowPrepare = false } = {}) {
     const { record, items, identity } = validatePublication(plan, maxSlides);
     const dir = join(stateRoot, record.folderName);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const lock = join(dir, 'lock'), path = join(dir, 'job.json');
-    try { await mkdir(lock, { mode: 0o700 }); }
-    catch (error) { if (error.code === 'EEXIST') return { state: 'LOCKED' }; throw error; }
-    try {
+    const path = join(dir, 'job.json');
+    const lock = withJobLock ?? createPostStore(dir).withTagLock;
+    const result = await lock(async () => {
       let job = await read(path) ?? { identity, children: [], state: 'PREPARING' };
       if (job.identity !== identity) throw new Error('EPISODE_CONTENT_CHANGED');
       const save = async change => {
         job = { ...job, ...change };
         const tmp = path + '.' + randomUUID();
         await writeFile(tmp, JSON.stringify(job), { flag: 'wx', mode: 0o600, flush: true });
-        await rename(tmp, path);
+        await rename(tmp,path);
+        const directory=await open(dir,'r');
+        try { await directory.sync(); } finally { await directory.close(); }
       };
       const account = await graph.get(expected.igUserId, { fields: 'id,username' });
       if (String(account.id) !== expected.igUserId || account.username !== expected.username) throw new Error('WRONG_ACCOUNT');
@@ -86,8 +88,10 @@ export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurren
 
       if (job.state === 'PUBLISHING' || job.state === 'PUBLISH_OUTCOME_UNKNOWN') {
         // Recover only with definitive evidence tying the published media to this parent container.
-        const recovered = await recoverPublishedId(job.parent, record);
+        const recovered = await recoverPublishedId(job.parent, record, identity);
         if (!idPattern.test(recovered ?? '')) return { state: 'PUBLISH_OUTCOME_UNKNOWN' };
+        const found=await findPublishedMedia(graph,{...record,publish:{state:'PUBLISHED',mediaId:recovered}},{now:now(),expected});
+        if(found.state!=='PUBLISHED')return {state:'PUBLISH_OUTCOME_UNKNOWN'};
         await save({ state: 'MEDIA_PINNED', mediaId: recovered });
       }
       if (!job.mediaId) {
@@ -133,15 +137,23 @@ export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurren
           return { state: 'PUBLISH_OUTCOME_UNKNOWN' };
         }
       }
-      const apiPublication = { mediaId: job.mediaId };
-      const published = await findPublishedMedia(graph, { ...record, apiPublication, publish: { state: "PUBLISHED", mediaId: job.mediaId } }, { now: now(), expected });
+      const published = await findPublishedMedia(graph, { ...record, apiPublication:{mediaId:job.mediaId}, publish: { state: "PUBLISHED", mediaId: job.mediaId } }, { now: now(), expected });
       if (published.state !== 'PUBLISHED') return { state: 'MEDIA_PINNED', reason: published.reason ?? published.state };
+      const media = await resolveMedia(graph,job.mediaId,plan.manifest,expected);
+      const childIds = media.slides?.map(slide=>String(slide.mediaId));
+      if(!media.ok || JSON.stringify(childIds)!==JSON.stringify(published.childIds)) {
+        return {state:'MEDIA_PINNED',reason:'PUBLISHED_CHILD_ORDER_UNVERIFIED'};
+      }
+      const apiPublication = {mediaId:job.mediaId, childIds};
       // The store must implement a create-or-match operation using the same lock as ordinary registration.
       await postStore.createOrMatch({ ...record, apiPublication, publish: published });
       const pinned = await postStore.get(record.folderName);
       if(pinned?.apiPublication?.mediaId!==job.mediaId) return {state:'MEDIA_PINNED',reason:'TAG_RECORD_NOT_CONFIRMED'};
       await save({ state: 'REGISTERED' });
       return { state: job.state, mediaId: job.mediaId };
-    } finally { await rmdir(lock); }
+    });
+    if (result?.error === 'tag_lock_busy') return {state:'LOCKED'};
+    if (result?.error === 'tag_lock_unavailable') return {state:'LOCK_UNAVAILABLE'};
+    return result;
   };
 }

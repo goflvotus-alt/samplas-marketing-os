@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { mountPickerPublication } from './picker-publication.mjs';
@@ -12,6 +13,15 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
       next();
     },
     async upstream(method,folder,input) {
+      if(method==='GET'&&input.context){
+        const meta=JSON.parse(await readFile(join(saveRoot,folder,'new-arrivals.json'),'utf8'));
+        if(meta.folderName!==folder||!Number.isFinite(Date.parse(meta.slotIso)))return {status:409,body:{error:'READY_IDENTITY_MISMATCH'}};
+        const fromFile=async path=>readFile(path,'utf8').catch(error=>error.code==='ENOENT'?'':Promise.reject(error));
+        const caption=(meta.caption || await fromFile(join(saveRoot,folder,'caption.txt')) ||
+          await fromFile(join(homedir(),'Library/SAMPLAS/ig-automation/schedules',folder,'caption.txt'))).trim();
+        if(!caption||caption.length>2200)return {status:409,body:{error:'APPROVED_CAPTION_UNAVAILABLE'}};
+        return {status:200,body:{folderName:folder,slotIso:meta.slotIso,caption}};
+      }
       const credential=await mosCredential();
       if(!credential)return {status:503,body:{error:'marketing_os_unavailable'}};
       const base=new URL(credential.base);
@@ -26,7 +36,7 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         const folderDir=join(saveRoot,folder);
         const json=async name=>JSON.parse(await readFile(join(folderDir,name),'utf8'));
         const [manifest,metadata]=await Promise.all([json('manifest.json'),json('new-arrivals.json')]);
-        if(manifest.folderName!==folder||metadata.folderName!==folder||metadata.slides?.length!==19||
+        if(manifest.folderName!==folder||metadata.folderName!==folder||(!Array.isArray(metadata.slides)||metadata.slides.length<2||metadata.slides.length>19||manifest.items?.length!==metadata.slides.length)||
           !Number.isFinite(Date.parse(metadata.slotIso))||Date.parse(metadata.slotIso)!==Date.parse(input.slotIso)||
           typeof input.caption!=='string'||!input.caption.trim()||input.caption.length>2200)throw Error('READY_IDENTITY_MISMATCH');
         const proposal=tagProposal(metadata);
@@ -36,7 +46,7 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
           mode:'preflight',attest:true,proposal,manifest,schedule:{slotIso:metadata.slotIso,
             captionSha256:createHash('sha256').update(caption).digest('hex')}
         },180000);
-        if(preflight.status!==200||preflight.body.attested!==true||preflight.body.ready!==18)return {status:409,body:{error:'preflight_failed'}};
+        if(preflight.status!==200||preflight.body.attested!==true||preflight.body.ready!==proposal.mappings.length)return {status:409,body:{error:'preflight_failed'}};
         return call('/api/new-arrivals/publications','POST',{...input,caption,proposal,slotIso:metadata.slotIso},120000);
       }
       return call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder),method,input);

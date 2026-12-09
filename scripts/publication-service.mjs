@@ -1,7 +1,7 @@
 import { publicationQueue } from './publication-queue.mjs';
 import { apiPublisherScheduler } from './api-publisher-scheduler.mjs';
 
-export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan }) {
+export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan, validateChromeClaim }) {
   if(typeof authorize!=='function'||typeof enabled!=='function')throw Error('GATES_REQUIRED');
   const queue=publicationQueue({root,loadPlan,validate,now});
   const check=apiPublisherScheduler({...queue,tick,enabled});
@@ -19,9 +19,15 @@ export function publicationService({ root, loadPlan, validate, tick, authorize, 
       return true;
     }
     if(req.method!=='POST') { reply(405,{error:'method_not_allowed'});return true; }
-    if(!enabled()) { reply(503,{error:'api_publisher_disabled'});return true; }
     try {
       const body = await readBody();
+      if (body?.mode === 'claim-chrome') {
+        if(!await validateChromeClaim?.(body))throw Error('CHROME_ATTESTATION_REQUIRED');
+        await queue.claimChrome(body);
+        reply(200,{ok:true,owner:'chrome'});
+        return true;
+      }
+      if(!enabled()) { reply(503,{error:'api_publisher_disabled'});return true; }
       if (body?.mode === 'prepare') {
         if (typeof preparePlan !== 'function') throw Error('PREPARATION_DISABLED');
         return reply(200, await preparePlan(body)), true;
@@ -31,5 +37,5 @@ export function publicationService({ root, loadPlan, validate, tick, authorize, 
     catch { reply(409,{error:'publication_request_not_accepted'}); }
     return true;
   };
-  return {handle,check,record:queue.record};
+  return {handle,check,record:queue.record,owner:queue.owner};
 }

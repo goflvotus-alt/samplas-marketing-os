@@ -11,7 +11,7 @@ const episode = /^NEW-ARRIVALS-\d{8}$/;
 // providers are private server adapters. The request endpoint accepts no plan or token.
 export function marketingOsPublication({ workDir, version, enabled, authorize, getPageToken, getDropboxToken,
   readyRoot, checkReadyRevisions, checkFreshApproval, checkLiveStock, checkDuplicate,
-  tagService, expected, prepare, fetchImpl = fetch, now = Date.now }) {
+  tagService, expected, prepare, withJobLock, validateChromeClaim, fetchImpl = fetch, now = Date.now }) {
   const root = join(workDir,'new-arrivals-api');
   const loadPlan = async folder => {
     if(!episode.test(folder)) throw Error('INVALID_EPISODE');
@@ -28,7 +28,19 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
   const approveCurrent=async plan=>await validate(plan,validatePublication(plan,19).identity) &&
     (await checkDuplicate(plan))==='CLEAR';
   const tick=apiPublisher({
-    stateRoot:join(root,'jobs'), graph,expected, now,maxSlides:19,
+    stateRoot:join(root,'jobs'), graph,expected, now,maxSlides:19,withJobLock,
+    recoverPublishedId: async (parentId, record, identity) => {
+      if (!/^\d+$/.test(parentId ?? '')) return null;
+      const evidence = await readFile(join(root,'recovery',record.folderName+'.json'),'utf8')
+        .then(JSON.parse).catch(error=>error.code==='ENOENT'?null:Promise.reject(error));
+      if (evidence?.kind!=='verified-meta-publish-response' || evidence.parentId!==parentId ||
+          evidence.identity!==identity || evidence.request?.creation_id!==parentId ||
+          !/^[A-Za-z0-9_-]{6,200}$/.test(evidence.traceId ?? '') ||
+          !/^\d+$/.test(evidence.response?.id ?? '')) return null;
+      const parent = await graph.get(parentId,{fields:'status_code'});
+      if(parent.status_code!=='PUBLISHED')return null;
+      return evidence.response.id;
+    },
     linkFor:dropboxImageLinks(readyRoot,getDropboxToken,fetchImpl),
     sourceCurrent,approveCurrent,
     postStore:{get:tagService.get,createOrMatch:tagService.createOrMatch}
@@ -49,5 +61,5 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
     if(validatePublication(await loadPlan(plan.folderName),19).identity!==identity)throw Error('PLAN_ALREADY_PREPARED');
     return {folderName:plan.folderName,slotIso:plan.slotIso,approvalHash:identity};
   }
-  return publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan});
+  return publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim});
 }

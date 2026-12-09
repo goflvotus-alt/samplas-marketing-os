@@ -27,3 +27,22 @@ export async function verifyNewArrivalsSchedule(plan, { configPath, read = readJ
   if (result?.ok !== true || result.attested !== true || result.required !== proposal.mappings.length ||
       result.ready !== result.required || !result.required) throw new Error("new_arrivals_preflight_failed");
 }
+
+
+// Both publishers must claim the same durable episode before either can click or publish.
+export async function claimChromeEpisode(plan, { credential, fetchImpl = fetch } = {}) {
+  if (!credential) {
+    const helper = join(homedir(),"Library","Application Support","SAMPLAS","Runtime","asset-picker","new-arrivals-preflight.mjs");
+    credential = await (await import(pathToFileURL(helper).href)).mosCredential();
+  }
+  if (!credential?.base || !credential.auth) throw Error("new_arrivals_publication_claim_unavailable");
+  const base = new URL(credential.base);
+  if (base.protocol !== "https:" || base.username || base.password) throw Error("new_arrivals_publication_claim_unavailable");
+  const response = await fetchImpl(new URL("/api/new-arrivals/publications",base),{
+    method:"POST", redirect:"error", signal:AbortSignal.timeout(15000),
+    headers:{authorization:"Basic "+Buffer.from(credential.auth).toString("base64"),"content-type":"application/json"},
+    body:JSON.stringify({mode:"claim-chrome",folderName:plan.folderName,slotIso:plan.slot.iso,captionSha256:plan.registration.captionSha256})
+  });
+  const result=await response.json().catch(()=>null);
+  if(!response.ok||result?.ok!==true||result.owner!=="chrome")throw Error("new_arrivals_publication_claim_refused");
+}

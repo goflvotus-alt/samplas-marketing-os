@@ -12,22 +12,26 @@ const archive=process.env.SAMPLAS_TEST_ARCHIVE_MOVER ? await import(pathToFileUR
 const name='NEW-ARRIVALS-20261210', slot='2026-12-10T11:00:00.000Z', moment=Date.parse(slot);
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-async function fixture(t) {
+async function fixture(t,count=19) {
   const root=await mkdtemp(join(tmpdir(),'step4-integration-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const approvals=join(root,'new-arrivals-api','approvals');await mkdir(approvals,{recursive:true});
-  const items=Array.from({length:19},(_,i)=>({id:i?'item'+i:'na-grid-cover',order:i+1,savedAsset:'assets/'+String(i+1).padStart(2,'0')+'.jpg'}));
+  const items=Array.from({length:count},(_,i)=>({id:i?'item'+i:'na-grid-cover',order:i+1,savedAsset:'assets/'+String(i+1).padStart(2,'0')+'.jpg'}));
   const mappings=items.slice(1).map(x=>({slideIndex:x.order,savedAsset:x.savedAsset,productNo:16000+x.order,x:.3,y:.4,reviewRequired:false,evidence:'fixture'}));
   const proposal={schemaVersion:1,folderName:name,brand:'NEW ARRIVALS',preparedBy:'fixture',mappings};
-  const approval={folderName:name,slotIso:slot,attested:true,required:18,ready:18,captionSha256:sha('fixture'),proposalSha256:sha(JSON.stringify(proposal))};
+  const approval={folderName:name,slotIso:slot,attested:true,required:count-1,ready:count-1,captionSha256:sha('fixture'),proposalSha256:sha(JSON.stringify(proposal))};
   const plan={folderName:name,slotIso:slot,caption:'fixture',manifest:{folderName:name,items},mappingProposal:proposal,revisions:items.map(()=>sha('fixture-image')),approval};
   await writeFile(join(approvals,name+'.json'),JSON.stringify(plan));
+  let locked=false;
   let time=moment-10*60000, sequence=200, published=false, pins=0, creates=0, publishes=0, record;
-  let stock=true,duplicate=false,responseLost=false,expiredToken=false;
+  let stock=true,duplicate=false,responseLost=false,expiredToken=false,wrongOrder=false;
   const response=(x,status=200)=>new Response(JSON.stringify(x),{status});
-  const options={workDir:root,version:'v25.0',enabled:()=>true,authorize:req=>req.authorized===true,
+  const options={withJobLock:async operation=>{
+    if(locked)return {ok:false,error:'tag_lock_busy'};
+    locked=true;try{return await operation();}finally{locked=false;}
+  },workDir:root,version:'v25.0',enabled:()=>true,authorize:req=>req.authorized===true,
     now:()=>time,getPageToken:async()=>'fixture',getDropboxToken:async()=>'fixture',readyRoot:'/READY',
-    expected:{igUserId:'100',username:'samplaskr'},checkReadyRevisions:async()=>true,checkFreshApproval:async()=>true,
+    expected:{igUserId:'100',username:'samplaskr'},checkReadyRevisions:async()=>true,checkFreshApproval:async()=>true,validateChromeClaim:async()=>true,
     checkLiveStock:async()=>stock,checkDuplicate:async()=>duplicate?'UNKNOWN':'CLEAR',
     tagService:{get:async()=>record,createOrMatch:async r=>{record=r;pins++;}},
     fetchImpl:async(raw,init)=>{
@@ -36,6 +40,9 @@ async function fixture(t) {
       if(u.hostname==='test.dropboxusercontent.com')return new Response('fixture-image');
       if(expiredToken)return response({error:{code:190}},400);
       if(p.endsWith('/100'))return response({id:'100',username:'samplaskr'});
+      if(p.endsWith('/'+String(sequence))&&published)return response({status_code:'PUBLISHED'});
+      if(p.endsWith('/777'))return response({id:'777',username:'samplaskr',owner:{id:'100'},media_type:'CAROUSEL_ALBUM'});
+      if(p.endsWith('/777/children'))return response({data:(wrongOrder?[...items].reverse():items).map(x=>({id:String(x.order),media_type:'IMAGE'}))});
       if(p.endsWith('/media_publish')){publishes++;published=true;if(responseLost)throw Error('disconnected');return response({id:'777'});}
       if(p.endsWith('/media')&&init.method==='POST'){creates++;return response({id:String(++sequence)});}
       if(p.endsWith('/media'))return response({data:published?[{id:'777',caption:'fixture',timestamp:slot,permalink:'https://www.instagram.com/p/fixture/',media_type:'CAROUSEL_ALBUM',children:{data:items.map(x=>({id:String(x.order)}))}}]:[]});
@@ -49,7 +56,7 @@ async function fixture(t) {
     return result;
   };
   return {root,make,call,req,time:()=>{time=moment;},stock:()=>{stock=false;},dup:()=>{duplicate=true;},lost:()=>{responseLost=true;},token:()=>{expiredToken=true;},
-    counts:()=>({creates,publishes,pins}),getRecord:()=>record};
+    counts:()=>({creates,publishes,pins}),getRecord:()=>record,plan,parent:()=>String(sequence),wrongOrder:()=>{wrongOrder=true;}};
 }
 
 test('authorized Picker relay queues once; prepares before slot; persistent restart publishes and pins once',async t=>{
@@ -124,4 +131,56 @@ test('prepare binds the real READY image bytes and stored targets; changed stock
     mediaId:'777',captionSha256:sha('final'),slotIso:slot,slideCount:19};
   assert.equal((await apiArchiveCandidates({readyNames:[name],existingNames:new Set(),readLocal:async()=>({folderName:name,slotIso:slot,slides:items}),
     readStatus:async()=>candidate}))[0].apiMediaId,'777');
+});
+
+test('2-image carousel has one tag and 20 images cannot be accepted',async t=>{
+  const f=await fixture(t,2), service=f.make();
+  assert.equal((await f.call(service,'POST')).code,202);
+  await service.check(); f.time(); await service.check();
+  assert.deepEqual(f.counts(),{creates:3,publishes:1,pins:1});
+  assert.equal(f.getRecord().mappingProposal.mappings.length,1);
+  const tooMany={...f.plan,manifest:{...f.plan.manifest,items:Array.from({length:20},(_,i)=>({order:i+1}))}};
+  assert.throws(()=>validatePublication(tooMany,19),/INVALID_MANIFEST_OR_MAPPING/);
+});
+
+test('Chrome and API claims are mutually exclusive in both directions and Chrome cannot reclick',async t=>{
+  for(const first of ['chrome','api']){
+    const f=await fixture(t), service=f.make();
+    const chrome={mode:'claim-chrome',folderName:name,slotIso:slot,captionSha256:sha('fixture')};
+    if(first==='chrome'){
+      assert.equal((await f.call(service,'POST',chrome)).code,200);
+      assert.equal((await f.call(f.make(),'POST',chrome)).code,409);
+      assert.equal((await f.call(service,'POST')).code,409);
+    }else{
+      assert.equal((await f.call(service,'POST')).code,202);
+      assert.equal((await f.call(f.make(),'POST',chrome)).code,409);
+    }
+  }
+});
+
+test('Render recovery requires archived provider response tied to exact parent and plan',async t=>{
+  const f=await fixture(t), service=f.make();
+  await f.call(service,'POST');await service.check();f.time();f.lost();await service.check();
+  const directory=join(f.root,'new-arrivals-api','recovery');await mkdir(directory);
+  const path=join(directory,name+'.json'),parentId=f.parent();
+  const evidence={kind:'verified-meta-publish-response',identity:validatePublication(f.plan,19).identity,
+    parentId,traceId:'meta_trace_123',request:{creation_id:'wrong'},response:{id:'777'}};
+  await writeFile(path,JSON.stringify(evidence));
+  await f.make().check();
+  assert.equal(f.counts().pins,0);
+  evidence.request.creation_id=parentId;
+  await writeFile(path,JSON.stringify(evidence));
+  await f.make().check();
+  assert.equal(f.counts().pins,1);
+  assert.equal(f.counts().publishes,1);
+  assert.equal(f.getRecord().apiPublication.childIds.length,19);
+});
+
+test('mismatched actual child order holds the published media ID without registering tags',async t=>{
+  const f=await fixture(t), service=f.make();
+  await f.call(service,'POST');await service.check();f.time();f.wrongOrder();
+  await service.check();await f.make().check();
+  assert.equal(f.counts().publishes,1);
+  assert.equal(f.counts().pins,0);
+  assert.equal((await f.call(service,'GET')).value.state,'MEDIA_PINNED');
 });

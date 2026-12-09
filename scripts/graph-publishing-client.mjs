@@ -3,7 +3,7 @@ export function graphPublishingClient({ version, getToken, fetchImpl = fetch }) 
   if (!/^v\d+\.\d+$/.test(version)) throw new Error('GRAPH_VERSION_REQUIRED');
   let tokenPromise, tokenUntil=0;
   const request = async (method, path, params) => {
-    if (!/^\d+(?:\/(?:media|media_publish))?$/.test(path)) throw new Error('GRAPH_PATH_NOT_ALLOWED');
+    if (!(method==='GET' ? /^\d+(?:\/(?:media|children))?$/.test(path) : /^\d+\/(?:media|media_publish)$/.test(path))) throw new Error('GRAPH_PATH_NOT_ALLOWED');
     const url = new URL(`https://graph.facebook.com/${version}/${path}`);
     if(!tokenPromise||Date.now()>=tokenUntil){
       tokenUntil=Date.now()+60_000;

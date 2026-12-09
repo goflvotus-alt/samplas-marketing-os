@@ -1,4 +1,4 @@
-import { mkdir, link, readFile, readdir, unlink, writeFile, rename } from 'node:fs/promises';
+import { mkdir, link, open, readFile, readdir, unlink, writeFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -14,6 +14,21 @@ export function publicationQueue({ root, loadPlan, validate, now=Date.now }) {
     if (!valid.test(folder)) throw Error('INVALID_EPISODE');
     return join(root,folder+suffix+'.json');
   };
+  async function claim(folder, owner, identity) {
+    const path=file(folder,'.owner'), tmp=path+'.'+randomUUID();
+    await mkdir(root,{recursive:true,mode:0o700});
+    const value={owner,identity};
+    await writeFile(tmp,JSON.stringify(value),{flag:'wx',mode:0o600,flush:true});
+    let created=false;
+    try { await link(tmp,path); created=true; }
+    catch(error) { if(error.code!=='EEXIST')throw error; }
+    finally { await unlink(tmp); }
+    const directory=await open(root,'r');
+    try { await directory.sync(); } finally { await directory.close(); }
+    const existing=await read(path);
+    if(existing?.owner!==owner||existing.identity!==identity||(owner==='chrome'&&!created))throw Error('EPISODE_ALREADY_CLAIMED');
+    return value;
+  }
   const record = folder => read(file(folder,'.request'));
   const status = folder => read(file(folder,'.status'));
   const request = async ({folderName,slotIso,approvalHash,approve,exclusiveApiOwner}) => {
@@ -28,6 +43,7 @@ export function publicationQueue({ root, loadPlan, validate, now=Date.now }) {
     const plan=await loadPlan(folderName);
     if(plan.folderName!==folderName||plan.slotIso!==slotIso||
       !(await validate(plan,approvalHash)))throw Error('PLAN_NOT_APPROVED');
+    await claim(folderName,'api',approvalHash);
     const entry={ folderName,slotIso,approvalHash,planHash:hash(plan) };
     await mkdir(root,{recursive:true,mode:0o700});
     const tmp=path+'.'+randomUUID();
@@ -61,5 +77,11 @@ export function publicationQueue({ root, loadPlan, validate, now=Date.now }) {
     await writeFile(tmp,JSON.stringify(value),{flag:'wx',mode:0o600,flush:true});
     await rename(tmp,path);
   }
-  return {request,listApprovedPlans,report,status,record};
+  return {request,listApprovedPlans,report,status,record,
+    owner:folder=>read(file(folder,'.owner')),
+    claimChrome:async({folderName,slotIso,captionSha256})=>{
+      if(!/^[a-f0-9]{64}$/.test(captionSha256??'')||!(Date.parse(slotIso)>now()))throw Error('INVALID_CHROME_CLAIM');
+      if(await record(folderName))throw Error('EPISODE_ALREADY_CLAIMED');
+      return claim(folderName,'chrome',hash([new Date(slotIso).toISOString(),captionSha256]));
+    }};
 }

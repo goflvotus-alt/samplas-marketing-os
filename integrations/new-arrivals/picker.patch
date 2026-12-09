@@ -22,3 +22,14 @@
 +    <script type="module" src="/picker-publication-review.mjs"></script>
    </body>
  </html>
+--- a/public/new-arrivals.js
++++ b/public/new-arrivals.js
+@@ -662,7 +662,7 @@
+   try { const d = await saveDraft(); setStatus(`${md(d.id)} 회차 임시 저장: ${d.items.length}장${d.refreshError ? ` · 목록 새로고침 실패: ${d.refreshError}` : ''}`, d.refreshError ? 'error' : undefined); } catch (err) { setDirty(true); setStatus(`임시 저장 실패: ${err.message}`, 'error'); }
+ }
+
+-function openReview(i = pv) { if (!sel.length) return; pv = i; $('review').hidden = false; renderReview(); $('reviewClose').focus(); }
++function openReview(i = pv) { if (!sel.length) return; pv = i; $('review').dataset.episode = draftId; $('review').hidden = false; renderReview(); $('reviewClose').focus(); }
+ const firstSlide = () => -1;
+ function closeReview() { $('review').hidden = true; renderTray(); }
+ function step(d) { if (!sel.length) return; const lo = firstSlide(), n = sel.length - lo; pv = lo + ((pv - lo + d + n) % n); renderReview(); }

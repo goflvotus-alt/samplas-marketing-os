@@ -222,6 +222,15 @@ const apiPublication = marketingOsPublication({
     return page.access_token;
   },
   getDropboxToken: () => getDropboxAccessToken({env}),
+  validateChromeClaim: async ({folderName,slotIso,captionSha256}) => {
+    if(!/^NEW-ARRIVALS-\d{8}$/.test(folderName??'')||!Number.isFinite(Date.parse(slotIso)))return false;
+    const att=await productTagPreflightStore.get(folderName);
+    const age=Date.now()-Date.parse(att?.checkedAt);
+    return att?.ok===true && att.slotIso===new Date(slotIso).toISOString() &&
+      att.captionSha256===captionSha256 && age>=0 && age<60*60_000 &&
+      !await productTags.get(folderName);
+  },
+
   ...publicationInputs({dropbox:productTagDropbox,preflightStore:productTagPreflightStore,
     productTags,graph:productTagGraph,expected:SAMPLAS_META,readyRoot:apiReadyRoot})
 });
@@ -788,7 +797,8 @@ const server = isMainModule ? createServer(async (req, res) => {
           if (mode === "preflight") {
             // A claimed API episode cannot acquire a second Chrome-path attestation.
             if (body?.attest === true && /^NEW-ARRIVALS-\d{8}$/.test(body?.proposal?.folderName ?? "") &&
-                await apiPublication.record(body.proposal.folderName)) return json(res, {error:"api_publication_claimed"}, 409);
+                (await apiPublication.record(body.proposal.folderName) ||
+                  (await apiPublication.owner(body.proposal.folderName))?.owner === "api")) return json(res, {error:"api_publication_claimed"}, 409);
             const out = await productTags.preflight({ proposal: body?.proposal, manifest: body?.manifest, attest: body?.attest === true, schedule: body?.schedule });
             return json(res, out, !out.ok && !out.items?.length ? 400 : 200);
           }

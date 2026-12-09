@@ -91,7 +91,8 @@ export async function findPublishedMedia(graph, record, { now = Date.now(), expe
   const found = { mediaId: String(m.id), permalink: m.permalink, timestamp: m.timestamp };
   if (!(Date.parse(m.timestamp) >= slot - SLOT_EARLY_MS)) return { state: "MISMATCH", reason: "published_before_slot", ...found };
   if (slides !== record.slideCount) return { state: "MISMATCH", reason: `slide_count:${slides}!=${record.slideCount}`, ...found };
-  return { state: "PUBLISHED", ...found };
+  return { state: "PUBLISHED", ...found,
+    ...(pinned && record.apiPublication?.mediaId === pinned && NEW_ARRIVALS_RE.test(record.folderName ?? '') ? {childIds:list(m.children?.data).map(child=>String(child.id))} : {}) };
 }
 
 const mappingExclusions = (mapping) => list(mapping?.slides).flatMap((slide) => {
@@ -234,6 +235,10 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       const previous = rec.tags;
       const writeRuns = previous?.writeRuns || 0;
       let plan = await buildTagPlan({ graph, mapping, manifest, mediaId: rec.publish.mediaId, getCafe24Product, expected });
+      if (rec.apiPublication?.childIds && JSON.stringify(plan.slides.map(slide=>String(slide.mediaId))) !==
+          JSON.stringify(rec.apiPublication.childIds)) {
+        return { record:rec, step:"new_arrivals_published_child_order_changed" };
+      }
       if (scopedAttestation) {
         const tags = summarize(plan).tags;
         if (tags.length !== scopedAttestation.targets.length || !scopedAttestation.targets.every((target) =>
