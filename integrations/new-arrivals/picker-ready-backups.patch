@@ -1,0 +1,18 @@
+--- a/server.js
++++ b/server.js
+@@ -1336,6 +1336,15 @@
+     await Promise.all(cleanupAfter.map((p) => fs.unlink(p).catch(() => {})));
+ 
+     const outcome = buildPostSaveOutcome({ folder, target, files, structureOk, stillHidden });
++    // A verified save leaves its previous version outside the READY lane, so the launcher's
++    // unfinished-transaction guard keeps meaning "interrupted save". Never deleted; on any
++    // failure the backup simply stays in READY and the guard blocks as before.
++    if (backupPath && outcome.status === 200) {
++      const kept = path.join(path.dirname(SAVE_ROOT), 'READY_BACKUPS', path.basename(backupPath));
++      await fs.mkdir(path.dirname(kept), { recursive: true })
++        .then(() => fs.rename(backupPath, kept))
++        .catch((error) => console.error(`[WARN] "${folder}" previous version stays in READY:`, error.message));
++    }
+     if (outcome.status !== 200) {
+       console.error(`[ERROR] "${folder}" save did not meet the success contract:`, outcome.body.error);
+     }
