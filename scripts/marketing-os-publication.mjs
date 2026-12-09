@@ -30,8 +30,13 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
     return identity===proof && await checkFreshApproval(plan);
   };
   const sourceCurrent=async plan=>await checkReadyRevisions(plan) && await checkLiveStock(plan);
-  const approveCurrent=async plan=>await validate(plan,validatePublication(plan,MAX_SLIDES).identity) &&
-    (await checkDuplicate(plan))==='CLEAR';
+  // Read under the job lock on every tick: a scheduler that loaded a plan before it was superseded stops here.
+  const storedIdentity=folder=>loadPlan(folder).then(p=>validatePublication(p,MAX_SLIDES).identity).catch(()=>null);
+  const approveCurrent=async plan=>{
+    const {identity}=validatePublication(plan,MAX_SLIDES);
+    return await storedIdentity(plan.folderName)===identity && await validate(plan,identity) &&
+      (await checkDuplicate(plan))==='CLEAR';
+  };
   const tick=apiPublisher({
     stateRoot:join(root,'jobs'), graph,expected, now,maxSlides:MAX_SLIDES,withJobLock,
     recoverPublishedId: async (parentId, record, identity) => {
@@ -83,15 +88,28 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
       const status = await read(join(root,'queue',folder+'.status.json'));
       if (COMMITTED.has(job?.state) || job?.mediaId || status?.state==='REGISTERED' || owner?.owner==='chrome' ||
           await tagService.get(folder)) throw Error('APPROVAL_LOCKED');
+      const files = [...['.request','.status','.owner'].map(s=>[join(root,'queue',folder+s+'.json'),'queue'+s+'.json']),
+        [join(jobDir,'job.json'),'job.json'], [join(root,'approvals',folder+'.json'),'approval.json']];
+      const present = [];
+      for (const [from,name] of files) if (await readFile(from).then(()=>true,error=>error.code==='ENOENT'?false:Promise.reject(error))) present.push([from,name]);
+      if (!present.length) return {ok:true,moved:0};
       const aside = join(root,'superseded',folder+'-'+new Date(now()).toISOString().replace(/[:.]/g,''));
       await mkdir(aside,{recursive:true,mode:0o700});
-      const move = async (from,name) => rename(from,join(aside,name)).catch(error=>{if(error.code!=='ENOENT')throw error;});
-      for (const suffix of ['.request','.status','.owner']) await move(join(root,'queue',folder+suffix+'.json'),'queue'+suffix+'.json');
-      await move(join(jobDir,'job.json'),'job.json');
-      await move(join(root,'approvals',folder+'.json'),'approval.json');
-      return {ok:true};
+      for (const [from,name] of present) await rename(from,join(aside,name));
+      return {ok:true,moved:present.length};
     });
     if (result?.ok !== true) throw Error('APPROVAL_LOCKED');
   }
-  return publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim});
+  const service = publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim});
+  // Tag pre-check gate for /api/instagram-product-tags/run (mode preflight). An attestation for an episode the API
+  // already holds is accepted only as an explicit Picker re-approval: the earlier approval and queue entry are
+  // moved aside first (refused once publishing may have started). Anything else keeps api_publication_claimed.
+  async function preflightGate(body) {
+    const folder = body?.proposal?.folderName ?? '';
+    if (body?.attest !== true || !episode.test(folder)) return null;
+    if (!await service.record(folder) && (await service.owner(folder))?.owner !== 'api') return null;
+    if (body.reapprove !== true) return 'api_publication_claimed';
+    try { await supersede(folder); return null; } catch { return 'api_publication_locked'; }
+  }
+  return {...service, preflightGate};
 }

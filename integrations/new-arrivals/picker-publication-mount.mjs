@@ -53,7 +53,7 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         proposal.mappings=proposal.mappings.filter(item=>!item.noTag);
         const caption=input.caption.normalize('NFC').replace(/\r\n/g,'\n').trim();
         const preflight=await call('/api/instagram-product-tags/run','POST',{
-          mode:'preflight',attest:true,proposal,manifest,schedule:{slotIso:metadata.slotIso,
+          mode:'preflight',attest:true,reapprove:true,proposal,manifest,schedule:{slotIso:metadata.slotIso,
             captionSha256:createHash('sha256').update(caption).digest('hex')}
         },180000);
         if(preflight.status!==200||preflight.body.attested!==true||preflight.body.ready!==proposal.mappings.length)return {status:409,body:{error:'preflight_failed'}};

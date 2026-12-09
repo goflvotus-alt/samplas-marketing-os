@@ -232,3 +232,27 @@ test('Chrome-owned episode cannot be superseded by an API prepare',async t=>{
   f.options.prepare=async()=>({...f.plan,caption:'api takeover',approval:{...f.plan.approval,captionSha256:sha('api takeover')}});
   assert.equal((await f.call(f.make(),'POST',{mode:'prepare',folderName:name,slotIso:slot})).code,409);
 });
+
+test('a scheduler that loaded the plan before it was superseded cannot prepare or publish it',async t=>{
+  const f=await fixture(t,20);
+  let hold=null;
+  const lock=f.options.withJobLock;
+  let held;
+  f.options.withJobLock=async operation=>{ if(hold){const wait=hold;hold=null;held();await wait;} return lock(operation); };
+  assert.equal((await f.call(f.make(),'POST')).code,202);
+  let release;hold=new Promise(r=>{release=r;});
+  const waiting=new Promise(r=>{held=r;});
+  const scheduler=f.make(), stale=scheduler.check();   // lists the old plan, then waits for the job lock
+  await waiting;
+  const mappingProposal={...f.plan.mappingProposal,mappings:f.plan.mappingProposal.mappings.map((m,i,all)=>i===all.length-1?{...m,productNo:99001}:m)};
+  f.options.prepare=async()=>({...f.plan,mappingProposal,approval:{...f.plan.approval,proposalSha256:sha(JSON.stringify(mappingProposal))}});
+  const operator=f.make();
+  const prepared=await f.call(operator,'POST',{mode:'prepare',folderName:name,slotIso:slot});
+  assert.equal(prepared.code,200);
+  assert.equal((await f.call(operator,'POST',{...f.req,approvalHash:prepared.value.approvalHash})).code,202);
+  release(); await stale;
+  assert.deepEqual(f.counts(),{creates:0,publishes:0,pins:0});
+  await operator.check(); f.time(); await operator.check();
+  assert.deepEqual(f.counts(),{creates:21,publishes:1,pins:1});
+  assert.equal(f.getRecord().mappingProposal.mappings.at(-1).productNo,99001);
+});

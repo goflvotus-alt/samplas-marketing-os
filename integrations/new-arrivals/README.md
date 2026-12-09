@@ -26,7 +26,9 @@
 
 ## READY 변경과 재승인 (2026-12-10)
 
-- 상품 교체나 순서 변경 후 READY를 다시 저장하면, 다음 승인 시 Picker가 현재 READY로 태그 제안을 새로 만들고 Render 사전 검사를 다시 받는다. 이전 승인과 내용이 다르면 Render가 이전 승인, 대기열 항목, 미게시 컨테이너 작업 원장을 WORK_DIR/new-arrivals-api/superseded/<folder>-<시각>/으로 옮기고(삭제 없음) 새 승인만 대기열에 넣는다.
-- 게시가 시작됐을 수 있는 상태(PUBLISHING, MEDIA_PINNED, REGISTERED, PUBLISH_OUTCOME_UNKNOWN, media ID 보유, 태그 원장 존재)와 Chrome이 소유한 회차는 교체를 거부한다. 같은 회차 게시 작업 잠금을 잡은 상태에서만 교체한다.
+- 상품 교체나 순서 변경 후 READY를 다시 저장하면, 다음 승인 시 Picker가 현재 READY로 태그 제안을 새로 만들고 Render 사전 검사(`mode:preflight`, `reapprove:true`)를 다시 받는다. API가 이미 보유한 회차라면 Render의 `preflightGate`가 사전 검사 증명을 새로 쓰기 전에 이전 승인, 대기열 항목, 미게시 컨테이너 작업 원장을 WORK_DIR/new-arrivals-api/superseded/<folder>-<시각>/으로 옮긴다(삭제 없음). 이어서 새 승인만 대기열에 넣는다. `reapprove` 없는 사전 검사(Chrome 경로)는 기존처럼 `api_publication_claimed`로 거부한다.
+- 교체 직후 사전 검사가 실패하면 회차는 대기열에 없는 상태로 남는다(게시 없음). Picker에서 다시 승인하면 된다.
+- 스케줄러가 교체 전에 읽은 이전 계획은 작업 잠금 안에서 저장된 승인과 계획 identity를 다시 대조하므로 컨테이너 생성과 게시 모두 거부된다.
+- 게시가 시작됐을 수 있는 상태(PUBLISHING, MEDIA_PINNED, REGISTERED, PUBLISH_OUTCOME_UNKNOWN, media ID 보유, 태그 원장 존재)와 Chrome이 소유한 회차는 교체를 거부한다. 같은 회차 게시 작업 잠금을 잡은 상태에서만 교체하며, 거부 시 사전 검사는 `api_publication_locked`로 끝나고 기존 승인과 사전 검사 증명은 그대로 남는다.
 - 승인 후 READY가 바뀌었는데 재승인하지 않으면 기존처럼 게시 직전 검사에서 SOURCE_OR_APPROVAL_CHANGED로 멈춘다.
 - Picker의 READY 덮어쓰기 저장은 성공 계약을 통과한 경우에만 이전 버전을 ASSETS PICKER/READY_BACKUPS로 옮긴다(picker-ready-backups.patch). 실패하거나 중단된 저장의 백업은 READY에 남아 런처 안전장치가 그대로 차단한다.

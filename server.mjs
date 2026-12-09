@@ -795,10 +795,9 @@ const server = isMainModule ? createServer(async (req, res) => {
           const body = await readJsonBody(req);
           const { mode, planIdentity, writeRuns, targets, approvalId } = body ?? {};
           if (mode === "preflight") {
-            // A claimed API episode cannot acquire a second Chrome-path attestation.
-            if (body?.attest === true && /^NEW-ARRIVALS-\d{8}$/.test(body?.proposal?.folderName ?? "") &&
-                (await apiPublication.record(body.proposal.folderName) ||
-                  (await apiPublication.owner(body.proposal.folderName))?.owner === "api")) return json(res, {error:"api_publication_claimed"}, 409);
+            // A claimed API episode cannot acquire a second Chrome-path attestation; a Picker re-approval supersedes it.
+            const blocked = await apiPublication.preflightGate(body);
+            if (blocked) return json(res, {error:blocked}, 409);
             const out = await productTags.preflight({ proposal: body?.proposal, manifest: body?.manifest, attest: body?.attest === true, schedule: body?.schedule });
             return json(res, out, !out.ok && !out.items?.length ? 400 : 200);
           }
