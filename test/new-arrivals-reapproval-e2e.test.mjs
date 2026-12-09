@@ -54,7 +54,7 @@ async function world(t) {
   const response = (x, status = 200) => new Response(JSON.stringify(x), { status });
   const api = marketingOsPublication({ workDir, version: 'v25.0', enabled: () => true, authorize: req => req.authorized === true,
     now: () => time, getPageToken: async () => 'page', getDropboxToken: async () => 'dbx', readyRoot: '/READY',
-    expected: { igUserId: '100', username: 'samplaskr' }, ...inputs, validateChromeClaim: async () => true,
+    expected: { igUserId: '100', username: 'samplaskr' }, ...inputs, validateChromeClaim: async () => true, readAttestation: folder => preflightStore.get(folder),
     tagService: { get: async () => record, createOrMatch: async r => { record = r; } },
     fetchImpl: async (raw, init) => {
       const u = new URL(raw), p = u.pathname;
@@ -147,6 +147,11 @@ test('Picker re-save after approval: re-approval supersedes the queued plan and 
   assert.equal(w.counts().publishes, 1);
   assert.equal(w.counts().creates, 42);
   assert.deepEqual(w.record().mappingProposal.mappings.map(m => m.productNo), changed);
+  const detail = await (await w.render('https://mos.invalid/api/new-arrivals/publications?folder=' + folder + '&detail=1', { method: 'GET' })).json();
+  assert.equal(detail.detail.request.slotIso, new Date(slot).toISOString());
+  assert.deepEqual([detail.detail.approval.slides, detail.detail.approval.tags, detail.detail.attestation.targets], [20, 19, 19]);
+  assert.deepEqual([detail.detail.job.children, detail.detail.job.parent, detail.detail.job.published], [20, true, true]);
+  assert.equal(JSON.stringify(detail).includes('dropbox'), false);
   // Published: a further re-save cannot replace the approval, and nothing publishes again.
   await w.save(products);
   assert.equal(await (w.button())(), '게시 요청 미확인 · 상태 조회 필요');

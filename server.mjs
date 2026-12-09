@@ -222,6 +222,7 @@ const apiPublication = marketingOsPublication({
     return page.access_token;
   },
   getDropboxToken: () => getDropboxAccessToken({env}),
+  readAttestation: folderName => productTagPreflightStore.get(folderName),
   validateChromeClaim: async ({folderName,slotIso,captionSha256}) => {
     if(!/^NEW-ARRIVALS-\d{8}$/.test(folderName??'')||!Number.isFinite(Date.parse(slotIso)))return false;
     const att=await productTagPreflightStore.get(folderName);

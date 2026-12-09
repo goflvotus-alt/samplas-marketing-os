@@ -16,7 +16,7 @@ const COMMITTED = new Set(['PUBLISHING','MEDIA_PINNED','REGISTERED','PUBLISH_OUT
 // providers are private server adapters. The request endpoint accepts no plan or token.
 export function marketingOsPublication({ workDir, version, enabled, authorize, getPageToken, getDropboxToken,
   readyRoot, checkReadyRevisions, checkFreshApproval, checkLiveStock, checkDuplicate,
-  tagService, expected, prepare, withJobLock, validateChromeClaim, fetchImpl = fetch, now = Date.now }) {
+  tagService, expected, prepare, withJobLock, validateChromeClaim, readAttestation, fetchImpl = fetch, now = Date.now }) {
   const root = join(workDir,'new-arrivals-api');
   const loadPlan = async folder => {
     if(!episode.test(folder)) throw Error('INVALID_EPISODE');
@@ -100,7 +100,26 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
     });
     if (result?.ok !== true) throw Error('APPROVAL_LOCKED');
   }
-  const service = publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim});
+  // Progress for one episode from the stored ledgers, read only: request, approval plan, tag pre-check attestation,
+  // publish job and tag record. Counts and states only.
+  async function detail(folder) {
+    if (!episode.test(folder)) return null;
+    const read = path => readFile(path,'utf8').then(JSON.parse).catch(error=>error.code==='ENOENT'?null:Promise.reject(error));
+    const [request, plan, job, att, record] = await Promise.all([read(join(root,'queue',folder+'.request.json')),
+      read(join(root,'approvals',folder+'.json')), read(join(root,'jobs',folder,'job.json')),
+      readAttestation ? readAttestation(folder) : null, tagService.get(folder)]);
+    const slides = plan?.manifest?.items?.length ?? null;
+    return {
+      request: request ? { slotIso: request.slotIso } : null,
+      approval: plan ? { slotIso: plan.slotIso, slides, tags: plan.mappingProposal?.mappings?.length ?? null } : null,
+      attestation: att ? { ok: att.ok === true, checkedAt: att.checkedAt ?? null, slotIso: att.slotIso ?? null, targets: att.targets?.length ?? 0 } : null,
+      job: job ? { state: job.state, children: job.children?.length ?? 0, slides, parent: Boolean(job.parent), published: Boolean(job.mediaId) } : null,
+      tags: record ? { state: record.tags?.state ?? null, outcome: record.tags?.outcome ?? null, planned: record.tags?.counts?.planned ?? null,
+        verified: record.tags?.counts?.verified ?? null, excluded: record.tags?.counts?.excluded ?? null, publish: record.publish?.state ?? null } : null,
+      checkedAt: new Date(now()).toISOString()
+    };
+  }
+  const service = publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim,detail});
   // Tag pre-check gate for /api/instagram-product-tags/run (mode preflight). An attestation for an episode the API
   // already holds is accepted only as an explicit Picker re-approval: the earlier approval and queue entry are
   // moved aside first (refused once publishing may have started). Anything else keeps api_publication_claimed.

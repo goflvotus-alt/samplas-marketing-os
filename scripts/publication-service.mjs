@@ -1,7 +1,7 @@
 import { publicationQueue } from './publication-queue.mjs';
 import { apiPublisherScheduler } from './api-publisher-scheduler.mjs';
 
-export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan, validateChromeClaim }) {
+export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan, validateChromeClaim, detail }) {
   if(typeof authorize!=='function'||typeof enabled!=='function')throw Error('GATES_REQUIRED');
   const queue=publicationQueue({root,loadPlan,validate,now});
   const check=apiPublisherScheduler({...queue,tick,enabled});
@@ -14,7 +14,10 @@ export function publicationService({ root, loadPlan, validate, tick, authorize, 
         const folder=url.searchParams.get('folder');
         const status=await queue.status(folder);
         const exists=status||await queue.record(folder);
-        reply(exists?200:404,status??{state:exists?'QUEUED':'NOT_REQUESTED'});
+        const body=status??{state:exists?'QUEUED':'NOT_REQUESTED'};
+        // Read-only progress facts for the Picker (counts and states only; no tokens, links or captions).
+        if(url.searchParams.get('detail')==='1'&&typeof detail==='function')body.detail=await detail(folder).catch(()=>null);
+        reply(exists?200:404,body);
       } catch { reply(400,{error:'invalid_episode'}); }
       return true;
     }
