@@ -463,7 +463,8 @@ function conImpact(ecountProducts, cafe24Products) {
 export async function buildCafe24EcountProductMatchingDiagnostic(options = {}) {
   const [dashboard, brandSources, ecountRaw] = await Promise.all([
     fullCafe24ProductCatalogSource(options),
-    loadBrandSources(),
+    // A snapshot run passes the brand files it read, so the result does not depend on this checkout's work/.
+    options.brandSourcesOverride ? Promise.resolve(options.brandSourcesOverride) : loadBrandSources(),
     Array.isArray(options.ecountProductsOverride)
       ? Promise.resolve({ products: options.ecountProductsOverride })
       : readJson(join(workDir, "ecount-inventory", "latest.json"))

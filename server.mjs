@@ -1710,6 +1710,18 @@ const server = isMainModule ? createServer(async (req, res) => {
         return json(res, { error: { message: safeErrorMessage(error), code: error.code ?? null, error_subcode: error.body?.error?.error_subcode ?? null, type: error.type ?? null } }, error.status >= 400 && error.status < 600 ? error.status : 502);
       }
     }
+    if (url.pathname === "/api/meta/new-collection/filter") {
+      // The only Meta write this route can make: the filter of NEW COLLECTION set 648461198260362, bound to a reviewed
+      // approval SHA (scripts/new-collection-meta-write.mjs). Internal Basic only, off unless NEW_COLLECTION_META_WRITES=on.
+      if (req.method !== "POST" || !env.CAFE24_PROXY_BASIC_AUTH || !isAuthorizedInternalRequest(req)) return json(res, { ok: false, error: "forbidden" }, 403);
+      if (env.NEW_COLLECTION_META_WRITES !== "on") return json(res, { ok: false, error: "NEW_COLLECTION_META_WRITES is off" }, 409);
+      if (metaGraphProxyMode()) return json(res, { ok: false, error: "this server is itself in META_GRAPH_PROXY mode" }, 409);
+      let body;
+      try { body = await readJsonBody(req); } catch { return json(res, { ok: false, error: "invalid JSON" }, 400); }
+      const { applyNewCollectionFilter } = await import("./scripts/new-collection-meta-write.mjs");
+      const result = await applyNewCollectionFilter(body, newCollectionWriteDeps());
+      return json(res, result, result.httpStatus);
+    }
     if (url.pathname === "/api/meta/permissions-check") {
       // Read-only: granted scopes, Page link, IG account, tag eligibility, catalog, publishing quota. Never posts.
       // Its own gate, even when API_READ_AUTH=off: a real loopback request, an operator session, or the configured
@@ -8725,7 +8737,9 @@ function metaGraphReadRules() {
     { path: catalog, fields: "id,business,product_count" },
     { path: `${catalog}/products`, fields: "id,retailer_id,retailer_product_group_id,name,availability,url", params: [...page, "filter"] },
     // NEW COLLECTION diagnosis (2026-12-07): that one product set's filter only, read-only.
-    { path: "648461198260362", fields: "filter" }
+    { path: "648461198260362", fields: "filter" },
+    // NEW COLLECTION preview and verification: that set's members (option IDs and their product), read-only.
+    { path: "648461198260362/products", fields: "id,retailer_product_group_id,availability,url", params: page }
   ];
 }
 
@@ -9862,6 +9876,42 @@ async function metaPermissionsCheck(get = graphGet, expected = SAMPLAS_META, che
   };
 }
 
+// NEW COLLECTION filter write: one form POST to the set with the stored token (never logged or returned).
+async function graphPostNewCollectionFilter(filter) {
+  const accessToken = await resolveMetaAccessToken();
+  if (!accessToken) throw new Error("Meta token unavailable");
+  const response = await fetch(`https://graph.facebook.com/${graphVersion}/648461198260362`, {
+    method: "POST", headers: { Authorization: `Bearer ${accessToken}` }, body: new URLSearchParams({ filter }), redirect: "error", signal: AbortSignal.timeout(60000)
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body || body.error) throw new Error(`Meta filter update failed: HTTP ${response.status}, Graph code ${body?.error?.code ?? "-"}`);
+  return body;
+}
+
+function newCollectionWriteDeps() {
+  const set = "648461198260362";
+  return {
+    meta: {
+      async readSet() {
+        const { filter } = await graphGet(set, { fields: "filter" });
+        const rows = await graphGetAllPages(`${set}/products`, { fields: "id", limit: "500" }, { maxPages: 100, requireComplete: true });
+        const ids = new Set(rows.map((row) => row.id));
+        if (typeof filter !== "string" || ids.size !== rows.length || rows.some((row) => typeof row.id !== "string")) throw new Error("Invalid NEW COLLECTION set read");
+        return { filter, ids };
+      },
+      postFilter: graphPostNewCollectionFilter
+    },
+    productMaster: async () => JSON.parse(await readFile(join(workDir, PRODUCT_MASTER_FILE), "utf8")),
+    async saveBackup(record) {
+      const dir = join(workDir, "new-collection-backups");
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const name = `${Date.now()}-${record.sha256.slice(0, 16)}.json`;
+      await writeFile(join(dir, name), JSON.stringify(record), { mode: 0o600, flag: "wx" });
+      return name;
+    }
+  };
+}
+
 // One GET with a token other than the stored one (the Page token check). No health record, no logging of the token.
 async function graphGetWithToken(path, params, token) {
   const url = new URL(`https://graph.facebook.com/${graphVersion}/${path}`);
@@ -10536,9 +10586,11 @@ const runEcountRunner = async (options) => {
   return (await import("./scripts/run-ecount-product-sync-and-publish.mjs")).runEcountProductSyncFromEnv(options);
 };
 
+// Unattended 04:00 run: products, stock and upload as before; new brands are detected and stay PENDING
+// until a person reviews their sourcing type and policy (no unattended approval).
 const ecountAutoSync = createProductionEcountAutoSync({
   workDir,
-  runPublish: () => runEcountRunner({ log: (line) => console.log(`[ECOUNT_AUTO_SYNC] ${line}`) }),
+  runPublish: () => runEcountRunner({ autoApprove: false, log: (line) => console.log(`[ECOUNT_AUTO_SYNC] ${line}`) }),
   refreshSourcing: () => refreshBrandSourcingMaster(workDir)
 });
 
