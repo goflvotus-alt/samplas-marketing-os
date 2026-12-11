@@ -178,7 +178,7 @@ test("baseline: 90 whole KST days before the issue day; reproduces 1 buyer, 9 no
 test("snapshots: the same point and calc version re-collected adds nothing; a later change is a new revision; history stays", t => {
   const f = fixture(t);
   registerCampaign(f.db, GARAGE);
-  const base = { campaignId: GARAGE.campaignId, point: "D+7", calcVersion: "v1", asOf: "2026-12-18T06:25:23Z", source: "cafe24 member orders", completeness: "COMPLETE" };
+  const base = { campaignId: GARAGE.campaignId, point: "D+7", calcVersion: "v1", asOf: "2026-12-18T06:25:23Z", source: "cafe24 member orders", readCompleteness: "COMPLETE", completeness: "COMPLETE" };
   assert.deepEqual(saveSnapshot(f.db, { ...base, payload: { buyers: 1, paidAmount: 50000 } }), { saved: true, revision: 1 });
   assert.deepEqual(saveSnapshot(f.db, { ...base, payload: { buyers: 1, paidAmount: 50000 } }), { saved: false, revision: 1 });
   assert.deepEqual(saveSnapshot(f.db, { ...base, payload: { buyers: 0, paidAmount: 0 }, unverified: ["order 20261215-0000001 canceled after the first read"] }), { saved: true, revision: 2 });
@@ -217,7 +217,7 @@ test("store: a backup keeps campaigns, audience classifications and every snapsh
   const f = fixture(t);
   registerCampaign(f.db, GARAGE);
   garageImport(f);
-  const base = { campaignId: GARAGE.campaignId, point: "D+0", calcVersion: "v1", asOf: ISSUED_AT, source: "fixture", completeness: "COMPLETE" };
+  const base = { campaignId: GARAGE.campaignId, point: "D+0", calcVersion: "v1", asOf: ISSUED_AT, source: "fixture", readCompleteness: "COMPLETE", completeness: "COMPLETE" };
   saveSnapshot(f.db, { ...base, payload: { buyers: 0 } });
   saveSnapshot(f.db, { ...base, payload: { buyers: 1 } });
   const copy = backupAnalyticsStore(f.db, join(f.dir, "backup", "promotion-analytics-20261211.sqlite"));
@@ -253,7 +253,7 @@ test("integrity: a customer issue is never attributed to two campaigns; a TEST i
   const testRow = campaignAudience(f.db, GARAGE.campaignId).find(x => x.issueNo === TEST_ISSUE);
   assert.deepEqual([testRow.classification, testRow.testIssue, testRow.actionId, testRow.exclusionReason], ["TEST", true, null, "test issue before the campaign (goflvotus)"]);
   const { asOf, ...counts } = audienceSummary(f.db, GARAGE.campaignId);
-  assert.deepEqual(counts, { campaignId: GARAGE.campaignId, issuedCouponCount: 10, uniqueCustomerCount: 10, testIssueCount: 1, excludedIssueCount: 0 });
+  assert.deepEqual(counts, { campaignId: GARAGE.campaignId, audienceStatus: "IMPORTED", issuedCouponCount: 10, uniqueCustomerCount: 10, testIssueCount: 1, excludedIssueCount: 0 });
   assert.equal(audienceSummary(f.db, "second-campaign").issuedCouponCount, 0);
 });
 
@@ -261,7 +261,7 @@ test("privacy: snapshots refuse member IDs as keys or values; the default summar
   const f = fixture(t);
   registerCampaign(f.db, GARAGE);
   garageImport(f);
-  const base = { campaignId: GARAGE.campaignId, point: "D+7", calcVersion: "v1", asOf: "2026-12-18T06:25:23Z", source: "fixture", completeness: "COMPLETE" };
+  const base = { campaignId: GARAGE.campaignId, point: "D+7", calcVersion: "v1", asOf: "2026-12-18T06:25:23Z", source: "fixture", readCompleteness: "COMPLETE", completeness: "COMPLETE" };
   assert.throws(() => saveSnapshot(f.db, { ...base, payload: { buyers: [{ memberId: "x" }] } }), /must not carry member IDs/);
   assert.throws(() => saveSnapshot(f.db, { ...base, payload: { buyerList: ["cust02"] } }), /must not carry member IDs/);
   assert.equal(saveSnapshot(f.db, { ...base, payload: { buyers: 1, paidAmount: 50000 } }).saved, true);
@@ -336,7 +336,10 @@ test("attribution: another campaign's verified action may claim a ledger-only is
   assert.deepEqual(now.map(x => [x.issuedCouponCount, x.excludedIssueCount, x.testIssueCount]), [[10, 0, 1], [1, 0, 0]]);
   // As of before the claim: the first campaign's exclusion is reproduced and the second campaign has nothing.
   const before = [audienceSummary(f.db, GARAGE.campaignId, { asOf: "2026-12-15T00:00:00Z" }), audienceSummary(f.db, "second-campaign", { asOf: "2026-12-15T00:00:00Z" })];
-  assert.deepEqual(before.map(x => [x.issuedCouponCount, x.excludedIssueCount, x.testIssueCount]), [[10, 1, 1], [0, 0, 0]]);
+  // The second campaign had no audience import yet: no data, not zero.
+  assert.deepEqual(before.map(x => [x.audienceStatus, x.issuedCouponCount, x.excludedIssueCount, x.testIssueCount]), [["IMPORTED", 10, 1, 1], ["NOT_IMPORTED", null, null, null]]);
+  // Before the first campaign's own import: no data either.
+  assert.equal(audienceSummary(f.db, GARAGE.campaignId, { asOf: "2026-12-11T00:00:00Z" }).audienceStatus, "NOT_IMPORTED");
   // The issue is a customer of exactly one campaign; CUSTOMER rows never move.
   const all = [...campaignAudience(f.db, GARAGE.campaignId), ...campaignAudience(f.db, "second-campaign")];
   assert.equal(all.filter(x => x.issueNo === "7000000000000000009").length, 1);

@@ -95,3 +95,71 @@ seen later) is stored as the next revision; earlier revisions stay readable thro
 `garage-receipt-final`, coupon `6086973523300001311`, action `31a160a2-d716-4795-a6a9-60e2ff223939`, type
 CRM_CONVERSION, primary KPI online purchase conversion of the audience. The test issue `6086973556601830181` is excluded
 by issue number. Registration in production needs a separate approval.
+
+## Snapshot states (STEP 2-C)
+
+Each snapshot stores `readCompleteness` (COMPLETE, PARTIAL, UNAVAILABLE: how much of the source was read) and
+`completeness` (COMPLETE, PARTIAL, UNVERIFIED, INCONSISTENT, UNAVAILABLE: the state of the computed figures) with the
+UNVERIFIED reasons. `completeness` is never COMPLETE over a read that is not COMPLETE, and UNVERIFIED or INCONSISTENT
+results are stored as such. A `BASELINE` payload holds only `BASELINE_FIELDS` (aggregates, no member IDs).
+
+`audienceSummary` before a campaign's first audience import (or with none) returns `audienceStatus: NOT_IMPORTED` and
+null counts, never 0.
+
+## Operator commands
+
+`scripts/promotion-analytics-ops.mjs`, run by hand on the service host (Render shell). `server.mjs` imports neither
+module, so a deploy or restart creates nothing. Cafe24 is read only through the server's own GET gateways
+(`/api/coupon-director`, `/api/member-director`, at `MCP_UPSTREAM_BASE_URL` or `http://127.0.0.1:$PORT`) with the
+existing `COUPON_READ_BASIC_AUTH` and `MEMBER_READ_BASIC_AUTH`; there is no second Cafe24 token user. The COUPON
+DIRECTOR write store is opened read-only (SQLite may add its usual `-wal`/`-shm` side files; the database file is not
+changed). Output carries counts and states only, never member IDs.
+
+| Command | Writes | Does |
+|---|---|---|
+| `preflight` | no | WORK_DIR, persistent disk (`--persistent-root`, default `/var/data`), free space, permissions, store and coupon store presence, SQLite and schema version (read from the file header), path collision, backup room. Creates no file. |
+| `preview --input <file>` | no | Reads the coupon, every issue page and the coupon again, the approved action, and every customer's orders; prints counts, baseline, blockers and the plan hash. |
+| `initialize --execute` | yes | Creates the empty store after a clean preflight. Refuses an existing store. |
+| `register --input <file> --plan-hash <hash> --execute` | yes | Rebuilds the plan live; refuses a different hash or any blocker; then registers the campaign, imports the audience and saves the BASELINE snapshot in one transaction. |
+| `verify --input <file>` | no | Compares the stored campaign, audience counts and latest BASELINE revision with a live plan. |
+| `backup --execute` | yes | `VACUUM INTO` copy under `promotion-analytics/backups/`, after preflight. |
+
+Campaign input: `docs/promotion-campaigns/<campaignId>.json` (campaign document, coupon, approved action, test issue
+numbers with reasons, expected counts). It holds no member IDs; customers come only from the action's VERIFIED items.
+The coupon terms snapshot is taken from the live coupon, which must equal the terms the issue was approved with.
+
+Plan blockers (registration refused): issue pages not read to the end; issued_count or terms changed during the read
+(the read is then incomplete and refused); rows not equal to issued_count; duplicate issue numbers; an action of another
+campaign; action items that are not verified or do not match the ledger member; live terms different from the approved
+terms; an excluded issue number that is not a test issue; missing issue or expiry times; customer issues on different
+days; a baseline period different from the campaign's; incomplete or inconsistent order reads; any figure different from
+`expect`. Expected figures are checks only: a difference holds the registration and is never adjusted.
+
+Read limits: issue ledger 100 rows per page up to offset 8000 (8,100 rows; a full last page = incomplete). Orders per
+member in 89-day windows, 100 per page, 10 pages per window (1,000 orders; more = that member incomplete). This analysis
+read is separate from the COUPON DIRECTOR issue safety check, whose 299-row ledger limit is unchanged.
+
+Minimum free space: 100 MiB (10% of the 1 GB disk). One campaign is about 20 audience rows and ~100 snapshot revisions
+(under 1 MB), so a year of monthly campaigns stays under 5 MB, plus a backup copy; the margin keeps the token store,
+coupon write store and caches clear of a full disk.
+
+Recovery: REGISTER is one transaction, so a failure leaves no campaign, audience rows or snapshot. Run PREVIEW again and
+REGISTER with the new hash. Re-running a registered plan adds nothing (same campaign document, unchanged audience rows,
+same snapshot content). A later change in orders appears as a VERIFY difference; the stored BASELINE is not overwritten.
+
+Order for the first campaign (each write step needs its own approval):
+1. `preflight` and record free space and paths.
+2. `preview --input docs/promotion-campaigns/garage-receipt-final.json`: check counts 11 / 10 / 10 / 1, baseline
+   1 / 9 / 2 / 327,000 and no blockers.
+3. `initialize --execute`.
+4. `register --input … --plan-hash <hash from step 2> --execute` (PREVIEW again if anything changed).
+5. `verify --input …`, then `backup --execute`.
+
+Path safety: `preflight` compares real paths (symbolic links resolved) of WORK_DIR and the persistent disk, refuses a
+symbolic link at the analytics folder, its `backups` folder or the store file, and refuses a store path inside the
+coupon write store's folder.
+
+Backups: `backup --execute` copies only the analytics store; an existing backup file is never overwritten and a failed
+copy leaves no partial file. The copy is on the same disk, so it is not a backup against loss of the disk itself.
+Render's own disk snapshots (every 24 hours, kept 7 days) restore the whole disk only, including the coupon write store
+and other data, so they are not used to restore this store alone.
