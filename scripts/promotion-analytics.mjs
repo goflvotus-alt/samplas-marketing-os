@@ -16,7 +16,7 @@
 //   needs a stable secret (CRM_PSEUDONYM_KEY is not set in production), so it is left for later.
 // - Unknown values stay null with an UNVERIFIED reason; nothing unknown is counted as 0.
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -80,9 +80,17 @@ export function openAnalyticsStore(path, { create = false } = {}) {
       coupon_no TEXT NOT NULL, issue_no TEXT NOT NULL, changed_at TEXT NOT NULL, from_campaign_id TEXT NOT NULL,
       to_campaign_id TEXT NOT NULL, previous TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS audience_imports (
+      campaign_id TEXT NOT NULL, action_id TEXT NOT NULL, coupon_no TEXT NOT NULL, imported_at TEXT NOT NULL, result TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS baseline_members (
+      campaign_id TEXT NOT NULL, member_id TEXT NOT NULL, calc_version TEXT NOT NULL, revision INTEGER NOT NULL,
+      period_since TEXT NOT NULL, period_until TEXT NOT NULL, status TEXT NOT NULL, basis TEXT NOT NULL, collected_at TEXT NOT NULL,
+      PRIMARY KEY (campaign_id, member_id, calc_version, revision)
+    );
     CREATE TABLE IF NOT EXISTS snapshots (
       campaign_id TEXT NOT NULL, point TEXT NOT NULL, calc_version TEXT NOT NULL, revision INTEGER NOT NULL,
-      as_of TEXT NOT NULL, collected_at TEXT NOT NULL, source TEXT NOT NULL, completeness TEXT NOT NULL,
+      as_of TEXT NOT NULL, collected_at TEXT NOT NULL, source TEXT NOT NULL, read_completeness TEXT NOT NULL, completeness TEXT NOT NULL,
       unverified TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL,
       PRIMARY KEY (campaign_id, point, calc_version, revision)
     );
@@ -92,16 +100,34 @@ export function openAnalyticsStore(path, { create = false } = {}) {
 }
 export const initAnalyticsStore = path => openAnalyticsStore(path, { create: true });
 
+// Strictly read-only connection (VERIFY): no file creation, chmod, PRAGMA or schema change. The store must exist with
+// this schema version and every table. A read-only reader of a WAL database may still add SQLite's -wal/-shm side files.
+export const STORE_TABLES = ["campaigns", "campaign_coupons", "audience", "audience_changes", "audience_imports", "baseline_members", "snapshots"];
+export function openAnalyticsStoreReadOnly(path) {
+  if (!existsSync(path)) fail("NOT_FOUND", `promotion analytics store does not exist (${path})`);
+  const db = new DatabaseSync(path, { readOnly: true });
+  const version = db.prepare("PRAGMA user_version").get().user_version;
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+  if (version !== SCHEMA_VERSION || STORE_TABLES.some(t => !tables.has(t))) {
+    db.close();
+    fail("CONFLICT", `store schema ${version} or its tables do not match this code (${SCHEMA_VERSION})`);
+  }
+  return db;
+}
+
 // Consistent copy of the whole store (campaigns, audience classifications, every snapshot revision) for backup; restore
 // is opening the copy. The destination must not exist yet.
 export function backupAnalyticsStore(db, destPath) {
   if (existsSync(destPath)) fail("CONFLICT", "backup destination already exists");
   mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 });
-  db.prepare("VACUUM INTO ?").run(destPath);
+  // A failed copy leaves no partial file; the store itself is only read.
+  try { db.prepare("VACUUM INTO ?").run(destPath); } catch (e) { rmSync(destPath, { force: true }); throw e; }
   chmodSync(destPath, 0o600);
   return destPath;
 }
-function tx(db, fn) {
+// Joins an outer transaction when one is open, so a caller can make several steps one atomic unit.
+export function tx(db, fn) {
+  if (db.isTransaction) return fn();
   db.exec("BEGIN IMMEDIATE");
   try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; }
 }
@@ -181,9 +207,16 @@ export function getCampaign(db, campaignId) {
 // ledger: the complete Cafe24 issue ledger of the coupon ({ complete: true, rows: [{ issue_no, member_id, issued_date,
 //   expiration_date }] }), read by the caller. testMemberIds: the test member list in force at import (copied per row).
 // excludeIssueNos: issue numbers the operator marks as test issues, with an optional reason.
-export function importCampaignAudience(db, { couponStorePath, campaignId, actionId, ledger, testMemberIds = [], excludeIssueNos = {}, now = Date.now() }) {
+export function importCampaignAudience(db, { campaignId, now = Date.now(), ...input }) {
   const campaign = getCampaign(db, campaignId);
   if (!campaign) fail("NOT_FOUND", "register the campaign first");
+  const { couponNo, rows, skipped, basis } = planAudience(campaign, input);
+  return tx(db, () => writeAudience(db, { campaignId, couponNo, rows, skipped, basis, now }));
+}
+
+// The rows an import would write, without writing anything (PREVIEW uses it before the store exists).
+export function planAudience(campaign, { couponStorePath, actionId, ledger, testMemberIds = [], excludeIssueNos = {} }) {
+  const campaignId = campaign.campaignId;
   // Ledger contract: every page read (complete: true), issuedCount = the coupon's Cafe24 issued_count read around the
   // page reads, and exactly that many rows with distinct issue numbers. Anything else is not aggregated.
   if (!ledger?.complete || !Array.isArray(ledger.rows)) fail("UNVERIFIED", "the coupon issue ledger must be read completely before import");
@@ -224,7 +257,7 @@ export function importCampaignAudience(db, { couponStorePath, campaignId, action
     const testIssue = tests.has(issue.memberId) || Object.hasOwn(excludeIssueNos, issue.issueNo);
     rows.push({ ...issue, actionId: action.id, classification: testIssue ? "TEST" : "CUSTOMER", testIssue,
       exclusionReason: testIssue ? excludeIssueNos[issue.issueNo] ?? "member on the test member list at import" : null,
-      source: "coupon-director-verified", verifiedAt: iso(item.updated) });
+      source: "coupon-director-verified", verifiedAt: iso(item.updated), approvedIssuedAt: isoTime(verification.issuedDate) });
   }
   // Ledger rows no approved action of this import issued: kept, never counted as campaign issues.
   for (const issue of ledgerRows) {
@@ -234,8 +267,11 @@ export function importCampaignAudience(db, { couponStorePath, campaignId, action
       exclusionReason: excludeIssueNos[issue.issueNo] ?? (testIssue ? "member on the test member list at import" : "not issued by this campaign action"),
       source: "cafe24-issue-ledger", verifiedAt: null });
   }
+  return { couponNo, rows, skipped, basis, actionTerms: JSON.parse(action.terms) };
+}
 
-  return tx(db, () => {
+function writeAudience(db, { campaignId, couponNo, rows, skipped, basis, now }) {
+  {
     const result = { inserted: 0, unchanged: 0, conflicts: [], skipped };
     for (const r of rows) {
       const cur = db.prepare("SELECT * FROM audience WHERE coupon_no = ? AND issue_no = ?").get(couponNo, r.issueNo);
@@ -265,8 +301,10 @@ export function importCampaignAudience(db, { couponStorePath, campaignId, action
         .run(couponNo, r.issueNo, ...fields, r.source, r.verifiedAt, iso(now), JSON.stringify(basis));
       result.inserted++;
     }
+    db.prepare("INSERT INTO audience_imports VALUES (?, ?, ?, ?, ?)").run(campaignId, basis.actionId, couponNo, iso(now),
+      JSON.stringify({ inserted: result.inserted, unchanged: result.unchanged, claimed: result.claimed ?? 0, conflicts: result.conflicts.length, skipped }));
     return result;
-  });
+  }
 }
 
 export function campaignAudience(db, campaignId) {
@@ -287,10 +325,17 @@ function audienceRowsAt(db, asOf) {
 
 // Default campaign view: counts only, no member IDs. Coupons are counted per issue row, customers per distinct member
 // (one member may hold coupons of several coupon numbers). asOf reproduces the view at an earlier time.
+// Before the campaign's first audience import (or with none at all) there is no audience yet: audienceStatus
+// NOT_IMPORTED and null counts, never 0.
 export function audienceSummary(db, campaignId, { asOf = new Date().toISOString() } = {}) {
-  const rows = audienceRowsAt(db, isoTime(asOf) ?? fail("VALIDATION_FAILED", "asOf must be an ISO time")).filter(r => r.campaign_id === campaignId);
+  const at = isoTime(asOf) ?? fail("VALIDATION_FAILED", "asOf must be an ISO time");
+  const first = db.prepare("SELECT MIN(imported_at) AS t FROM audience_imports WHERE campaign_id = ?").get(campaignId).t;
+  if (!first || first > at) {
+    return { campaignId, asOf: at, audienceStatus: "NOT_IMPORTED", issuedCouponCount: null, uniqueCustomerCount: null, testIssueCount: null, excludedIssueCount: null };
+  }
+  const rows = audienceRowsAt(db, at).filter(r => r.campaign_id === campaignId);
   const of = c => rows.filter(r => r.classification === c);
-  return { campaignId, asOf: isoTime(asOf), issuedCouponCount: of("CUSTOMER").length, uniqueCustomerCount: new Set(of("CUSTOMER").map(r => r.member_id)).size,
+  return { campaignId, asOf: at, audienceStatus: "IMPORTED", issuedCouponCount: of("CUSTOMER").length, uniqueCustomerCount: new Set(of("CUSTOMER").map(r => r.member_id)).size,
     testIssueCount: of("TEST").length, excludedIssueCount: of("EXCLUDED").length };
 }
 
@@ -361,17 +406,63 @@ export function computeBaseline(audience, ordersByMember, period, { includeMembe
     unverified: [...unverified], ...(includeMembers ? { members } : {}) };
 }
 
+// ---- Per-member baseline status ----------------------------------------------------------------------------------
+// BUYER / NON_BUYER / UNVERIFIED per distinct customer, from computeBaseline member rows (internal only, never output).
+// The first revision is the fixed classification; a later different result (for example a past order canceled
+// afterwards) is stored as the next revision, so the original stays readable. Same result again: nothing is added.
+const STATUS = m => m.buyer === true ? "BUYER" : m.buyer === false ? "NON_BUYER" : "UNVERIFIED";
+export function saveBaselineMembers(db, { campaignId, calcVersion, period, members, now = Date.now() }) {
+  return tx(db, () => {
+    const out = { added: 0, unchanged: 0, revised: 0 };
+    for (const m of members) {
+      const status = STATUS(m);
+      const basis = JSON.stringify({ paidOrders: m.paidOrders, partialClaimOrders: m.partialClaimOrders, read: m.buyer === null && m.paidOrders === null && m.partialClaimOrders === null ? "INCOMPLETE" : "COMPLETE" });
+      const last = db.prepare("SELECT revision, status, basis, period_since, period_until FROM baseline_members WHERE campaign_id = ? AND member_id = ? AND calc_version = ? ORDER BY revision DESC LIMIT 1")
+        .get(campaignId, m.memberId, calcVersion);
+      if (last && last.status === status && last.basis === basis && last.period_since === period.since && last.period_until === period.until) { out.unchanged++; continue; }
+      db.prepare("INSERT INTO baseline_members VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(campaignId, m.memberId, calcVersion, (last?.revision ?? 0) + 1,
+        period.since, period.until, status, basis, iso(now));
+      out[last ? "revised" : "added"]++;
+    }
+    return out;
+  });
+}
+// Counts per status; which: "initial" (first revision of each member) or "latest".
+export function baselineMemberCounts(db, campaignId, calcVersion, which = "initial") {
+  const rows = db.prepare(`SELECT status FROM baseline_members b WHERE campaign_id = ? AND calc_version = ? AND revision =
+    (SELECT ${which === "latest" ? "MAX" : "MIN"}(revision) FROM baseline_members WHERE campaign_id = b.campaign_id AND member_id = b.member_id AND calc_version = b.calc_version)`)
+    .all(campaignId, calcVersion);
+  return { BUYER: rows.filter(r => r.status === "BUYER").length, NON_BUYER: rows.filter(r => r.status === "NON_BUYER").length, UNVERIFIED: rows.filter(r => r.status === "UNVERIFIED").length };
+}
+// Latest status per member (internal comparison in VERIFY).
+export function baselineMemberStatus(db, campaignId, calcVersion) {
+  return new Map(db.prepare(`SELECT member_id, status FROM baseline_members b WHERE campaign_id = ? AND calc_version = ? AND revision =
+    (SELECT MAX(revision) FROM baseline_members WHERE campaign_id = b.campaign_id AND member_id = b.member_id AND calc_version = b.calc_version)`)
+    .all(campaignId, calcVersion).map(r => [r.member_id, r.status]));
+}
+export const baselineStatusOf = STATUS;
+
 // ---- Snapshots -------------------------------------------------------------------------------------------------
 // point: "BASELINE", "D+0" ... "D+90" or "DAILY:YYYY-MM-DD". Re-collecting the same point and calc version with the
 // same payload changes nothing; a different payload (a later cancel or refund) is stored as the next revision, and
 // earlier revisions stay readable.
+// readCompleteness: how much of the source was read (COMPLETE, PARTIAL, UNAVAILABLE). completeness: the verification
+// state of the computed figures (COMPLETE, PARTIAL, UNVERIFIED, INCONSISTENT, UNAVAILABLE); never COMPLETE over a
+// partial read. A BASELINE payload holds only the aggregate fields in BASELINE_FIELDS.
+export const READ_STATES = ["COMPLETE", "PARTIAL", "UNAVAILABLE"];
+export const CALC_STATES = ["COMPLETE", "PARTIAL", "UNVERIFIED", "INCONSISTENT", "UNAVAILABLE"];
+export const BASELINE_FIELDS = ["period", "issuedCouponCount", "uniqueCustomerCount", "testIssueCount", "excludedIssueCount", "buyers", "nonBuyers",
+  "paidOrders", "paidAmount", "partialClaimOrders"];
 const POINT = /^(BASELINE|D\+\d{1,3}|DAILY:\d{4}-\d{2}-\d{2})$/;
-export function saveSnapshot(db, { campaignId, point, calcVersion, asOf, source, completeness, unverified = [], payload, now = Date.now() }) {
+export function saveSnapshot(db, { campaignId, point, calcVersion, asOf, source, readCompleteness, completeness, unverified = [], payload, now = Date.now() }) {
   if (!getCampaign(db, campaignId)) fail("NOT_FOUND", "unknown campaign");
   if (!POINT.test(String(point))) fail("VALIDATION_FAILED", "point must be BASELINE, D+n or DAILY:YYYY-MM-DD");
   if (!/^[A-Za-z0-9._-]{1,32}$/.test(String(calcVersion ?? ""))) fail("VALIDATION_FAILED", "calcVersion is required");
   if (!isoTime(asOf)) fail("VALIDATION_FAILED", "asOf must be an ISO time");
-  if (!["COMPLETE", "PARTIAL", "UNAVAILABLE"].includes(completeness)) fail("VALIDATION_FAILED", "completeness must be COMPLETE, PARTIAL or UNAVAILABLE");
+  if (!READ_STATES.includes(readCompleteness)) fail("VALIDATION_FAILED", `readCompleteness must be one of ${READ_STATES.join(", ")}`);
+  if (!CALC_STATES.includes(completeness)) fail("VALIDATION_FAILED", `completeness must be one of ${CALC_STATES.join(", ")}`);
+  if (completeness === "COMPLETE" && readCompleteness !== "COMPLETE") fail("VALIDATION_FAILED", "completeness cannot be COMPLETE over a read that is not COMPLETE");
+  if (point === "BASELINE" && Object.keys(payload ?? {}).some(k => !BASELINE_FIELDS.includes(k))) fail("VALIDATION_FAILED", "BASELINE payload has fields outside BASELINE_FIELDS");
   if (typeof source !== "string" || !source) fail("VALIDATION_FAILED", "source is required");
   // Snapshots are aggregates: a member identifier anywhere in the payload is refused.
   const text = JSON.stringify(payload ?? null);
@@ -379,21 +470,21 @@ export function saveSnapshot(db, { campaignId, point, calcVersion, asOf, source,
   if (/"(memberId|member_id|memberIds|member_ids)"/.test(text) || ids.some(id => text.includes(JSON.stringify(id)))) {
     fail("VALIDATION_FAILED", "snapshot payload must not carry member IDs");
   }
-  const hash = sha({ asOf: isoTime(asOf), completeness, unverified, payload });
+  const hash = sha({ asOf: isoTime(asOf), readCompleteness, completeness, unverified, payload });
   return tx(db, () => {
     const last = db.prepare("SELECT revision, payload_hash FROM snapshots WHERE campaign_id = ? AND point = ? AND calc_version = ? ORDER BY revision DESC LIMIT 1")
       .get(campaignId, point, calcVersion);
     if (last?.payload_hash === hash) return { saved: false, revision: last.revision };
     const revision = (last?.revision ?? 0) + 1;
-    db.prepare("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(campaignId, point, calcVersion, revision, isoTime(asOf), iso(now),
-      source, completeness, JSON.stringify(unverified), JSON.stringify(payload), hash);
+    db.prepare("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(campaignId, point, calcVersion, revision, isoTime(asOf), iso(now),
+      source, readCompleteness, completeness, JSON.stringify(unverified), JSON.stringify(payload), hash);
     return { saved: true, revision };
   });
 }
 
 export function snapshotHistory(db, campaignId, point, calcVersion) {
   return db.prepare("SELECT * FROM snapshots WHERE campaign_id = ? AND point = ? AND calc_version = ? ORDER BY revision").all(campaignId, point, calcVersion)
-    .map(r => ({ revision: r.revision, asOf: r.as_of, collectedAt: r.collected_at, source: r.source, completeness: r.completeness,
+    .map(r => ({ revision: r.revision, asOf: r.as_of, collectedAt: r.collected_at, source: r.source, readCompleteness: r.read_completeness, completeness: r.completeness,
       unverified: JSON.parse(r.unverified), payload: JSON.parse(r.payload) }));
 }
 
