@@ -204,7 +204,7 @@ const productTagPreflightStore = createPostStore(join(workDir, "instagram-produc
 const productTags = createProductTagService({
   graph: productTagGraph,
   dropbox: productTagDropbox,
-  getCafe24Product: (productNo) => fetchTagCafe24View(productNo),
+  getCafe24Product: (productNo, options) => fetchTagCafe24View(productNo, options),
   store: createPostStore(join(workDir, "instagram-product-tags", "posts")),
   preflightStore: productTagPreflightStore,
   env
@@ -3885,8 +3885,8 @@ async function fetchCafe24ProductDetail(productNo, options = {}) {
 // fetchCafe24ProductCatalogRow: its row reads display_soldout as sold out and swallows read errors.
 // Proxy mode (local runner): the Render service owns the Cafe24 token, so ask its same route.
 // Bounded wait (stock checks run right before a scheduled publish): 20 s per product, 429 back-off included.
-async function fetchTagCafe24View(productNo) {
-  const signal = AbortSignal.timeout(20_000);
+async function fetchTagCafe24View(productNo, options = {}) {
+  const signal = options.signal ? AbortSignal.any([AbortSignal.timeout(20_000), options.signal]) : AbortSignal.timeout(20_000);
   if (env.CAFE24_PROXY_BASE_URL) {
     const response = await fetch(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/instagram-product-tags/cafe24/${encodeURIComponent(productNo)}`, { headers: cafe24ProxyHeaders(), signal });
     const body = await response.json().catch(() => null);

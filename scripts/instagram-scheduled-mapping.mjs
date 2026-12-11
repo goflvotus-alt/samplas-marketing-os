@@ -63,7 +63,11 @@ export function preflightStatus(reasons) {
   return 'MAPPING_REQUIRED';
 }
 
-export async function preflightProposal({proposal,manifest,graph,getCafe24Product,now=Date.now(),expected=SAMPLAS_META,deadline=Infinity,clock=Date.now}) {
+export async function preflightProposal({proposal,manifest,graph:rawGraph,getCafe24Product:rawCafe24,now=Date.now(),expected=SAMPLAS_META,deadline=Infinity,clock=Date.now}) {
+  // The time budget also bounds each request: one signal, aborted at the deadline, goes to every Graph and Cafe24 call.
+  const budget=Number.isFinite(deadline)?AbortSignal.timeout(Math.max(0,deadline-clock())):null;
+  const graph=budget?{get:(path,params)=>rawGraph.get(path,params,{signal:budget}),post:(path,params)=>rawGraph.post(path,params,{signal:budget})}:rawGraph;
+  const getCafe24Product=budget?no=>rawCafe24(no,{signal:budget}):rawCafe24;
   const mappings=(Array.isArray(proposal?.mappings)?proposal.mappings:[]).filter(m=>!m?.noTag);
   const clean={...proposal,mappings};
   const problems=validateScheduledProposal(clean,manifest?.folderName,manifest?.items?.length);

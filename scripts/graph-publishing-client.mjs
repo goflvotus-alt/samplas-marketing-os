@@ -15,10 +15,14 @@ export function graphPublishingClient({ version, getToken, fetchImpl = fetch, ti
       ...(method === 'POST' ? {body:JSON.stringify(params)}:{}), redirect:'error', signal:AbortSignal.timeout(timeoutMs) });
     // Reads get one more try after a network error, timeout or 5xx. A POST is sent once: a lost
     // media_publish response must surface as an unknown outcome, never as a second publish.
-    let response;
-    try { response = await send(); }
-    catch (error) { if (method !== 'GET') throw error; await new Promise(r => setTimeout(r, retryDelayMs)); response = await send(); }
-    if (method === 'GET' && response.status >= 500) { await new Promise(r => setTimeout(r, retryDelayMs)); response = await send(); }
+    const attempt = () => send().then(r => ({ r }), error => ({ error }));
+    let outcome = await attempt();
+    if (method === 'GET' && (outcome.error || outcome.r.status >= 500)) {
+      await new Promise(r => setTimeout(r, retryDelayMs));
+      outcome = await attempt();
+    }
+    if (outcome.error) throw outcome.error;
+    const response = outcome.r;
     const result = await response.json().catch(()=>null);
     if (!response.ok || !result || result.error) {
       const error = new Error('GRAPH_REQUEST_FAILED');

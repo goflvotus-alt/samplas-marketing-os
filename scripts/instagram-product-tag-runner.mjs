@@ -653,6 +653,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     const catalogReads = new Map();
     const request = async (method, args) => {
       if (now() < graphCooldownUntil) throw Object.assign(new Error("graph_rate_limited"), { status: 429, requestDispatched: false });
+      if (args[2]?.signal?.aborted) throw Object.assign(new Error("check_deadline_exceeded"), { requestDispatched: false });
       try { return await graph[method](...args); }
       catch (error) {
         if (isRateLimited(error)) {
@@ -663,12 +664,12 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       }
     };
     return {
-      get: (path, params) => {
+      get: (path, params, options) => {
         // Media ownership, feed and product-tag reads must always be fresh.
         const catalogPath = path.endsWith("/catalog_product_search") || path.endsWith("/products") || params?.fields === "product_group{id,retailer_id}";
-        if (!catalogPath) return request("get", [path, params]);
+        if (!catalogPath) return request("get", [path, params, options]);
         const key = JSON.stringify([path, params]);
-        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params]));
+        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params, options]));
         return catalogReads.get(key);
       },
       post: (...args) => request("post", args)

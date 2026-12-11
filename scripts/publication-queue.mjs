@@ -95,7 +95,8 @@ export function publicationQueue({ root, loadPlan, validate, now=Date.now, alert
     await rename(tmp,path);
     const changed=!previous||previous.state!==state||previous.step!==detail.step||previous.reason!==detail.reason;
     if(changed){
-      await appendFile(join(root,folder+'.history.jsonl'),JSON.stringify({at,state,...detail})+'\n',{mode:0o600});
+      const cause=!detail.reason&&FAILED.has(state)&&firstFailure?{cause:{state:firstFailure.state,step:firstFailure.step,reason:firstFailure.reason,products:firstFailure.products}}:{};
+      await appendFile(join(root,folder+'.history.jsonl'),JSON.stringify({at,state,...detail,...cause})+'\n',{mode:0o600});
       log.info(`[NEW_ARRIVALS_API] ${folder} ${state}${detail.step?' step='+detail.step:''}${detail.reason?' reason='+detail.reason:''}${detail.products?' products='+detail.products.map(p=>p.productNo).join(','):''}`);
     }
     if(alert&&request&&ALERT_STATES.has(state)){

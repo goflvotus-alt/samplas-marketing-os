@@ -47,14 +47,20 @@ export function publicationInputs({dropbox, preflightStore, productTags, graph, 
       const response=await productTags.preflight({proposal:plan.mappingProposal,manifest:plan.manifest,deadline:Date.now()+stockBudgetMs});
       const stored=await preflightStore.get(plan.folderName);
       const items=Array.isArray(response?.items)?response.items:[];
+      const key=(order,productNo)=>order+':'+productNo;
+      const want=plan.mappingProposal.mappings.map(m=>key(m.slideIndex,m.productNo)).sort(), got=items.map(i=>key(i.order,i.productNo)).sort();
+      if(JSON.stringify(want)!==JSON.stringify(got)){
+        const missing=want.filter(k=>!got.includes(k)), extra=got.filter((k,i)=>!want.includes(k)||got.indexOf(k)!==i);
+        return {ok:false,reason:'product_set_mismatch',checked:items.length,approved:want.length,
+          products:missing.map(k=>({order:Number(k.split(':')[0]),productNo:Number(k.split(':')[1]),reasons:['not_checked']})),extra};
+      }
       const ok=response.ok===true && response.ready===plan.mappingProposal.mappings.length && attestationMatches(stored,plan) &&
         items.every(item=>item.status==='READY'&&stored.targets.some(target=>
           target.order===item.order&&target.productNo===item.productNo&&String(target.productId)===String(item.metaProductId)));
       if(ok)return {ok:true};
       const products=items.filter(item=>item.status!=='READY').map(item=>({order:item.order,productNo:item.productNo,status:item.status,reasons:item.reasons??[]}));
       const accountProblems=response?.account?.ok===false?response.account.problems??[]:[];
-      const missing=plan.mappingProposal.mappings.length-items.length;
-      const reason=products.length?'product_not_ready':missing?'product_not_checked:'+missing:accountProblems.length?'account_check_failed':!attestationMatches(stored,plan)?'attestation_changed':'product_not_matched';
+      const reason=products.length?'product_not_ready':accountProblems.length?'account_check_failed':!attestationMatches(stored,plan)?'attestation_changed':'product_not_matched';
       return {ok:false,reason,products,problems:[...(response?.problems??[]),...accountProblems]};
     },
     async checkDuplicate(plan) {

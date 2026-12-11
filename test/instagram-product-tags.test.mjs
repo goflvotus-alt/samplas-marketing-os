@@ -393,7 +393,7 @@ test("server route: GET only, internal auth, raw detail + variants, existing Caf
   assert.match(block, /return json\(res, await fetchTagCafe24View\(productNo\)\);/);
   const fn = src.slice(src.indexOf("async function fetchTagCafe24View("), src.indexOf("async function fetchCafe24ProductDiscountPrice("));
   assert.match(fn, /Promise\.all\(\[fetchCafe24ProductDetail\(Number\(productNo\), \{ signal \}\), fetchCafe24ProductVariantsWithInventory\(Number\(productNo\), \{ signal \}\)\]\)/);
-  assert.match(fn, /const signal = AbortSignal\.timeout\(20_000\);/, "tag stock lookups have a bounded wait");
+  assert.match(fn, /const signal = options\.signal \? AbortSignal\.any\(\[AbortSignal\.timeout\(20_000\), options\.signal\]\) : AbortSignal\.timeout\(20_000\);/, "tag stock lookups have a bounded wait, shortened by the stock-check budget");
   assert.match(fn, /return toTagCafe24View\(detail, variants\);/);
   assert.equal(fn.includes("fetchCafe24ProductCatalogRow("), false);
   assert.match(fn, /if \(env\.CAFE24_PROXY_BASE_URL\)[\s\S]*\/api\/instagram-product-tags\/cafe24\/\$\{encodeURIComponent\(productNo\)\}`, \{ headers: cafe24ProxyHeaders\(\), signal \}/, "proxy mode asks the Render route, not Cafe24 directly");

@@ -51,7 +51,7 @@ export class GraphError extends Error {
 // getToken: async () => token (server: resolveMetaAccessToken). The token never leaves this closure.
 // onResult(error | null, token) sees every answered or failed request (token health in server.mjs).
 export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch, onResult = () => {}, timeoutMs = 30_000 }) {
-  const call = async (method, path, params = {}) => {
+  const call = async (method, path, params = {}, options = {}) => {
     let token;
     try { token = await getToken(); } catch { throw Object.assign(new GraphError(401, {}), { requestDispatched: false }); }
     if (!token) throw Object.assign(new GraphError(401, { error: { message: "Meta access token is missing" } }), { requestDispatched: false });
@@ -61,7 +61,9 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
     (method === "GET" ? url.searchParams : body).set("access_token", token);
     let response;
     try {
-      response = await fetchImpl(url, method === "GET" ? { method, signal: AbortSignal.timeout(timeoutMs) } : { method, body, signal: AbortSignal.timeout(timeoutMs) });
+      // Own timeout, shortened by the caller's budget signal when one is given (whichever ends first aborts).
+      const signal = options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs);
+      response = await fetchImpl(url, method === "GET" ? { method, signal } : { method, body, signal });
     } catch {
       const e = new GraphError(0, { error: { message: "Graph request failed (network)" } });
       onResult(e, token);
@@ -86,7 +88,7 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
     onResult(null, token);
     return tagPost ? postResponse(json, response.status) : json;
   };
-  return { get: (path, params) => call("GET", path, params), post: (path, params) => call("POST", path, params) };
+  return { get: (path, params, options) => call("GET", path, params, options), post: (path, params, options) => call("POST", path, params, options) };
 }
 
 // The only account this module may tag for. A different app, IG user, business or catalog means

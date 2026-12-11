@@ -1,7 +1,6 @@
 // Failure and result alerts for scheduled NEW ARRIVALS API posts, sent by the Render server itself (the Mac may
 // be off). Telegram Bot API, free; disabled unless TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set.
-// Each alert key is sent at most once: a marker file is created exclusively before sending.
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -39,23 +38,45 @@ export function tagAlertFor(run) {
       tags: { verified: tags.counts?.verified, planned: tags.counts?.planned, excluded: tags.counts?.excluded } } };
 }
 
-export function telegramAlerts({ token, chatId, dir, fetchImpl = fetch, log = console }) {
+// Delivery record per alert key (marker file): SENDING, SENT, FAILED (Telegram answered with an error: retried at
+// most MAX_ATTEMPTS times, at least RETRY_AFTER_MS apart) or UNKNOWN (no answer, or a SENDING left by a restart:
+// the message may have arrived, so it is not resent). A SENT alert is never sent again.
+const MAX_ATTEMPTS = 3, RETRY_AFTER_MS = 60_000;
+export function telegramAlerts({ token, chatId, dir, fetchImpl = fetch, log = console, now = Date.now }) {
   if (!token || !chatId) return null;
+  const inFlight = new Set();
+  const write = (marker, value, flag) => writeFile(marker, JSON.stringify(value), { flag, mode: 0o600 });
   return async function notify({ folder, slotIso, key, value }) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const marker = join(dir, folder + '.' + createHash('sha256').update(key).digest('hex').slice(0, 16) + '.sent');
-    try { await writeFile(marker, JSON.stringify({ key, at: new Date().toISOString() }), { flag: 'wx', mode: 0o600 }); }
-    catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+    const marker = join(dir, folder + '.' + createHash('sha256').update(key).digest('hex').slice(0, 16) + '.json');
+    if (inFlight.has(marker)) return 'SENDING';
+    inFlight.add(marker);
     try {
-      const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10_000),
-        body: JSON.stringify({ chat_id: chatId, text: alertText(folder, slotIso, value), disable_web_page_preview: true })
-      });
-      if (!response.ok) log.error(`[NEW_ARRIVALS_API] alert not delivered ${folder} ${value.state} HTTP ${response.status}`);
-      return response.ok;
-    } catch {
-      log.error(`[NEW_ARRIVALS_API] alert not delivered ${folder} ${value.state} network`);
-      return false;
-    }
+      let attempts = 0;
+      try { await write(marker, { key, state: 'SENDING', attempts: 1, at: new Date(now()).toISOString() }, 'wx'); attempts = 1; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        const previous = JSON.parse(await readFile(marker, 'utf8').catch(() => '{}'));
+        if (previous.state !== 'FAILED' || previous.attempts >= MAX_ATTEMPTS || now() - Date.parse(previous.at) < RETRY_AFTER_MS) {
+          // SENT, UNKNOWN, a SENDING from a run that stopped, or a FAILED that is exhausted or too recent.
+          if (previous.state === 'SENDING') await write(marker, { ...previous, state: 'UNKNOWN' }, 'w');
+          return previous.state === 'SENDING' ? 'UNKNOWN' : previous.state ?? 'UNKNOWN';
+        }
+        attempts = previous.attempts + 1;
+        await write(marker, { key, state: 'SENDING', attempts, at: new Date(now()).toISOString() }, 'w');
+      }
+      let state, status = null;
+      try {
+        const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(10_000),
+          body: JSON.stringify({ chat_id: chatId, text: alertText(folder, slotIso, value), disable_web_page_preview: true })
+        });
+        status = response.status;
+        state = response.ok ? 'SENT' : 'FAILED';
+      } catch { state = 'UNKNOWN'; }
+      await write(marker, { key, state, attempts, status, at: new Date(now()).toISOString() }, 'w');
+      if (state !== 'SENT') log.error(`[NEW_ARRIVALS_API] alert ${state} ${folder} ${value.state} attempt ${attempts}${status ? ' HTTP ' + status : ''}`);
+      return state;
+    } finally { inFlight.delete(marker); }
   };
 }

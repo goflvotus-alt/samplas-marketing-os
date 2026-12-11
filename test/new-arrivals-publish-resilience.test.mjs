@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, readFile, readdir } from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -87,6 +88,12 @@ test('12/10 replay: gate fails from 19:56 -> SLOT_MISSED keeps first failure, pr
   const h = await r.history();
   assert.deepEqual([...new Set(h.map(x => x.state))], ['READY_TO_PUBLISH', 'SLOT_OR_APPROVAL_CHANGED', 'SLOT_MISSED']);
   assert.ok(h.length <= 4, 'history records changes only, not every tick');
+  const failLine = h.find(x => x.state === 'SLOT_OR_APPROVAL_CHANGED');
+  assert.equal(failLine.reason, 'product_not_ready');
+  assert.deepEqual(failLine.products.map(p => p.productNo), [15973]);
+  const missedLine = h.find(x => x.state === 'SLOT_MISSED');
+  assert.equal(missedLine.cause.reason, 'product_not_ready');
+  assert.deepEqual(missedLine.cause.products.map(p => p.productNo), [15973]);
   const keys = r.alerts.map(a => a.value.state);
   assert.deepEqual(keys.sort(), ['NOT_PUBLISHED_AFTER_SLOT', 'SLOT_MISSED', 'SLOT_OR_APPROVAL_CHANGED'].sort());
   assert.match(alertText(name, slot, r.alerts.find(a => a.value.state === 'SLOT_MISSED').value), /15973/);
@@ -161,8 +168,8 @@ test('telegram alert: sent once per key, no token in the text, disabled without 
   const sent = [];
   const notify = telegramAlerts({ token: 'SECRET', chatId: '42', dir, log: quiet, fetchImpl: async (url, init) => { sent.push(JSON.parse(init.body)); return new Response('{}'); } });
   const value = { state: 'SLOT_MISSED', updatedAt: slot, reason: 'product_not_ready', products: [{ order: 20, productNo: 15973, reasons: ['graph_rate_limited'] }] };
-  assert.equal(await notify({ folder: name, slotIso: slot, key: 'a:SLOT_MISSED', value }), true);
-  assert.equal(await notify({ folder: name, slotIso: slot, key: 'a:SLOT_MISSED', value }), false);
+  assert.equal(await notify({ folder: name, slotIso: slot, key: 'a:SLOT_MISSED', value }), 'SENT');
+  assert.equal(await notify({ folder: name, slotIso: slot, key: 'a:SLOT_MISSED', value }), 'SENT');
   assert.equal(sent.length, 1);
   assert.equal(sent[0].chat_id, '42');
   assert.doesNotMatch(sent[0].text, /SECRET/);
@@ -198,7 +205,20 @@ test('every approved tag product is stock-checked: 19 mappings with 18 answers i
   answered = 18;
   const short = await ports.checkLiveStock(plan);
   assert.equal(short.ok, false);
-  assert.equal(short.reason, 'product_not_checked:1');
+  assert.equal(short.reason, 'product_set_mismatch');
+  assert.deepEqual([short.checked, short.approved, short.products.map(p => p.productNo)], [18, 19, [15973]]);
+  // 19 answers but one product twice and one missing: still not the approved set.
+  answered = 19;
+  const swap = ports => ports;
+  const dupPorts = publicationInputs({ preflightStore: { get: async () => stored }, productTags: { preflight: async () => {
+    const list = mappings.map(m => ({ order: m.slideIndex, productNo: m.productNo, status: 'READY', metaProductId: 'p' + m.productNo }));
+    list[18] = { ...list[17] };
+    return { ok: true, ready: 19, items: list };
+  } } });
+  const dup = await swap(dupPorts).checkLiveStock(plan);
+  assert.equal(dup.reason, 'product_set_mismatch');
+  assert.deepEqual(dup.products.map(p => p.productNo), [15973]);
+  assert.equal(dup.extra.length, 1);
 });
 
 test('stock check time budget: no new lookup starts after the deadline; unchecked products block', async () => {
@@ -226,4 +246,70 @@ test('product tag result alerts are separate from the publish alert', () => {
   assert.equal(review.value.state, 'TAGS_REVIEW');
   assert.equal(tagAlertFor({ folderName: name, step: 'new_arrivals_not_due', record }), null);
   assert.match(alertText(name, slot, { state: 'MEDIA_PINNED', updatedAt: slot, mediaId: '777' }), /게시 완료 \(상품 태그는 별도 진행\)/);
+});
+
+test('telegram delivery: FAILED retried at most 3 times 60 s apart, UNKNOWN and SENT never resent', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'na-alert-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  let clock = 0, mode = 'fail', sends = 0;
+  const notify = telegramAlerts({ token: 'T', chatId: '1', dir, log: quiet, now: () => clock, fetchImpl: async () => {
+    sends++;
+    if (mode === 'network') throw Error('reset');
+    return new Response('{}', { status: mode === 'fail' ? 500 : 200 });
+  } });
+  const msg = key => ({ folder: name, slotIso: slot, key, value: { state: 'SLOT_MISSED', updatedAt: slot } });
+  assert.equal(await notify(msg('k1')), 'FAILED');
+  assert.equal(await notify(msg('k1')), 'FAILED');
+  assert.equal(sends, 1, 'no retry inside 60 s');
+  clock += 61_000; assert.equal(await notify(msg('k1')), 'FAILED');
+  clock += 61_000; assert.equal(await notify(msg('k1')), 'FAILED');
+  clock += 61_000; assert.equal(await notify(msg('k1')), 'FAILED');
+  assert.equal(sends, 3, 'three attempts in total');
+  mode = 'ok';
+  assert.equal(await notify(msg('k2')), 'SENT');
+  clock += 120_000; assert.equal(await notify(msg('k2')), 'SENT');
+  assert.equal(sends, 4);
+  mode = 'network';
+  assert.equal(await notify(msg('k3')), 'UNKNOWN');
+  clock += 120_000; mode = 'ok';
+  assert.equal(await notify(msg('k3')), 'UNKNOWN');
+  assert.equal(sends, 5, 'an unknown delivery is not resent');
+  const marker = (await readdir(dir)).find(f => JSON.parse(readFileSync(join(dir, f), 'utf8')).key === 'k1');
+  assert.deepEqual((({ state, attempts, status }) => ({ state, attempts, status }))(JSON.parse(readFileSync(join(dir, marker), 'utf8'))), { state: 'FAILED', attempts: 3, status: 500 });
+  // A SENDING left by a restarted process is treated as UNKNOWN, not resent.
+  writeFileSync(join(dir, (await readdir(dir)).find(f => JSON.parse(readFileSync(join(dir, f), 'utf8')).key === 'k2')), JSON.stringify({ key: 'k2', state: 'SENDING', attempts: 1, at: new Date(0).toISOString() }));
+  assert.equal(await notify(msg('k2')), 'UNKNOWN');
+  assert.equal(sends, 5);
+});
+
+test('stock budget aborts the in-flight requests themselves and ends on time', async () => {
+  const aborted = [];
+  const hang = async (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => { aborted.push('graph'); reject(init.signal.reason); }));
+  const graph = createGraphClient({ getToken: async () => 't', fetchImpl: hang, timeoutMs: 30_000 });
+  const items = Array.from({ length: 20 }, (_, i) => ({ order: i + 1, id: i ? 'i' + i : 'na-grid-cover', savedAsset: 'assets/' + String(i + 1).padStart(2, '0') + '.jpg' }));
+  const mappings = items.slice(1).map(x => ({ slideIndex: x.order, savedAsset: x.savedAsset, productNo: 15953 + x.order, x: .3, y: .4, reviewRequired: false, evidence: 'f' }));
+  const started = Date.now();
+  const out = await preflightProposal({ proposal: { schemaVersion: 1, folderName: name, brand: 'NEW ARRIVALS', preparedBy: 'f', mappings }, manifest: { folderName: name, items },
+    graph, getCafe24Product: async (no, options) => new Promise((_, reject) => options.signal.addEventListener('abort', () => { aborted.push('cafe24'); reject(options.signal.reason); })),
+    deadline: Date.now() + 150 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2_000, `ended after ${elapsed} ms, not after the 30 s per-request timeout`);
+  assert.ok(aborted.includes('graph'), 'the hanging Graph request was cancelled');
+  assert.equal(out.ok, false);
+  assert.equal(out.items.length, 19);
+  assert.ok(out.items.every(i => i.status !== 'READY'));
+});
+
+test('publishing GET: first try plus at most one retry, also for network error then 5xx', async () => {
+  for (const [script, expected] of [[['net', 500], 2], [[500, 500], 2], [['net', 'net'], 2], [[500, 200], 2], [[200], 1]]) {
+    let calls = 0;
+    const fetchImpl = async () => { const step = script[calls++]; if (step === 'net') throw Error('reset'); return new Response(JSON.stringify(step === 200 ? { status_code: 'FINISHED' } : { error: { code: 1 } }), { status: step }); };
+    const g = graphPublishingClient({ version: 'v25.0', getToken: async () => 't', fetchImpl, retryDelayMs: 1 });
+    const result = await g.get('123', { fields: 'status_code' }).then(x => x.status_code, e => e.message);
+    assert.equal(calls, expected, JSON.stringify(script));
+    assert.equal(result, script[expected - 1] === 200 ? 'FINISHED' : script[expected - 1] === 'net' ? 'reset' : 'GRAPH_REQUEST_FAILED');
+  }
+  let posts = 0;
+  const g = graphPublishingClient({ version: 'v25.0', getToken: async () => 't', fetchImpl: async () => { posts++; return new Response('{}', { status: 500 }); }, retryDelayMs: 1 });
+  await assert.rejects(g.post('100/media_publish', { creation_id: '9' }));
+  assert.equal(posts, 1, 'media_publish is never retried');
 });
