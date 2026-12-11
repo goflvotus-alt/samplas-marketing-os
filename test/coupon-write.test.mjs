@@ -2432,3 +2432,81 @@ test("STEP 8 native bulk refuses before the POST when existing issues plus the b
     assert.equal(s.fake.state.dispatched.length, 0);
   }
 });
+
+// ---- STEP 8-B: the ledger cap is re-checked right before the POST, against parallel server actions too ----
+const fillLedger = (s, count, from = 0) => {
+  for (let i = from; i < from + count; i++) (s.fake.state.ledger[`${COUPON}:other${String(i).padStart(4, "0")}`] ||= []).push(String(700000 + i));
+};
+test("STEP 8-B cap: growth after preview, during the member checks, or an incomplete final read sends nothing; 288+11 still verifies", async t => {
+  const ids = CUSTOMERS.slice(0, 11);
+  // Preview at 288+11, one more issue before execute: the execute re-check refuses.
+  const a = customerSetup(t, { issue: ids });
+  fillLedger(a, 288);
+  const idA = await approved(a, "issue", customerInput(ids));
+  fillLedger(a, 1, 288);
+  await assert.rejects(a.flow.execute(idA, ALL), /to 300 issues, past the 299-issue verify cap/);
+  assert.equal(a.fake.state.dispatched.length, 0);
+  // One more issue lands while the per-member pre-dispatch checks run: the final check refuses.
+  const b = customerSetup(t, { issue: ids });
+  fillLedger(b, 288);
+  const idB = await approved(b, "issue", customerInput(ids));
+  const readMember = b.fake.adapter.readMember;
+  let calls = 0;
+  b.fake.adapter.readMember = async id => { if (++calls === ids.length + 2) fillLedger(b, 1, 288); return readMember(id); };
+  const rB = await b.flow.execute(idB, ALL);
+  assert.deepEqual([b.fake.state.dispatched.length, statuses(rB).every(st => st === "not_sent")], [0, true]);
+  assert.match(rB.items[0].result.reason, /300 issues \(289 issued, 0 pending on this server, 11 in this POST\)/);
+  // The final whole-ledger read is incomplete: nothing is sent.
+  const c = customerSetup(t, { issue: ids });
+  fillLedger(c, 10);
+  const idC = await approved(c, "issue", customerInput(ids));
+  const readAll = c.fake.adapter.readAllIssues;
+  let reads = 0;
+  c.fake.adapter.readAllIssues = async no => (++reads === ids.length + 2 ? { complete: false, rows: [] } : readAll(no));
+  const rC = await c.flow.execute(idC, ALL);
+  assert.equal(c.fake.state.dispatched.length, 0);
+  assert.match(rC.items[0].result.reason, /final pre-dispatch whole coupon ledger/);
+  // 288 + 11 = 299 is inside the cap and verifies.
+  const d = customerSetup(t, { issue: ids });
+  fillLedger(d, 288);
+  const rD = await d.flow.execute(await approved(d, "issue", customerInput(ids)), ALL);
+  assert.deepEqual([rD.outcome, rD.counts.verified, d.fake.state.dispatched.length], ["VERIFIED", 11, 1]);
+});
+
+test("STEP 8-B cap: two server actions on one coupon never send past the cap together", async t => {
+  const first = CUSTOMERS.slice(0, 11);
+  const second = [...CUSTOMERS.slice(11), ...Array.from({ length: 10 }, (_, i) => `buyer${i}`)];
+  const s = customerSetup(t, { members: [...first, ...second] });
+  s.fake.adapter.dispatch = async item => {
+    const hash = payloadHash(item.method, item.path, item.body);
+    if (!claimDispatch(s.flow.db, item.key, hash, s.clock.now, false, [], true)) return { outcome: "rejected", httpStatus: 409 };
+    s.fake.state.dispatched.push(item);
+    for (const m of item.body.member_id) { const no = String(800000 + Object.keys(s.fake.state.issued).length); s.fake.state.issued[no] = s.clock.now; (s.fake.state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    s.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: item.body.member_id.length } };
+  };
+  fillLedger(s, 280);
+  const idA = await approved(s, "issue", customerInput(first));
+  const idB = await approved(s, "issue", customerInput(second));
+  // Both previews fit alone (280 + 11); together they would be 302.
+  const results = await Promise.allSettled([s.flow.execute(idA, ALL), s.flow.execute(idB, ALL)]);
+  const issued = Object.values(s.fake.state.ledger).flat().length;
+  assert.ok(issued <= 299, `ledger ${issued}`);
+  assert.ok(s.fake.state.dispatched.length <= 1);
+  assert.ok(results.some(r => r.status === "rejected" || r.value.items.every(i => i.status === "not_sent")));
+  // In sequence the second action is refused at its execute re-check.
+  const t2 = customerSetup(t, { members: [...first, ...second] });
+  fillLedger(t2, 280);
+  const a2 = await approved(t2, "issue", customerInput(first));
+  const b2 = await approved(t2, "issue", customerInput(second));
+  t2.fake.adapter.dispatch = async item => {
+    assert.ok(claimDispatch(t2.flow.db, item.key, payloadHash(item.method, item.path, item.body), t2.clock.now, false, [], true));
+    t2.fake.state.dispatched.push(item);
+    for (const m of item.body.member_id) { const no = String(810000 + Object.keys(t2.fake.state.issued).length); t2.fake.state.issued[no] = t2.clock.now; (t2.fake.state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    t2.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: item.body.member_id.length } };
+  };
+  assert.equal((await t2.flow.execute(a2, ALL)).counts.verified, 11);
+  await assert.rejects(t2.flow.execute(b2, ALL), /to 302 issues, past the 299-issue verify cap/);
+  assert.equal(t2.fake.state.dispatched.length, 1);
+});

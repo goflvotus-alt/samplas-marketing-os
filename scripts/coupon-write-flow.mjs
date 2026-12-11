@@ -813,12 +813,26 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     return null;
   }
 
+  // STEP 8-B: last check right before the one POST. A fresh whole-ledger read, plus every issue item another server action
+  // of this coupon holds in flight or unresolved (reserved, dispatching, submitted, uncertain: perhaps not in the ledger
+  // yet), plus this batch must fit the verify cap. Each action reserves its items before this check, so of two parallel
+  // actions the later check always counts the earlier one (both may refuse; never both send past the cap).
+  async function bulkCapProblem(actionId, input) {
+    const full = await readFullLedger(input.couponNo);
+    if (full.reason) return `final pre-dispatch whole coupon ledger: ${full.reason}`;
+    const pending = db.prepare("SELECT COUNT(*) AS n FROM items WHERE key LIKE ? AND action_id != ? AND status IN ('reserved', 'dispatching', 'submitted', 'uncertain')")
+      .get(`issue:${input.couponNo}:%`, actionId).n;
+    const total = full.rows.length + pending + input.memberIds.length;
+    return total > LEDGER_SCAN_MAX ? `native bulk would take the coupon ledger to ${total} issues (${full.rows.length} issued, ${pending} pending on this server, ${input.memberIds.length} in this POST), past the ${LEDGER_SCAN_MAX}-issue verify cap` : null;
+  }
+
   // Native Bulk (STEP 4-E): every member passes the batch pre-dispatch re-check, then ONE POST carries the approved array.
   // No retry: a refusal, error or lost answer leaves every member held. Success is judged only by verifyNativeBulk.
   async function executeNativeBulk(a, input, checks, items, ctx) {
     const keys = items.map(it => it.key);
     let reason = null;
     for (const it of items) if ((reason = await preDispatchProblem(it.target, checks))) break;
+    reason ||= await bulkCapProblem(a.id, input);
     reason ||= approvalUsable(db, a.id, now());
     if (reason) {
       for (const it of items) setItem(it.key, a.id, ["reserved"], "not_sent", { reason });
