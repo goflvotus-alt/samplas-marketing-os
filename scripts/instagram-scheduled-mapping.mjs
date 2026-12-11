@@ -63,7 +63,7 @@ export function preflightStatus(reasons) {
   return 'MAPPING_REQUIRED';
 }
 
-export async function preflightProposal({proposal,manifest,graph,getCafe24Product,now=Date.now(),expected=SAMPLAS_META}) {
+export async function preflightProposal({proposal,manifest,graph,getCafe24Product,now=Date.now(),expected=SAMPLAS_META,deadline=Infinity,clock=Date.now}) {
   const mappings=(Array.isArray(proposal?.mappings)?proposal.mappings:[]).filter(m=>!m?.noTag);
   const clean={...proposal,mappings};
   const problems=validateScheduledProposal(clean,manifest?.folderName,manifest?.items?.length);
@@ -77,12 +77,15 @@ export async function preflightProposal({proposal,manifest,graph,getCafe24Produc
   if(mappings.length>MAX_TAGS_PER_POST || [...covered].some(order=>mappings.filter(m=>m?.slideIndex===order).length>MAX_TAGS_PER_SLIDE))problems.push('tag_limit');
   if(problems.length)return {ok:false,problems,items:[]};
   let account;
-  try {account=await preflight(graph,expected);} catch {account={ok:false,problems:['account_check_failed']};}
+  const limited=error=>error?.message==='graph_rate_limited'||error?.status===429||[4,17,32,613,80002].includes(error?.code);
+  try {account=await preflight(graph,expected);} catch(error) {account={ok:false,problems:['account_check_failed',...(limited(error)?['graph_rate_limited']:[])]};}
   const views=new Map();
   const cafe24=async(no)=>{if(!views.has(no))views.set(no,await getCafe24Product(no).catch(()=>null));return views.get(no);};
   const items=[];
   for(const m of mappings) {
     const base={order:m.slideIndex,productNo:m.productNo??null,brand:m.brand??null};
+    // Past the time budget no new lookup starts; the product is reported unchecked (blocked), never assumed sellable.
+    if(clock()>deadline){items.push({...base,status:'CHECK_FAILED',reasons:['check_deadline_exceeded']});continue;}
     if(!Number.isInteger(m.productNo)){items.push({...base,status:'MAPPING_REQUIRED',reasons:['product_required']});continue;}
     let reasons;let tag=null;
     try {
@@ -97,7 +100,7 @@ export async function preflightProposal({proposal,manifest,graph,getCafe24Produc
       // Cafe24 has stock but Meta has no in-stock row for it: a catalog gap, not a sold-out product.
       else if(reasons.includes('no_in_stock_option'))reasons=reasons.map(r=>r!=='no_in_stock_option'?r:view.options.some(o=>o.available===true)?'meta_in_stock_option_missing':'cafe24_option_out_of_stock');
       if(tag?.status==='PROPOSED' && !tag.approval)reasons.push('approval_unverified');
-    } catch {reasons=['candidate_check_failed'];}
+    } catch(error) {reasons=['candidate_check_failed',...(limited(error)?['graph_rate_limited']:[])];}
     items.push({...base,status:preflightStatus(reasons),reasons,metaProductId:tag?.metaProductId??null});
   }
   const blocked=items.filter(i=>i.status!=='READY');

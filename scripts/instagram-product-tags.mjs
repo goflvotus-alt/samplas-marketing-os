@@ -50,7 +50,7 @@ export class GraphError extends Error {
 
 // getToken: async () => token (server: resolveMetaAccessToken). The token never leaves this closure.
 // onResult(error | null, token) sees every answered or failed request (token health in server.mjs).
-export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch, onResult = () => {} }) {
+export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fetch, onResult = () => {}, timeoutMs = 30_000 }) {
   const call = async (method, path, params = {}) => {
     let token;
     try { token = await getToken(); } catch { throw Object.assign(new GraphError(401, {}), { requestDispatched: false }); }
@@ -61,7 +61,7 @@ export function createGraphClient({ getToken, version = "v25.0", fetchImpl = fet
     (method === "GET" ? url.searchParams : body).set("access_token", token);
     let response;
     try {
-      response = await fetchImpl(url, method === "GET" ? { method } : { method, body });
+      response = await fetchImpl(url, method === "GET" ? { method, signal: AbortSignal.timeout(timeoutMs) } : { method, body, signal: AbortSignal.timeout(timeoutMs) });
     } catch {
       const e = new GraphError(0, { error: { message: "Graph request failed (network)" } });
       onResult(e, token);

@@ -4,7 +4,7 @@ import { captionSha256 } from './instagram-product-tag-runner.mjs';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const hashJson = value => captionSha256(JSON.stringify(value));
 
-export function publicationInputs({dropbox, preflightStore, productTags, graph, expected, readyRoot, now=Date.now}) {
+export function publicationInputs({dropbox, preflightStore, productTags, graph, expected, readyRoot, now=Date.now, stockBudgetMs=120_000}) {
   async function ready(folder) {
     const source=await dropbox.readFeedFolder(folder);
     if(source.location!=='READY'||source.path!==readyRoot+'/'+folder||source.manifest?.folderName!==folder)throw Error('READY_SOURCE_REQUIRED');
@@ -41,12 +41,21 @@ export function publicationInputs({dropbox, preflightStore, productTags, graph, 
         JSON.stringify(await revisions(source))===JSON.stringify(plan.revisions);
     },
     checkFreshApproval,
+    // Result object: the blocked products and their reasons are kept for the publish history and alerts.
     async checkLiveStock(plan) {
-      const response=await productTags.preflight({proposal:plan.mappingProposal,manifest:plan.manifest});
+      // Every approved tag product is checked (ready must equal the mapping count) within one time budget.
+      const response=await productTags.preflight({proposal:plan.mappingProposal,manifest:plan.manifest,deadline:Date.now()+stockBudgetMs});
       const stored=await preflightStore.get(plan.folderName);
-      return response.ok===true && response.ready===plan.mappingProposal.mappings.length && attestationMatches(stored,plan) &&
-        response.items.every(item=>item.status==='READY'&&stored.targets.some(target=>
+      const items=Array.isArray(response?.items)?response.items:[];
+      const ok=response.ok===true && response.ready===plan.mappingProposal.mappings.length && attestationMatches(stored,plan) &&
+        items.every(item=>item.status==='READY'&&stored.targets.some(target=>
           target.order===item.order&&target.productNo===item.productNo&&String(target.productId)===String(item.metaProductId)));
+      if(ok)return {ok:true};
+      const products=items.filter(item=>item.status!=='READY').map(item=>({order:item.order,productNo:item.productNo,status:item.status,reasons:item.reasons??[]}));
+      const accountProblems=response?.account?.ok===false?response.account.problems??[]:[];
+      const missing=plan.mappingProposal.mappings.length-items.length;
+      const reason=products.length?'product_not_ready':missing?'product_not_checked:'+missing:accountProblems.length?'account_check_failed':!attestationMatches(stored,plan)?'attestation_changed':'product_not_matched';
+      return {ok:false,reason,products,problems:[...(response?.problems??[]),...accountProblems]};
     },
     async checkDuplicate(plan) {
       const slot=Date.parse(plan.slotIso);

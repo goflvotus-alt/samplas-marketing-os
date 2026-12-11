@@ -392,10 +392,11 @@ test("server route: GET only, internal auth, raw detail + variants, existing Caf
   assert.match(block, /req\.method !== "GET"/);
   assert.match(block, /return json\(res, await fetchTagCafe24View\(productNo\)\);/);
   const fn = src.slice(src.indexOf("async function fetchTagCafe24View("), src.indexOf("async function fetchCafe24ProductDiscountPrice("));
-  assert.match(fn, /Promise\.all\(\[fetchCafe24ProductDetail\(Number\(productNo\)\), fetchCafe24ProductVariantsWithInventory\(Number\(productNo\)\)\]\)/);
+  assert.match(fn, /Promise\.all\(\[fetchCafe24ProductDetail\(Number\(productNo\), \{ signal \}\), fetchCafe24ProductVariantsWithInventory\(Number\(productNo\), \{ signal \}\)\]\)/);
+  assert.match(fn, /const signal = AbortSignal\.timeout\(20_000\);/, "tag stock lookups have a bounded wait");
   assert.match(fn, /return toTagCafe24View\(detail, variants\);/);
   assert.equal(fn.includes("fetchCafe24ProductCatalogRow("), false);
-  assert.match(fn, /if \(env\.CAFE24_PROXY_BASE_URL\)[\s\S]*\/api\/instagram-product-tags\/cafe24\/\$\{encodeURIComponent\(productNo\)\}`, \{ headers: cafe24ProxyHeaders\(\) \}/, "proxy mode asks the Render route, not Cafe24 directly");
+  assert.match(fn, /if \(env\.CAFE24_PROXY_BASE_URL\)[\s\S]*\/api\/instagram-product-tags\/cafe24\/\$\{encodeURIComponent\(productNo\)\}`, \{ headers: cafe24ProxyHeaders\(\), signal \}/, "proxy mode asks the Render route, not Cafe24 directly");
   assert.match(fn, /Number\(body\.productNo\) === Number\(productNo\) && Array\.isArray\(body\.options\)\) return body;\s*throw Object\.assign\([^\n]*\{ status: 502 \}\);/, "only a tag view for this product passes; anything else is 502");
   assert.match(src, /soldOut: String\(inv\.display_soldout \?\? variant\.sold_out \?\? "F"\)\.toUpperCase\(\) === "T"/, "shared normalizeCafe24ProductRow unchanged");
   assert.match(block, /\^\\d\+\$/);
