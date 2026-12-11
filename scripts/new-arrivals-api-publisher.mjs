@@ -162,17 +162,18 @@ export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurren
         }
       }
       const published = await findPublishedMedia(graph, { ...record, apiPublication:{mediaId:job.mediaId}, publish: { state: "PUBLISHED", mediaId: job.mediaId } }, { now: now(), expected });
-      if (published.state !== 'PUBLISHED') return { state: 'MEDIA_PINNED', reason: published.reason ?? published.state };
+      // Every result after media_publish carries the Meta media ID: the Picker shows "published" only from it.
+      if (published.state !== 'PUBLISHED') return { state: 'MEDIA_PINNED', mediaId: job.mediaId, reason: published.reason ?? published.state };
       const media = await resolveMedia(graph,job.mediaId,plan.manifest,expected);
       const childIds = media.slides?.map(slide=>String(slide.mediaId));
       if(!media.ok || JSON.stringify(childIds)!==JSON.stringify(published.childIds)) {
-        return {state:'MEDIA_PINNED',reason:'PUBLISHED_CHILD_ORDER_UNVERIFIED'};
+        return {state:'MEDIA_PINNED',mediaId:job.mediaId,reason:'PUBLISHED_CHILD_ORDER_UNVERIFIED'};
       }
       const apiPublication = {mediaId:job.mediaId, childIds};
       // The store must implement a create-or-match operation using the same lock as ordinary registration.
       await postStore.createOrMatch({ ...record, apiPublication, publish: published });
       const pinned = await postStore.get(record.folderName);
-      if(pinned?.apiPublication?.mediaId!==job.mediaId) return {state:'MEDIA_PINNED',reason:'TAG_RECORD_NOT_CONFIRMED'};
+      if(pinned?.apiPublication?.mediaId!==job.mediaId) return {state:'MEDIA_PINNED',mediaId:job.mediaId,reason:'TAG_RECORD_NOT_CONFIRMED'};
       await save({ state: 'REGISTERED' });
       return { state: job.state, mediaId: job.mediaId };
     });

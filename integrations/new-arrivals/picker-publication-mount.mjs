@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { mountPickerPublication } from './picker-publication.mjs';
 
@@ -9,6 +9,18 @@ export function newArrivalsCaption(meta) {
   if(!season)return '';
   return [`NEW ARRIVALS | ${season}`,'','SAMPLAS의 새로운 셀렉션을 소개합니다.','온·오프라인 스토어에서 만나보세요.','',
     'AVAILABLE NOW AT SAMPLAS','WWW.SAMPLAS.CO.KR'].join('\n');
+}
+
+async function localProgress(folder,saveRoot) {
+  const sidecar=await readFile(join(saveRoot,folder,'new-arrivals.json'),'utf8').then(JSON.parse).catch(()=>null);
+  const roots=process.env.NEW_ARRIVALS_UPLOADED_ROOTS_JSON?JSON.parse(process.env.NEW_ARRIVALS_UPLOADED_ROOTS_JSON):[join(dirname(saveRoot),'UPLOADED')];
+  let uploaded=null;
+  for(const root of roots){
+    const names=await readdir(root).catch(()=>[]);
+    const hit=names.find(name=>name===folder||name.replace(/^\d{8}-\d{6} /,'')===folder);
+    if(hit){uploaded=hit;break;}
+  }
+  return {ready:sidecar?{savedAt:sidecar.savedAt??null,slotIso:sidecar.slotIso??null,slides:sidecar.slides?.length??null}:null,uploaded,checkedAt:new Date().toISOString()};
 }
 
 export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}) {
@@ -59,7 +71,11 @@ export function attachPickerPublication(app,{saveRoot,mosCredential,tagProposal}
         if(preflight.status!==200||preflight.body.attested!==true||preflight.body.ready!==proposal.mappings.length)return {status:409,body:{error:'preflight_failed'}};
         return call('/api/new-arrivals/publications','POST',{...input,caption,proposal,slotIso:metadata.slotIso},120000);
       }
-      return call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder),method,method==='POST'?input:undefined);
+      if(method==='POST')return call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder),method,input);
+      // Status: Render's ledgers (detail=1, ignored by older Render) plus what only this Mac can see:
+      // the READY copy and whether the archive runner has moved it to UPLOADED.
+      const result=await call('/api/new-arrivals/publications?folder='+encodeURIComponent(folder)+'&detail=1','GET');
+      return {...result,body:{...result.body,local:await localProgress(folder,saveRoot)}};
     }
   });
 }
