@@ -46,8 +46,15 @@ ENDED, CANCELED). Registering the same document again changes nothing; other set
 - The complete Cafe24 issue ledger of the coupon must be supplied; an incomplete or inconsistent ledger is refused.
 - Only items with status `verified` whose issue number and member match the ledger become `CUSTOMER` (or `TEST`) rows of
   the action. Submitted, uncertain, failed, mismatch and unsent items are reported as skipped, never counted.
-- Ledger issues no imported action claims are stored as `EXCLUDED` (or `TEST`) with the reason. A later verified action
-  of the campaign may claim such a row; a row fixed as `TEST` stays `TEST`.
+- Ledger issues no imported action claims are stored as `EXCLUDED` (or `TEST`) with the reason.
+- A `CUSTOMER` row (claimed by an action) never changes campaign. A later verified action may claim an `EXCLUDED`
+  ledger-only row, of its own campaign or another one. A `TEST` row stays `TEST` with its reason, and only an action of
+  its own campaign may claim it; another campaign's claim is reported as a conflict.
+- Every claim writes the previous row to `audience_changes`. `audienceSummary(db, id, { asOf })` replays that history,
+  so a campaign's earlier counts (for example an exclusion later claimed by another campaign) stay reproducible and an
+  issue is never counted in two campaigns at the same time.
+- `audienceSummary` counts `issuedCouponCount` per CUSTOMER issue row and `uniqueCustomerCount` per distinct member
+  (one member may hold coupons of several coupon numbers); `testIssueCount` and `excludedIssueCount` are issue rows.
 - The test member list and the explicit test issue numbers in force at import are copied into each row
   (`import_basis`). Re-importing never reclassifies a row: differences are returned as conflicts.
 - An issue number belongs to one campaign only (`coupon_no, issue_no` key): another campaign's action is reported as a
@@ -61,15 +68,26 @@ ENDED, CANCELED). Registering the same document again changes nothing; other set
 `baselinePeriod(issuedAt, 90)` gives the 90 whole KST days before the issue day (issue 2026-12-11 → 2026-09-12 to
 2026-12-10). Orders placed on the issue day before the issue time are outside the baseline.
 
-`computeBaseline(audience, ordersByMember, period)` counts `CUSTOMER` rows only, and orders with `paid = T` and
-`canceled = F` at `actual_order_amount.payment_amount`, each order ID once. A member whose order read is incomplete makes
-buyer counts and totals null (never 0). Partial cancel/refund netting is UNVERIFIED. 90 days without an online order is
-not classified as first purchase or dormancy.
+`computeBaseline(audience, ordersByMember, period)` counts distinct `CUSTOMER` members, and orders with `paid = T` and
+`canceled = F` at `actual_order_amount.payment_amount` (the member tools' definition), each order ID once. It returns
+`issuedCouponCount`, `uniqueCustomerCount`, `buyers`, `nonBuyers`, `paidOrders`, `paidAmount`, `partialClaimOrders`,
+`readCompleteness` and `completeness`:
+
+- `PARTIAL`: some member's order read is incomplete; that member and every dependent total are null (never 0).
+- `UNVERIFIED`: an order with paid state other than T/F, a missing or unknown canceled state, a partial cancel
+  (`canceled = M`, net sales unverified) or an invalid payment amount; the member's counts or amount are null.
+- `INCONSISTENT`: the same order ID under two members; nothing is summed.
+- `COMPLETE` only when every member, order and amount is decided.
+
+Partial cancel/refund netting is UNVERIFIED. 90 days without an online order is not classified as first purchase or
+dormancy.
 
 ## Snapshots
 
 Points `BASELINE`, `D+n` and `DAILY:YYYY-MM-DD`; `reportingPoints(issuedAt)` gives D+0 … D+90 from the issue time.
-Saving the same point and calc version with the same content adds nothing. A different content (for example a cancel
+A snapshot is the result as computed at its as-of time and is never recalculated; the audience ledger is the current
+state. To compare, read the ledger at the snapshot time with `audienceSummary(..., { asOf })`. Saving the same point and
+calc version with the same content adds nothing. A different content (for example a cancel
 seen later) is stored as the next revision; earlier revisions stay readable through `snapshotHistory`.
 
 ## First campaign (design draft, not registered)

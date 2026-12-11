@@ -76,6 +76,10 @@ export function openAnalyticsStore(path, { create = false } = {}) {
       source TEXT NOT NULL, verified_at TEXT, imported_at TEXT NOT NULL, import_basis TEXT NOT NULL,
       PRIMARY KEY (coupon_no, issue_no)
     );
+    CREATE TABLE IF NOT EXISTS audience_changes (
+      coupon_no TEXT NOT NULL, issue_no TEXT NOT NULL, changed_at TEXT NOT NULL, from_campaign_id TEXT NOT NULL,
+      to_campaign_id TEXT NOT NULL, previous TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS snapshots (
       campaign_id TEXT NOT NULL, point TEXT NOT NULL, calc_version TEXT NOT NULL, revision INTEGER NOT NULL,
       as_of TEXT NOT NULL, collected_at TEXT NOT NULL, source TEXT NOT NULL, completeness TEXT NOT NULL,
@@ -240,10 +244,13 @@ export function importCampaignAudience(db, { couponStorePath, campaignId, action
         // First import wins; a row another (or later) import would classify differently is reported, never changed.
         const same = isDeepStrictEqual([cur.campaign_id, cur.action_id, cur.member_id, cur.issued_at, cur.expires_at, cur.classification, cur.test_issue, cur.exclusion_reason], fields);
         if (same || (cur.action_id && !r.actionId)) { result.unchanged++; continue; } // an action's claim is never undone by a ledger-only view
-        if (!cur.action_id && r.actionId) {
-          // A ledger-only row now claimed by a verified approved action (e.g. a later action of the campaign): it gains the
-          // action; a row fixed as TEST stays TEST with its original reason.
+        // A TEST row never leaves its campaign and never turns CUSTOMER: another campaign's claim is a conflict.
+        if (!cur.action_id && r.actionId && !(cur.test_issue === 1 && cur.campaign_id !== campaignId)) {
+          // A ledger-only row now claimed by a verified approved action (a later action of the same campaign, or another
+          // campaign's action that really issued it): it gains the action; a row fixed as TEST stays TEST with its
+          // original reason. The previous row is kept in audience_changes so earlier results stay reproducible.
           const keepTest = cur.test_issue === 1;
+          db.prepare("INSERT INTO audience_changes VALUES (?, ?, ?, ?, ?, ?)").run(couponNo, r.issueNo, iso(now), cur.campaign_id, campaignId, JSON.stringify(cur));
           db.prepare(`UPDATE audience SET campaign_id = ?, action_id = ?, member_id = ?, issued_at = ?, expires_at = ?, classification = ?, test_issue = ?,
             exclusion_reason = ?, source = ?, verified_at = ?, import_basis = ? WHERE coupon_no = ? AND issue_no = ? AND action_id IS NULL`)
             .run(campaignId, r.actionId, r.memberId, r.issuedAt, r.expiresAt, keepTest ? "TEST" : r.classification, keepTest ? 1 : (r.testIssue ? 1 : 0),
@@ -268,11 +275,23 @@ export function campaignAudience(db, campaignId) {
     classification: r.classification, testIssue: r.test_issue === 1, exclusionReason: r.exclusion_reason, source: r.source, verifiedAt: r.verified_at }));
 }
 
-// Default campaign view: counts only, no member IDs.
-export function audienceSummary(db, campaignId) {
-  const rows = db.prepare("SELECT classification, COUNT(*) AS n FROM audience WHERE campaign_id = ? GROUP BY classification").all(campaignId);
-  const count = c => rows.find(r => r.classification === c)?.n ?? 0;
-  return { campaignId, customers: count("CUSTOMER"), testIssues: count("TEST"), excluded: count("EXCLUDED") };
+// Audience rows as they stood at asOf (default now): rows imported by then, with later claims undone from audience_changes.
+function audienceRowsAt(db, asOf) {
+  const rows = new Map(db.prepare("SELECT * FROM audience WHERE imported_at <= ?").all(asOf).map(r => [`${r.coupon_no}:${r.issue_no}`, r]));
+  for (const c of db.prepare("SELECT * FROM audience_changes WHERE changed_at > ? ORDER BY changed_at DESC, rowid DESC").all(asOf)) {
+    const key = `${c.coupon_no}:${c.issue_no}`;
+    if (rows.has(key)) rows.set(key, JSON.parse(c.previous));
+  }
+  return [...rows.values()];
+}
+
+// Default campaign view: counts only, no member IDs. Coupons are counted per issue row, customers per distinct member
+// (one member may hold coupons of several coupon numbers). asOf reproduces the view at an earlier time.
+export function audienceSummary(db, campaignId, { asOf = new Date().toISOString() } = {}) {
+  const rows = audienceRowsAt(db, isoTime(asOf) ?? fail("VALIDATION_FAILED", "asOf must be an ISO time")).filter(r => r.campaign_id === campaignId);
+  const of = c => rows.filter(r => r.classification === c);
+  return { campaignId, asOf: isoTime(asOf), issuedCouponCount: of("CUSTOMER").length, uniqueCustomerCount: new Set(of("CUSTOMER").map(r => r.member_id)).size,
+    testIssueCount: of("TEST").length, excludedIssueCount: of("EXCLUDED").length };
 }
 
 // ---- Baseline (pure) -------------------------------------------------------------------------------------------
@@ -284,41 +303,62 @@ export function baselinePeriod(issuedAt, days = 90) {
     note: "issue-day orders before the issue time are not in the baseline" };
 }
 
-// ordersByMember: Map memberId -> { complete: boolean, orders: Cafe24 order rows } for the period. Counts a paid
-// (paid = T) and not canceled (canceled = F) order at actual_order_amount.payment_amount, like the member tools.
-// A member whose read is incomplete has buyer = null; totals that depend on it become null, never 0.
+// ordersByMember: Map memberId -> { complete: boolean, orders: Cafe24 order rows } for the period. Order definition as in
+// the member tools: paid = T and canceled = F, at actual_order_amount.payment_amount. Customers are distinct members
+// (CUSTOMER rows); each order ID counts once.
+// - A member whose read is incomplete: that member and every total depending on it are null (completeness PARTIAL).
+// - Paid state other than T/F, canceled state missing or unknown, or a partial cancel (canceled = M): the member's order
+//   count and amount are null, and buyer is null unless the member has a counted order (completeness UNVERIFIED).
+// - A counted order without a valid payment_amount: the member's amount is null (UNVERIFIED).
+// - The same order ID under two members: nothing is summed (completeness INCONSISTENT).
 // Member rows (with member IDs) are returned only with includeMembers, for internal checks; never for snapshots.
 export function computeBaseline(audience, ordersByMember, period, { includeMembers = false } = {}) {
-  const customers = audience.filter(a => a.classification === "CUSTOMER");
+  const customerRows = audience.filter(a => a.classification === "CUSTOMER");
+  const memberIds = [...new Set(customerRows.map(a => a.memberId))];
   const unverified = new Set(["partial cancel/refund netting is UNVERIFIED (payment_amount as Cafe24 sends it)",
     "90 days without an online order is not first purchase or dormancy"]);
-  const members = customers.map(a => {
-    const read = ordersByMember.get(a.memberId);
+  const owner = new Map();
+  let inconsistent = false, readPartial = false;
+  const members = memberIds.map(memberId => {
+    const read = ordersByMember.get(memberId);
     if (!read?.complete || !Array.isArray(read.orders)) {
+      readPartial = true;
       unverified.add("order history incomplete for some members");
-      return { memberId: a.memberId, buyer: null, paidOrders: null, paidAmount: null };
+      return { memberId, buyer: null, paidOrders: null, paidAmount: null, partialClaimOrders: null };
     }
-    const seen = new Set();
-    const counted = read.orders.filter(o => {
+    const counted = [];
+    let open = 0, partialClaimOrders = 0;
+    for (const o of read.orders) {
       const day = String(o.order_date ?? "").slice(0, 10);
-      if (!o.order_id || seen.has(o.order_id) || day < period.since || day > period.until) return false;
-      seen.add(o.order_id);
-      if (o.paid === "T" && !["T", "F"].includes(o.canceled)) unverified.add("an order with canceled other than T/F was left out");
-      return o.paid === "T" && o.canceled === "F";
-    });
+      if (!o.order_id || day < period.since || day > period.until) continue;
+      if (owner.has(o.order_id)) {
+        if (owner.get(o.order_id) !== memberId) { inconsistent = true; unverified.add("the same order_id appears under different members"); }
+        continue;
+      }
+      owner.set(o.order_id, memberId);
+      if (o.paid === "F") continue;
+      if (o.paid !== "T") { open++; unverified.add("an order whose paid state is not T/F"); continue; }
+      if (o.canceled === "F") counted.push(o);
+      else if (o.canceled === "M") { partialClaimOrders++; unverified.add("partial cancel (canceled = M): net sales UNVERIFIED"); }
+      else if (o.canceled !== "T") { open++; unverified.add("an order whose canceled state is missing or not T/F/M"); }
+    }
     const amounts = counted.map(o => {
-      const n = Number(o.actual_order_amount?.payment_amount);
-      return o.actual_order_amount?.payment_amount == null || o.actual_order_amount.payment_amount === "" || !Number.isFinite(n) ? null : Math.round(n);
+      const v = o.actual_order_amount?.payment_amount, n = Number(v);
+      return v == null || v === "" || !Number.isFinite(n) || n < 0 ? null : Math.round(n);
     });
-    if (amounts.includes(null)) unverified.add("an order without payment_amount");
-    return { memberId: a.memberId, buyer: counted.length > 0, paidOrders: counted.length,
-      paidAmount: amounts.includes(null) ? null : amounts.reduce((x, y) => x + y, 0) };
+    if (amounts.includes(null)) unverified.add("an order without a valid payment_amount");
+    const undecided = open + partialClaimOrders > 0;
+    return { memberId, buyer: counted.length ? true : undecided ? null : false, paidOrders: undecided ? null : counted.length,
+      paidAmount: undecided || amounts.includes(null) ? null : amounts.reduce((x, y) => x + y, 0), partialClaimOrders };
   });
-  const known = members.every(m => m.buyer !== null);
-  const sum = key => known && members.every(m => m[key] !== null) ? members.reduce((x, m) => x + m[key], 0) : null;
-  return { period, targets: customers.length, buyers: known ? members.filter(m => m.buyer).length : null,
-    nonBuyers: known ? members.filter(m => !m.buyer).length : null, paidOrders: sum("paidOrders"), paidAmount: sum("paidAmount"),
-    completeness: known ? "COMPLETE" : "PARTIAL", unverified: [...unverified], ...(includeMembers ? { members } : {}) };
+  const sum = key => !inconsistent && members.every(m => m[key] !== null) ? members.reduce((x, m) => x + m[key], 0) : null;
+  const known = !inconsistent && members.every(m => m.buyer !== null);
+  const paidOrders = sum("paidOrders"), paidAmount = sum("paidAmount");
+  const completeness = inconsistent ? "INCONSISTENT" : readPartial ? "PARTIAL" : known && paidOrders !== null && paidAmount !== null ? "COMPLETE" : "UNVERIFIED";
+  return { period, issuedCouponCount: customerRows.length, uniqueCustomerCount: memberIds.length,
+    buyers: known ? members.filter(m => m.buyer).length : null, nonBuyers: known ? members.filter(m => !m.buyer).length : null,
+    paidOrders, paidAmount, partialClaimOrders: sum("partialClaimOrders"), readCompleteness: readPartial ? "PARTIAL" : "COMPLETE", completeness,
+    unverified: [...unverified], ...(includeMembers ? { members } : {}) };
 }
 
 // ---- Snapshots -------------------------------------------------------------------------------------------------

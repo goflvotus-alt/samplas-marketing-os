@@ -161,12 +161,13 @@ test("baseline: 90 whole KST days before the issue day; reproduces 1 buyer, 9 no
   orders.set("goflvotus", { complete: true, orders: [order("20261010-0000009", "2026-10-10", 999000)] }); // test account: not counted
   const b = computeBaseline(audience, orders, period, { includeMembers: true });
   assert.equal(computeBaseline(audience, orders, period).members, undefined, "member rows only on request");
-  assert.deepEqual([b.targets, b.buyers, b.nonBuyers, b.paidOrders, b.paidAmount, b.completeness], [10, 1, 9, 2, 327000, "COMPLETE"]);
+  assert.deepEqual([b.issuedCouponCount, b.uniqueCustomerCount, b.buyers, b.nonBuyers, b.paidOrders, b.paidAmount, b.readCompleteness, b.completeness],
+    [10, 10, 1, 9, 2, 327000, "COMPLETE", "COMPLETE"]);
   assert.ok(b.unverified.some(u => /partial cancel\/refund netting is UNVERIFIED/.test(u)));
   // An incomplete read for one member: buyer counts and totals are null, never 0.
   orders.set("cust05", { complete: false, orders: [] });
   const partial = computeBaseline(audience, orders, period, { includeMembers: true });
-  assert.deepEqual([partial.buyers, partial.nonBuyers, partial.paidOrders, partial.paidAmount, partial.completeness], [null, null, null, null, "PARTIAL"]);
+  assert.deepEqual([partial.buyers, partial.nonBuyers, partial.paidOrders, partial.paidAmount, partial.readCompleteness, partial.completeness], [null, null, null, null, "PARTIAL", "PARTIAL"]);
   assert.equal(partial.members.find(m => m.memberId === "cust05").buyer, null);
   // A counted order without a payment amount: the amount is null, the order count stays.
   orders.set("cust05", { complete: true, orders: [order("20261012-0000007", "2026-10-12", 1, { actual_order_amount: {} })] });
@@ -247,10 +248,13 @@ test("integrity: a customer issue is never attributed to two campaigns; a TEST i
   const all = [...campaignAudience(f.db, GARAGE.campaignId), ...campaignAudience(f.db, "second-campaign")];
   assert.equal(all.filter(x => x.issueNo === issueNo(0)).length, 1);
   assert.equal(all.find(x => x.issueNo === issueNo(0)).actionId, ACTION);
-  const testRow = all.find(x => x.issueNo === TEST_ISSUE);
-  assert.deepEqual([testRow.classification, testRow.testIssue, testRow.actionId], ["TEST", true, "second-action"]);
-  assert.deepEqual(audienceSummary(f.db, GARAGE.campaignId), { campaignId: GARAGE.campaignId, customers: 10, testIssues: 0, excluded: 0 });
-  assert.equal(audienceSummary(f.db, "second-campaign").customers, 0);
+  // The TEST issue of the first campaign stays there, unclaimed: another campaign's claim is a conflict.
+  assert.ok(r.conflicts.some(c => c.issueNo === TEST_ISSUE));
+  const testRow = campaignAudience(f.db, GARAGE.campaignId).find(x => x.issueNo === TEST_ISSUE);
+  assert.deepEqual([testRow.classification, testRow.testIssue, testRow.actionId, testRow.exclusionReason], ["TEST", true, null, "test issue before the campaign (goflvotus)"]);
+  const { asOf, ...counts } = audienceSummary(f.db, GARAGE.campaignId);
+  assert.deepEqual(counts, { campaignId: GARAGE.campaignId, issuedCouponCount: 10, uniqueCustomerCount: 10, testIssueCount: 1, excludedIssueCount: 0 });
+  assert.equal(audienceSummary(f.db, "second-campaign").issuedCouponCount, 0);
 });
 
 test("privacy: snapshots refuse member IDs as keys or values; the default summaries carry counts only", t => {
@@ -262,4 +266,79 @@ test("privacy: snapshots refuse member IDs as keys or values; the default summar
   assert.throws(() => saveSnapshot(f.db, { ...base, payload: { buyerList: ["cust02"] } }), /must not carry member IDs/);
   assert.equal(saveSnapshot(f.db, { ...base, payload: { buyers: 1, paidAmount: 50000 } }).saved, true);
   assert.equal(/cust\d\d|goflvotus/.test(JSON.stringify(audienceSummary(f.db, GARAGE.campaignId))), false);
+});
+
+// ---- STEP 2-A final review ----
+test("counts: one member holding two coupons of a campaign is one customer and two coupons; orders and amounts count once", t => {
+  const f = fixture(t);
+  const OTHER = "6086973523300009999";
+  registerCampaign(f.db, { ...GARAGE, coupons: [...GARAGE.coupons, { couponNo: OTHER, termsSnapshot: null }] });
+  garageImport(f);
+  const store = openStore(f.couponStorePath);
+  store.prepare("INSERT INTO actions (id, kind, campaign, requester, input, terms, request_hash, created, expires, state, consumed) VALUES ('coupon2-action', 'issue', 'garage-receipt-final', 'op', '{}', ?, 'h', 0, 0, 'done', 1)")
+    .run(JSON.stringify({ couponNo: OTHER }));
+  store.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, result, updated) VALUES ('c2:cust01', 'coupon2-action', 0, ?, 'POST', 'p', '{}', 'h', 'verified', ?, 0)")
+    .run(JSON.stringify({ couponNo: OTHER, memberId: "cust01" }), JSON.stringify({ verification: { issueNo: "8000000000000000001" } }));
+  store.close();
+  const r = importCampaignAudience(f.db, { couponStorePath: f.couponStorePath, campaignId: GARAGE.campaignId, actionId: "coupon2-action", testMemberIds: [],
+    ledger: { complete: true, issuedCount: 1, rows: [{ coupon_no: OTHER, issue_no: "8000000000000000001", member_id: "cust01", issued_date: ISSUED_AT }] } });
+  assert.equal(r.inserted, 1);
+  const summary = audienceSummary(f.db, GARAGE.campaignId);
+  assert.deepEqual([summary.issuedCouponCount, summary.uniqueCustomerCount, summary.testIssueCount], [11, 10, 1]);
+  const order = (id, amount) => ({ order_id: id, order_date: "2026-10-01T12:00:00+09:00", paid: "T", canceled: "F", actual_order_amount: { payment_amount: String(amount) } });
+  const orders = new Map(CUSTOMERS.map(m => [m, { complete: true, orders: [] }]));
+  orders.set("cust01", { complete: true, orders: [order("20261001-0000001", 200000), order("20261001-0000002", 127000)] });
+  const b = computeBaseline(campaignAudience(f.db, GARAGE.campaignId), orders, baselinePeriod(ISSUED_AT));
+  assert.deepEqual([b.issuedCouponCount, b.uniqueCustomerCount, b.buyers, b.nonBuyers, b.paidOrders, b.paidAmount, b.completeness], [11, 10, 1, 9, 2, 327000, "COMPLETE"]);
+});
+
+test("baseline: the same order ID under two members is not summed; unknown paid or canceled state, partial cancel and bad amounts are never COMPLETE", () => {
+  const period = baselinePeriod(ISSUED_AT);
+  const audience = ["a01", "a02", "a03"].map(memberId => ({ memberId, classification: "CUSTOMER" }));
+  const order = (id, extra = {}) => ({ order_id: id, order_date: "2026-10-01T12:00:00+09:00", paid: "T", canceled: "F", actual_order_amount: { payment_amount: "1000" }, ...extra });
+  const run = byMember => computeBaseline(audience, new Map(Object.entries({ a01: [], a02: [], a03: [], ...byMember }).map(([m, o]) => [m, { complete: true, orders: o }])), period, { includeMembers: true });
+  const shared = run({ a01: [order("O-1")], a02: [order("O-1")] });
+  assert.deepEqual([shared.buyers, shared.paidOrders, shared.paidAmount, shared.completeness], [null, null, null, "INCONSISTENT"]);
+  assert.ok(shared.unverified.includes("the same order_id appears under different members"));
+  for (const [extra, reason] of [[{ paid: "M" }, /paid state/], [{ paid: undefined }, /paid state/], [{ canceled: undefined }, /canceled state/], [{ canceled: "X" }, /canceled state/]]) {
+    const b = run({ a02: [order("O-2", extra)] });
+    assert.deepEqual([b.buyers, b.paidOrders, b.paidAmount, b.completeness], [null, null, null, "UNVERIFIED"], JSON.stringify(extra));
+    assert.ok(b.unverified.some(u => reason.test(u)));
+  }
+  // A member with a counted order is a buyer even if another of its orders is undecided; counts and amounts stay null.
+  const mixed = run({ a02: [order("O-3"), order("O-4", { canceled: "M" })] });
+  assert.deepEqual([mixed.buyers, mixed.nonBuyers, mixed.paidOrders, mixed.paidAmount, mixed.partialClaimOrders, mixed.completeness], [1, 2, null, null, 1, "UNVERIFIED"]);
+  assert.ok(mixed.unverified.some(u => /canceled = M/.test(u)));
+  for (const amount of [undefined, "", "abc", "-5"]) {
+    const b = run({ a03: [order("O-5", { actual_order_amount: { payment_amount: amount } })] });
+    assert.deepEqual([b.buyers, b.paidOrders, b.paidAmount, b.completeness], [1, 1, null, "UNVERIFIED"], String(amount));
+  }
+});
+
+test("attribution: another campaign's verified action may claim a ledger-only issue; the earlier exclusion stays reproducible; no double counting", t => {
+  const f = fixture(t);
+  registerCampaign(f.db, GARAGE);
+  registerCampaign(f.db, { ...GARAGE, campaignId: "second-campaign", campaignName: "SECOND" });
+  f.ledger.rows.push(f.ledgerRow("7000000000000000009", "newcust"));
+  f.ledger.issuedCount = f.ledger.rows.length;
+  garageImport(f, { now: Date.parse("2026-12-12T00:00:00Z") });
+  assert.equal(audienceSummary(f.db, GARAGE.campaignId, { asOf: "2026-12-13T00:00:00Z" }).excludedIssueCount, 1);
+  const store = openStore(f.couponStorePath);
+  store.prepare("INSERT INTO actions (id, kind, campaign, requester, input, terms, request_hash, created, expires, state, consumed) VALUES ('second-action', 'issue', 'second-campaign', 'op', '{}', ?, 'h', 0, 0, 'done', 1)")
+    .run(JSON.stringify({ couponNo: COUPON }));
+  store.prepare("INSERT INTO items (key, action_id, seq, target, method, path, body, payload_hash, status, result, updated) VALUES ('s:newcust', 'second-action', 0, ?, 'POST', 'p', '{}', 'h', 'verified', ?, 0)")
+    .run(JSON.stringify({ couponNo: COUPON, memberId: "newcust" }), JSON.stringify({ verification: { issueNo: "7000000000000000009" } }));
+  store.close();
+  const r = importCampaignAudience(f.db, { couponStorePath: f.couponStorePath, campaignId: "second-campaign", actionId: "second-action", ledger: f.ledger, testMemberIds: [], now: Date.parse("2026-12-20T00:00:00Z") });
+  assert.equal(r.claimed, 1);
+  const later = { asOf: "2026-12-21T00:00:00Z" };
+  const now = [audienceSummary(f.db, GARAGE.campaignId, later), audienceSummary(f.db, "second-campaign", later)];
+  assert.deepEqual(now.map(x => [x.issuedCouponCount, x.excludedIssueCount, x.testIssueCount]), [[10, 0, 1], [1, 0, 0]]);
+  // As of before the claim: the first campaign's exclusion is reproduced and the second campaign has nothing.
+  const before = [audienceSummary(f.db, GARAGE.campaignId, { asOf: "2026-12-15T00:00:00Z" }), audienceSummary(f.db, "second-campaign", { asOf: "2026-12-15T00:00:00Z" })];
+  assert.deepEqual(before.map(x => [x.issuedCouponCount, x.excludedIssueCount, x.testIssueCount]), [[10, 1, 1], [0, 0, 0]]);
+  // The issue is a customer of exactly one campaign; CUSTOMER rows never move.
+  const all = [...campaignAudience(f.db, GARAGE.campaignId), ...campaignAudience(f.db, "second-campaign")];
+  assert.equal(all.filter(x => x.issueNo === "7000000000000000009").length, 1);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM audience_changes").get().n, 1);
 });
