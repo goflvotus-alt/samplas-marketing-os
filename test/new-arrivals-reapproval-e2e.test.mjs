@@ -10,7 +10,7 @@ import { marketingOsPublication } from '../scripts/marketing-os-publication.mjs'
 import { publicationInputs } from '../scripts/new-arrivals-publication-input.mjs';
 import { captionSha256, createPostStore } from '../scripts/instagram-product-tag-runner.mjs';
 import { attachPickerPublication } from '../integrations/new-arrivals/picker-publication-mount.mjs';
-import { bindPublicationApproval } from '../integrations/new-arrivals/picker-publication.mjs';
+import { bindPublicationApproval, publicationProgress } from '../integrations/new-arrivals/picker-publication.mjs';
 
 const folder = 'NEW-ARRIVALS-20991210', slotIso = '2099-12-10T20:00:00+09:00', slot = Date.parse(slotIso);
 const caption = 'NEW ARRIVALS | 26AW';
@@ -20,6 +20,7 @@ async function world(t) {
   const dir = await mkdtemp(join(tmpdir(), 'na-reapproval-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const saveRoot = join(dir, 'READY'), workDir = join(dir, 'work'), episode = join(saveRoot, folder);
+  const soldOut = new Set();
   let time = slot - 60 * 60_000, creates = 0, publishes = 0, published = null, record = null, sequence = 1000;
   const children = new Map();
   // Picker READY save: GRID + products in the order given; image bytes follow the product.
@@ -35,7 +36,7 @@ async function world(t) {
   const readManifest = async () => JSON.parse(await readFile(join(episode, 'manifest.json'), 'utf8'));
   const preflightStore = createPostStore(join(workDir, 'preflight'));
   const productStatus = proposal => ({ ok: true, ready: proposal.mappings.length,
-    items: proposal.mappings.map(m => ({ order: m.slideIndex, productNo: m.productNo, status: 'READY', metaProductId: 'M' + m.productNo })) });
+    items: proposal.mappings.map(m => ({ order: m.slideIndex, productNo: m.productNo, status: soldOut.has(m.productNo) ? 'NOT_SELLABLE' : 'READY', reasons: soldOut.has(m.productNo) ? ['cafe24_option_out_of_stock'] : [], metaProductId: 'M' + m.productNo })) });
   // Same binding and revoke-first order as createProductTagService.preflight (Cafe24/catalog lookups stubbed).
   const attestingPreflight = async ({ proposal, manifest, attest, schedule }) => {
     if (!attest) return productStatus(proposal);
@@ -116,7 +117,7 @@ async function world(t) {
     bindPublicationApproval(el('approve'), el('status'), output, () => ({ folderName: folder, slotIso, caption }), async () => true, picker);
     return async () => { await handlers.approve(); return output.textContent; };
   };
-  return { save, button, render, api, workDir, at: ms => { time = ms; }, counts: () => ({ creates, publishes }), record: () => record,
+  return { save, button, render, api, workDir, soldOut, at: ms => { time = ms; }, counts: () => ({ creates, publishes }), record: () => record,
     approval: async () => JSON.parse(await readFile(join(workDir, 'new-arrivals-api', 'approvals', folder + '.json'), 'utf8')) };
 }
 
@@ -173,4 +174,47 @@ test('publish outcome unknown keeps the episode locked against re-approval', asy
   await w.save([...products.slice(0, 18), 99001]);
   assert.equal(await (w.button())(), '게시 요청 미확인 · 상태 조회 필요');
   assert.equal((await w.approval()).mappingProposal.mappings.at(-1).productNo, products[18]);
+});
+
+test('a failed episode shows its cause in the Picker and can be re-approved; the missed slot never publishes later', async t => {
+  const w = await world(t);
+  await w.save(products);
+  assert.equal(await (w.button())(), 'QUEUED');
+  w.at(slot - 10 * 60_000);
+  await w.api.check(); await w.api.check();
+  const status = async () => (await w.render('https://mos.invalid/api/new-arrivals/publications?folder=' + folder + '&detail=1', { method: 'GET' })).json();
+  let body = await status();
+  assert.equal(body.detail.job.state, 'CONTAINERS_READY');
+  let view = publicationProgress(body);
+  assert.equal(view.stages[4].status, 'done');
+  assert.match(view.stages[4].text, /컨테이너 준비 완료/);
+  assert.match(view.summary.scheduled, /예약 완료/);
+  assert.equal(view.summary.published, '게시 전');
+  // Sold out right before publishing: whole post stops; the slot passes.
+  w.soldOut.add(products[18]);
+  for (let m = 0; m <= 11; m++) { w.at(slot + m * 60_000); await w.api.check(); }
+  assert.equal(w.counts().publishes, 0);
+  body = await status();
+  assert.equal(body.state, 'SLOT_MISSED');
+  assert.deepEqual([body.detail.failure.firstFailure.step, body.detail.failure.firstFailure.reason], ['publish', 'product_not_ready']);
+  view = publicationProgress(body);
+  assert.equal(view.stages[5].status, 'fail');
+  assert.match(view.stages[5].text, /원인: 게시 직전 점검 · 판매 불가 상품 있음 · 상품 16019/);
+  assert.match(view.firstFailure.text, /16019\(cafe24_option_out_of_stock\)/);
+  assert.ok(view.history.some(line => /게시 직전 재확인 실패 · 게시 직전 점검 · 판매 불가 상품 있음 · 상품 16019/.test(line)));
+  assert.ok(view.history.some(line => /게시 시각을 놓침/.test(line)));
+  assert.equal(view.summary.published, '게시 전');
+  assert.equal(JSON.stringify(body).includes('caption'), false);
+  // The failed episode is not locked: the Render re-approval gate accepts it and moves the old plan aside
+  // (the Picker then approves the moved date or a new time; a past slot itself is refused by the Picker gate).
+  const gate = await w.render('https://mos.invalid/api/instagram-product-tags/run', { method: 'POST',
+    body: JSON.stringify({ mode: 'preflight', attest: true, reapprove: true, proposal: { folderName: folder, mappings: [] }, manifest: {},
+      schedule: { slotIso: new Date(slot + 7 * 86400e3).toISOString(), captionSha256: 'x' } }) });
+  assert.notEqual((await gate.json()).error, 'api_publication_locked');
+  const aside = await readdir(join(w.workDir, 'new-arrivals-api', 'superseded'));
+  assert.equal(aside.length, 1);
+  assert.ok((await readdir(join(w.workDir, 'new-arrivals-api', 'superseded', aside[0]))).includes('job.json'));
+  // Past its slot window the old plan still never publishes.
+  await w.api.check();
+  assert.equal(w.counts().publishes, 0);
 });

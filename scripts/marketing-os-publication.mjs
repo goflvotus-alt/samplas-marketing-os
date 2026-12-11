@@ -16,7 +16,7 @@ const COMMITTED = new Set(['PUBLISHING','MEDIA_PINNED','REGISTERED','PUBLISH_OUT
 // providers are private server adapters. The request endpoint accepts no plan or token.
 export function marketingOsPublication({ workDir, version, enabled, authorize, getPageToken, getDropboxToken,
   readyRoot, checkReadyRevisions, checkFreshApproval, checkLiveStock, checkDuplicate,
-  tagService, expected, prepare, withJobLock, validateChromeClaim, readAttestation, fetchImpl = fetch, now = Date.now }) {
+  tagService, expected, prepare, withJobLock, validateChromeClaim, readAttestation, alert, fetchImpl = fetch, now = Date.now }) {
   const root = join(workDir,'new-arrivals-api');
   const loadPlan = async folder => {
     if(!episode.test(folder)) throw Error('INVALID_EPISODE');
@@ -29,13 +29,22 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
     const { identity } = validatePublication(plan,MAX_SLIDES);
     return identity===proof && await checkFreshApproval(plan);
   };
-  const sourceCurrent=async plan=>await checkReadyRevisions(plan) && await checkLiveStock(plan);
+  // Gates return {ok, reason, products, ms}: the first failing check is kept in the publish history.
+  const timed=async fn=>{const t=performance.now();const value=await fn();return [value,Math.round(performance.now()-t)];};
+  const sourceCurrent=async plan=>{
+    const [ready,readyMs]=await timed(()=>checkReadyRevisions(plan));
+    if(!ready)return {ok:false,reason:'ready_changed',ms:{ready:readyMs}};
+    const [raw,stockMs]=await timed(()=>checkLiveStock(plan));
+    const stock=raw&&typeof raw==='object'?raw:{ok:Boolean(raw),...(raw?{}:{reason:'product_not_ready'})};
+    return {...stock,ms:{ready:readyMs,stock:stockMs}};
+  };
   // Read under the job lock on every tick: a scheduler that loaded a plan before it was superseded stops here.
   const storedIdentity=folder=>loadPlan(folder).then(p=>validatePublication(p,MAX_SLIDES).identity).catch(()=>null);
   const approveCurrent=async plan=>{
     const {identity}=validatePublication(plan,MAX_SLIDES);
-    return await storedIdentity(plan.folderName)===identity && await validate(plan,identity) &&
-      (await checkDuplicate(plan))==='CLEAR';
+    if(await storedIdentity(plan.folderName)!==identity||!await validate(plan,identity))return {ok:false,reason:'approval_changed'};
+    const duplicate=await checkDuplicate(plan);
+    return duplicate==='CLEAR'?{ok:true}:{ok:false,reason:'duplicate_'+String(duplicate).toLowerCase()};
   };
   const tick=apiPublisher({
     stateRoot:join(root,'jobs'), graph,expected, now,maxSlides:MAX_SLIDES,withJobLock,
@@ -105,7 +114,8 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
   async function detail(folder) {
     if (!episode.test(folder)) return null;
     const read = path => readFile(path,'utf8').then(JSON.parse).catch(error=>error.code==='ENOENT'?null:Promise.reject(error));
-    const [request, plan, job, att, record] = await Promise.all([read(join(root,'queue',folder+'.request.json')),
+    const history = await readFile(join(root,'queue',folder+'.history.jsonl'),'utf8').catch(error=>error.code==='ENOENT'?'':Promise.reject(error));
+    const [request, status, plan, job, att, record] = await Promise.all([read(join(root,'queue',folder+'.request.json')), read(join(root,'queue',folder+'.status.json')),
       read(join(root,'approvals',folder+'.json')), read(join(root,'jobs',folder,'job.json')),
       readAttestation ? readAttestation(folder) : null, tagService.get(folder)]);
     const slides = plan?.manifest?.items?.length ?? null;
@@ -116,10 +126,14 @@ export function marketingOsPublication({ workDir, version, enabled, authorize, g
       job: job ? { state: job.state, children: job.children?.length ?? 0, slides, parent: Boolean(job.parent), published: Boolean(job.mediaId) } : null,
       tags: record ? { state: record.tags?.state ?? null, outcome: record.tags?.outcome ?? null, planned: record.tags?.counts?.planned ?? null,
         verified: record.tags?.counts?.verified ?? null, excluded: record.tags?.counts?.excluded ?? null, publish: record.publish?.state ?? null } : null,
+      // Cause of a failed check (#121): current step, reason and blocked products, the first failure of this approval
+      // and the last history lines. Product numbers and reason codes only.
+      failure: status ? { step: status.step ?? null, reason: status.reason ?? null, products: status.products ?? [], firstFailure: status.firstFailure ?? null } : null,
+      history: history.split('\n').filter(Boolean).slice(-8).map(line => { try { const h = JSON.parse(line); return { at: h.at, state: h.state, step: h.step ?? null, reason: h.reason ?? h.cause?.reason ?? null, products: (h.products ?? h.cause?.products ?? []).map(x => x.productNo) }; } catch { return null; } }).filter(Boolean),
       checkedAt: new Date(now()).toISOString()
     };
   }
-  const service = publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim,detail});
+  const service = publicationService({root:join(root,'queue'),loadPlan,validate,tick,authorize,enabled,now,preparePlan,validateChromeClaim,detail,alert});
   // Tag pre-check gate for /api/instagram-product-tags/run (mode preflight). An attestation for an episode the API
   // already holds is accepted only as an explicit Picker re-approval: the earlier approval and queue entry are
   // moved aside first (refused once publishing may have started). Anything else keeps api_publication_claimed.

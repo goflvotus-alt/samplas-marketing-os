@@ -13,15 +13,18 @@ if(save&&review){
   output.setAttribute('aria-live','polite');
   // Progress: eight stages from Render's ledgers and the Mac's READY/UPLOADED folders, refreshed automatically.
   const board=document.createElement('section'), head=document.createElement('p'), bar=document.createElement('progress');
-  const list=document.createElement('ol'), stamp=document.createElement('small');
+  const list=document.createElement('ol'), stamp=document.createElement('small'), facts=document.createElement('p');
+  const cause=document.createElement('p'), log=document.createElement('details'), logTitle=document.createElement('summary'), logList=document.createElement('ol');
+  facts.className='pub-facts';cause.className='pub-cause';cause.hidden=log.hidden=true;logTitle.textContent='실행 이력';log.append(logTitle,logList);
   board.className='pub-progress';head.className='pub-head';list.className='pub-stages';bar.hidden=true;
-  board.append(head,bar,list,stamp);
+  board.append(head,facts,bar,list,cause,log,stamp);
   if(!document.getElementById('pubProgressStyle')){
     const css=document.createElement('style');css.id='pubProgressStyle';
     css.textContent='.pub-progress{display:grid;gap:4px;margin:6px 0}.pub-head{margin:0;font-weight:600}.pub-progress progress{width:100%}'+
       '.pub-stages{margin:0;padding-left:18px;font-size:12px;display:grid;gap:2px}.pub-stages li[data-s=done]::marker{content:"✓ "}'+
       '.pub-stages li[data-s=active]::marker{content:"… "}.pub-stages li[data-s=wait]{opacity:.6}.pub-stages li[data-s=fail]{color:var(--danger,#e5484d);font-weight:600}'+
-      '.pub-stages li[data-s=fail]::marker{content:"✕ "}.pub-stages small{display:block;opacity:.8}';
+      '.pub-stages li[data-s=fail]::marker{content:"✕ "}.pub-stages small{display:block;opacity:.8}'+
+      '.pub-facts{margin:0;font-size:12px}.pub-cause{margin:0;font-size:12px;color:var(--danger,#e5484d)}.pub-progress details{font-size:12px}.pub-progress details ol{margin:0;padding-left:18px}';
     document.head.append(css);
   }
   group.append(summary,identity,caption,button,status,output,board);
@@ -35,6 +38,11 @@ if(save&&review){
       const li=document.createElement('li'), note=document.createElement('small');
       li.dataset.s=x.status;li.textContent=(i+1)+'. '+x.label+' — '+STAGE_KO[x.status];note.textContent=x.text;li.append(note);return li;
     }));
+    facts.textContent=[view.summary?.scheduled,view.summary?.published,view.summary?.tags].filter(Boolean).join(' | ');
+    cause.hidden=!view.firstFailure;
+    cause.textContent=view.firstFailure?`최초 실패 ${view.firstFailure.at} · ${view.firstFailure.state}${view.firstFailure.text?' · '+view.firstFailure.text:''}`:'';
+    log.hidden=!view.history?.length;
+    logList.replaceChildren(...(view.history??[]).map(line=>{const li=document.createElement('li');li.textContent=line;return li;}));
     stamp.textContent='마지막 갱신 '+new Date(at).toLocaleTimeString('ko-KR',{hour12:false})+(view.terminal?' · 자동 갱신 종료':' · 20초마다 자동 갱신');
   }
   async function refresh(){
