@@ -1,9 +1,9 @@
 import { publicationQueue } from './publication-queue.mjs';
 import { apiPublisherScheduler } from './api-publisher-scheduler.mjs';
 
-export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan, validateChromeClaim }) {
+export function publicationService({ root, loadPlan, validate, tick, authorize, enabled, now, preparePlan, validateChromeClaim, alert }) {
   if(typeof authorize!=='function'||typeof enabled!=='function')throw Error('GATES_REQUIRED');
-  const queue=publicationQueue({root,loadPlan,validate,now});
+  const queue=publicationQueue({root,loadPlan,validate,now,alert});
   const check=apiPublisherScheduler({...queue,tick,enabled});
   const handle=async ({req,url,readBody,reply})=>{
     const route='/api/new-arrivals/publications';

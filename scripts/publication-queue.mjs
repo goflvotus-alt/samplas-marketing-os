@@ -1,4 +1,5 @@
-import { mkdir, link, open, readFile, readdir, unlink, writeFile, rename } from 'node:fs/promises';
+import { appendFile, mkdir, link, open, readFile, readdir, unlink, writeFile, rename } from 'node:fs/promises';
+import { ALERT_STATES } from './publication-alerts.mjs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -9,7 +10,12 @@ async function read(path) {
   catch (error) { if (error.code==='ENOENT') return null; throw error; }
 }
 
-export function publicationQueue({ root, loadPlan, validate, now=Date.now }) {
+// States that mean the post did not go out (or its outcome is unknown); the first one is kept until a new approval.
+const FAILED = new Set(['SOURCE_OR_APPROVAL_CHANGED','SLOT_OR_APPROVAL_CHANGED','CHECK_FAILED','SLOT_MISSED','PUBLISH_OUTCOME_UNKNOWN',
+  'EXISTING_POST_RECORD','PLAN_CHANGED','LOCK_UNAVAILABLE','CONTAINERS_EXPIRED']);
+const DONE = new Set(['MEDIA_PINNED','REGISTERED']);
+
+export function publicationQueue({ root, loadPlan, validate, now=Date.now, alert=null, log=console }) {
   const file = (folder, suffix) => {
     if (!valid.test(folder)) throw Error('INVALID_EPISODE');
     return join(root,folder+suffix+'.json');
@@ -69,15 +75,49 @@ export function publicationQueue({ root, loadPlan, validate, now=Date.now }) {
     }
     return plans;
   }
+  // Alerts never block or fail the publisher: not awaited, every error swallowed and logged.
+  const send=message=>{try{Promise.resolve(alert(message)).catch(()=>log.error(`[NEW_ARRIVALS_API] alert failed ${message.folder} ${message.value.state}`));}
+    catch{log.error(`[NEW_ARRIVALS_API] alert failed ${message.folder} ${message.value.state}`);}};
+  // Latest state plus the first failure (kept until a new approval) and an append-only history line whenever the
+  // state, step or reason changes. Alerts go out from here, so they do not depend on the Mac.
   async function report(folder,result){
     const path=file(folder,'.status'), tmp=path+'.'+randomUUID();
-    const request=await record(folder);
+    const request=await record(folder), previous=await status(folder);
     const missed=result.state==='NOT_DUE_OR_DISABLED' && request && now()>Date.parse(request.slotIso)+10*60_000;
-    const value={state:missed?'SLOT_MISSED':result.state, ...(result.mediaId?{mediaId:result.mediaId}:{}),updatedAt:new Date(now()).toISOString()};
+    const at=new Date(now()).toISOString(), state=missed?'SLOT_MISSED':result.state;
+    const detail={...(result.step?{step:result.step}:{}),...(result.reason?{reason:String(result.reason).slice(0,160)}:{}),
+      ...(Array.isArray(result.products)&&result.products.length?{products:result.products.slice(0,20)}:{}),...(result.ms?{ms:result.ms}:{})};
+    const sameApproval=previous?.approvalHash===request?.approvalHash;
+    const firstFailure=(sameApproval&&previous?.firstFailure)||(FAILED.has(state)?{at,state,...detail}:undefined);
+    const value={state,...(result.mediaId?{mediaId:result.mediaId}:{}),updatedAt:at,...detail,
+      ...(request?{approvalHash:request.approvalHash}:{}),...(firstFailure?{firstFailure}:{})};
     await writeFile(tmp,JSON.stringify(value),{flag:'wx',mode:0o600,flush:true});
     await rename(tmp,path);
+    const changed=!previous||previous.state!==state||previous.step!==detail.step||previous.reason!==detail.reason;
+    if(changed){
+      const cause=!detail.reason&&FAILED.has(state)&&firstFailure?{cause:{state:firstFailure.state,step:firstFailure.step,reason:firstFailure.reason,products:firstFailure.products}}:{};
+      await appendFile(join(root,folder+'.history.jsonl'),JSON.stringify({at,state,...detail,...cause})+'\n',{mode:0o600});
+      log.info(`[NEW_ARRIVALS_API] ${folder} ${state}${detail.step?' step='+detail.step:''}${detail.reason?' reason='+detail.reason:''}${detail.products?' products='+detail.products.map(p=>p.productNo).join(','):''}`);
+    }
+    if(alert&&request&&ALERT_STATES.has(state)){
+      const key=[request.approvalHash,DONE.has(state)?'published':state].join(':');
+      send({folder,slotIso:request.slotIso,key,value});
+    }
   }
-  return {request,listApprovedPlans,report,status,record,
+  // Runs on every scheduler check, even while a previous check is still busy: a post that is not published two
+  // minutes after its slot is reported once, whatever is holding the publisher.
+  async function watch(){
+    if(!alert)return;
+    const names=await readdir(root).catch(error=>error.code==='ENOENT'?[]:Promise.reject(error));
+    for(const name of names.filter(x=>/^NEW-ARRIVALS-\d{8}\.request\.json$/.test(x))){
+      const folder=name.slice(0,-'.request.json'.length), r=await record(folder), s=await status(folder);
+      if(!r||DONE.has(s?.state)||s?.mediaId)continue;
+      const slot=Date.parse(r.slotIso);
+      if(now()<slot+2*60_000||now()>slot+24*3600e3)continue;
+      send({folder,slotIso:r.slotIso,key:r.approvalHash+':not-published',value:{...(s??{}),state:'NOT_PUBLISHED_AFTER_SLOT',updatedAt:new Date(now()).toISOString()}});
+    }
+  }
+  return {request,listApprovedPlans,report,watch,status,record,
     owner:folder=>read(file(folder,'.owner')),
     claimChrome:async({folderName,slotIso,captionSha256})=>{
       if(!/^[a-f0-9]{64}$/.test(captionSha256??'')||!(Date.parse(slotIso)>now()))throw Error('INVALID_CHROME_CLAIM');

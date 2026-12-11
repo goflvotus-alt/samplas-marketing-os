@@ -120,9 +120,11 @@ test('prepare binds the real READY image bytes and stored targets; changed stock
   assert.equal(await ports.checkReadyRevisions(plan),true);
   bytes='replacement';
   assert.equal(await ports.checkReadyRevisions(plan),false);
-  assert.equal(await ports.checkLiveStock(plan),true);
+  assert.deepEqual(await ports.checkLiveStock(plan),{ok:true});
   stock=false;
-  assert.equal(await ports.checkLiveStock(plan),false);
+  const blocked=await ports.checkLiveStock(plan);
+  assert.equal(blocked.ok,false);
+  assert.ok(blocked.reason);
   feed={data:[{caption:'final',timestamp:'2026-12-06T11:00:00Z'}]};
   assert.equal(await ports.checkDuplicate(plan),'CLEAR');
   feed.data.push({caption:'final',timestamp:slot});

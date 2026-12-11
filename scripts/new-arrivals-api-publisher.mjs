@@ -64,6 +64,14 @@ export function validatePublication(plan, maxSlides) {
 export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurrent, approveCurrent, postStore,
   maxSlides, now = Date.now, recoverPublishedId = async () => null, withJobLock }) {
   if (typeof sourceCurrent !== 'function' || typeof approveCurrent !== 'function') throw new Error('LIVE_GATES_REQUIRED');
+  const asResult = value => value && typeof value === 'object' ? value : { ok: Boolean(value) };
+  // Source (READY + live stock) then approval (+ duplicate); the first failure carries its reason and timings.
+  const gates = async plan => {
+    const source = asResult(await sourceCurrent(plan));
+    if (!source.ok) return { ...source, reason: source.reason ?? 'source_changed' };
+    const approval = asResult(await approveCurrent(plan));
+    return approval.ok ? { ok: true, ms: source.ms } : { ...approval, reason: approval.reason ?? 'approval_changed', ms: source.ms };
+  };
   return async function tick(plan, { allowPublish = false, allowPrepare = false } = {}) {
     const { record, items, identity } = validatePublication(plan, maxSlides);
     const dir = join(stateRoot, record.folderName);
@@ -97,36 +105,52 @@ export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurren
       if (!job.mediaId) {
         const time = now(), slot = Date.parse(record.slotIso);
         if ((!allowPublish && !allowPrepare) || time < slot - 15 * 60_000 || time > slot + 10 * 60_000) return { state: 'NOT_DUE_OR_DISABLED' };
-        if (!await sourceCurrent(plan) || !await approveCurrent(plan)) return { state: 'SOURCE_OR_APPROVAL_CHANGED' };
         const status = async id => (await graph.get(id, { fields: 'status_code' })).status_code;
-        const tracked = [...job.children, ...(job.parent ? [job.parent] : [])];
-        for (const id of tracked) {
-          const code = await status(id);
-          if (code === 'EXPIRED' || code === 'ERROR') {
-            // No publish request has been attempted for this generation.
-            await save({ state: 'PREPARING', children: [], parent: null });
-            break;
+        if (job.state !== 'CONTAINERS_READY') {
+          // Preparation: READY, live stock and approval are checked once per tick only until the containers exist.
+          const gate = await gates(plan);
+          if (!gate.ok) return { state: 'SOURCE_OR_APPROVAL_CHANGED', step: 'prepare', ...gate };
+          const tracked = [...job.children, ...(job.parent ? [job.parent] : [])];
+          for (const id of tracked) {
+            const code = await status(id);
+            if (code === 'EXPIRED' || code === 'ERROR') {
+              // No publish request has been attempted for this generation.
+              await save({ state: 'PREPARING', children: [], parent: null });
+              break;
+            }
           }
+          for (const item of items.slice(job.children.length)) {
+            const url = await linkFor(record.folderName, item.savedAsset, plan.revisions[item.order-1]);
+            if (new URL(url).protocol !== 'https:') throw new Error('INVALID_IMAGE_URL');
+            const child = await graph.post(`${expected.igUserId}/media`, { image_url: url, is_carousel_item: true });
+            if (!idPattern.test(child?.id ?? '')) throw new Error('CHILD_ID_MISSING');
+            await save({ children: [...job.children, String(child.id)] });
+          }
+          for (const id of job.children) if (await status(id) !== 'FINISHED') return { state: 'WAITING_FOR_CHILDREN', step: 'containers' };
+          if (!job.parent) {
+            const parent = await graph.post(`${expected.igUserId}/media`, {
+              media_type: 'CAROUSEL', caption: plan.caption, children: job.children.join(',')
+            });
+            if (!idPattern.test(parent?.id ?? '')) throw new Error('PARENT_ID_MISSING');
+            await save({ parent: String(parent.id), state: 'PARENT_CREATED' });
+          }
+          if (await status(job.parent) !== 'FINISHED') return { state: 'WAITING_FOR_PARENT', step: 'containers' };
+          await save({ state: 'CONTAINERS_READY', preparedAt: new Date(now()).toISOString() });
+        } else {
+          // Containers are ready: until the slot only the parent is polled (one Graph read per tick), no stock re-check.
+          const code = await status(job.parent);
+          if (code === 'EXPIRED' || code === 'ERROR') {
+            await save({ state: 'PREPARING', children: [], parent: null });
+            return { state: 'CONTAINERS_EXPIRED', step: 'containers', reason: code.toLowerCase() };
+          }
+          if (code !== 'FINISHED') return { state: 'WAITING_FOR_PARENT', step: 'containers' };
         }
-        for (const item of items.slice(job.children.length)) {
-          const url = await linkFor(record.folderName, item.savedAsset, plan.revisions[item.order-1]);
-          if (new URL(url).protocol !== 'https:') throw new Error('INVALID_IMAGE_URL');
-          const child = await graph.post(`${expected.igUserId}/media`, { image_url: url, is_carousel_item: true });
-          if (!idPattern.test(child?.id ?? '')) throw new Error('CHILD_ID_MISSING');
-          await save({ children: [...job.children, String(child.id)] });
-        }
-        for (const id of job.children) if (await status(id) !== 'FINISHED') return { state: 'WAITING_FOR_CHILDREN' };
-        if (!job.parent) {
-          const parent = await graph.post(`${expected.igUserId}/media`, {
-            media_type: 'CAROUSEL', caption: plan.caption, children: job.children.join(',')
-          });
-          if (!idPattern.test(parent?.id ?? '')) throw new Error('PARENT_ID_MISSING');
-          await save({ parent: String(parent.id), state: 'PARENT_CREATED' });
-        }
-        if (await status(job.parent) !== 'FINISHED') return { state: 'WAITING_FOR_PARENT' };
         if (!allowPublish || now() < slot) return { state: 'READY_TO_PUBLISH' };
-        if (!await sourceCurrent(plan) || !await approveCurrent(plan) || await postStore.get(record.folderName) ||
-            now() > slot + 10 * 60_000) return { state: 'SLOT_OR_APPROVAL_CHANGED' };
+        // Publish gate: READY, live stock (any product not sellable stops the whole post), approval, duplicate, time.
+        const gate = await gates(plan);
+        if (!gate.ok) return { state: 'SLOT_OR_APPROVAL_CHANGED', step: 'publish', ...gate };
+        if (await postStore.get(record.folderName)) return { state: 'SLOT_OR_APPROVAL_CHANGED', step: 'publish', reason: 'tag_record_exists' };
+        if (now() > slot + 10 * 60_000) return { state: 'SLOT_OR_APPROVAL_CHANGED', step: 'publish', reason: 'window_closed_during_checks', ms: gate.ms };
         await save({ state: 'PUBLISHING' });
         try {
           const response = await graph.post(`${expected.igUserId}/media_publish`, { creation_id: job.parent });
@@ -134,7 +158,7 @@ export function apiPublisher({ stateRoot, graph, expected, linkFor, sourceCurren
           await save({ state: 'MEDIA_PINNED', mediaId: String(response.id) });
         } catch {
           await save({ state: 'PUBLISH_OUTCOME_UNKNOWN' });
-          return { state: 'PUBLISH_OUTCOME_UNKNOWN' };
+          return { state: 'PUBLISH_OUTCOME_UNKNOWN', step: 'publish' };
         }
       }
       const published = await findPublishedMedia(graph, { ...record, apiPublication:{mediaId:job.mediaId}, publish: { state: "PUBLISHED", mediaId: job.mediaId } }, { now: now(), expected });

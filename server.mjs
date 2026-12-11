@@ -61,6 +61,7 @@ import { generateWeeklyInstagramReport } from "./scripts/instagram-weekly-report
 import { createGraphClient, toTagCafe24View, SAMPLAS_META } from "./scripts/instagram-product-tags.mjs";
 import { createFeedDropbox, createPostStore, createProductTagService } from "./scripts/instagram-product-tag-runner.mjs";
 import { publishStatus } from "./scripts/instagram-publish-status.mjs";
+import { telegramAlerts, tagAlertFor } from "./scripts/publication-alerts.mjs";
 import { marketingOsPublication } from "./scripts/marketing-os-publication.mjs";
 import { publicationInputs } from "./scripts/new-arrivals-publication-input.mjs";
 import { NEW_FEED } from "./scripts/feed-path-policy.mjs";
@@ -203,12 +204,14 @@ const productTagPreflightStore = createPostStore(join(workDir, "instagram-produc
 const productTags = createProductTagService({
   graph: productTagGraph,
   dropbox: productTagDropbox,
-  getCafe24Product: (productNo) => fetchTagCafe24View(productNo),
+  getCafe24Product: (productNo, options) => fetchTagCafe24View(productNo, options),
   store: createPostStore(join(workDir, "instagram-product-tags", "posts")),
   preflightStore: productTagPreflightStore,
   env
 });
 const apiReadyRoot = NEW_FEED + "/READY";
+// Telegram alerts sent by this server (independent of the Mac); off unless both settings exist.
+const newArrivalsAlert = telegramAlerts({ token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, dir: join(workDir, "new-arrivals-api", "alerts") });
 const apiPublication = marketingOsPublication({
   workDir, version: graphVersion, readyRoot: apiReadyRoot, expected: SAMPLAS_META, tagService: productTags,
   enabled: () => env.NEW_ARRIVALS_API_PUBLISH === "on" && !metaGraphProxyMode() &&
@@ -222,6 +225,7 @@ const apiPublication = marketingOsPublication({
     return page.access_token;
   },
   getDropboxToken: () => getDropboxAccessToken({env}),
+  alert: newArrivalsAlert,
   validateChromeClaim: async ({folderName,slotIso,captionSha256}) => {
     if(!/^NEW-ARRIVALS-\d{8}$/.test(folderName??'')||!Number.isFinite(Date.parse(slotIso)))return false;
     const att=await productTagPreflightStore.get(folderName);
@@ -1927,6 +1931,8 @@ const server = isMainModule ? createServer(async (req, res) => {
   // NEW ARRIVALS automatic tags: off unless INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO=on. Pre-schedule-checked records only.
   if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO === "on") setInterval(() => productTags.newArrivalsTick().then((runs) => {
     for (const r of runs) {
+      const tagAlert = newArrivalsAlert && tagAlertFor(r);
+      if (tagAlert) Promise.resolve(newArrivalsAlert(tagAlert)).catch(() => console.error(`[PRODUCT_TAGS] alert failed ${r.folderName}`));
       const t = r.record?.tags;
       if (r.record?.publish?.state === "MISMATCH") console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} publish MISMATCH ${r.record.publish.reason}`);
       else if (r.step?.startsWith("new_arrivals_")) console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} ${r.step}`);
@@ -3847,11 +3853,11 @@ async function fetchCafe24ManufacturerList() {
   return manufacturers;
 }
 
-async function fetchCafe24ProductDetail(productNo) {
+async function fetchCafe24ProductDetail(productNo, options = {}) {
   if (env.CAFE24_PROXY_BASE_URL) {
     const base = env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "");
     const url = new URL(`${base}/api/cafe24/products/${encodeURIComponent(productNo)}`);
-    const response = await fetch(url, { headers: cafe24ProxyHeaders() });
+    const response = await fetch(url, { headers: cafe24ProxyHeaders(), signal: options.signal });
     const text = await response.text();
     let body;
     try {
@@ -3870,7 +3876,7 @@ async function fetchCafe24ProductDetail(productNo) {
     return body.product || {};
   }
   const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin/products/${productNo}`);
-  const body = await cafe24FetchJson(url);
+  const body = await cafe24FetchJson(url, options);
   if (body.error) throw body.error;
   return body.product || {};
 }
@@ -3878,15 +3884,17 @@ async function fetchCafe24ProductDetail(productNo) {
 // Shopping tags: per-option sellability of one product (see toTagCafe24View). Raw detail + variants, not
 // fetchCafe24ProductCatalogRow: its row reads display_soldout as sold out and swallows read errors.
 // Proxy mode (local runner): the Render service owns the Cafe24 token, so ask its same route.
-async function fetchTagCafe24View(productNo) {
+// Bounded wait (stock checks run right before a scheduled publish): 20 s per product, 429 back-off included.
+async function fetchTagCafe24View(productNo, options = {}) {
+  const signal = options.signal ? AbortSignal.any([AbortSignal.timeout(20_000), options.signal]) : AbortSignal.timeout(20_000);
   if (env.CAFE24_PROXY_BASE_URL) {
-    const response = await fetch(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/instagram-product-tags/cafe24/${encodeURIComponent(productNo)}`, { headers: cafe24ProxyHeaders() });
+    const response = await fetch(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/instagram-product-tags/cafe24/${encodeURIComponent(productNo)}`, { headers: cafe24ProxyHeaders(), signal });
     const body = await response.json().catch(() => null);
     // Only a tag view for this product passes; anything else (non-OK, non-JSON, null, error body) is a 502.
     if (response.ok && body && Number(body.productNo) === Number(productNo) && Array.isArray(body.options)) return body;
     throw Object.assign(new Error(typeof body?.error === "string" ? body.error : `Cafe24 proxy error ${response.status}`), { status: 502 });
   }
-  const [detail, variants] = await Promise.all([fetchCafe24ProductDetail(Number(productNo)), fetchCafe24ProductVariantsWithInventory(Number(productNo))]);
+  const [detail, variants] = await Promise.all([fetchCafe24ProductDetail(Number(productNo), { signal }), fetchCafe24ProductVariantsWithInventory(Number(productNo), { signal })]);
   return toTagCafe24View(detail, variants);
 }
 
@@ -3920,11 +3928,11 @@ async function fetchCafe24ProductDiscountPrice(productNo) {
 }
 
 
-async function fetchCafe24ProductVariantsWithInventory(productNo) {
+async function fetchCafe24ProductVariantsWithInventory(productNo, options = {}) {
   const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin/products/${productNo}/variants`);
   url.searchParams.set("limit", "100");
   url.searchParams.set("embed", "inventories");
-  const body = await cafe24FetchJson(url);
+  const body = await cafe24FetchJson(url, options);
   if (body.error) throw body.error;
   return body.variants || [];
 }

@@ -342,7 +342,7 @@ export function createFeedDropbox({ getToken, fetchImpl = fetch, feedDir = FEED_
   const owners = legacyFolders instanceof Set ? legacyFolders : legacyOwners(legacyFolders);
   const auth = async () => ({ Authorization: `Bearer ${await getToken()}` });
   const download = async (path) => {
-    const response = await fetchImpl("https://content.dropboxapi.com/2/files/download", { method: "POST", headers: { ...(await auth()), "Dropbox-API-Arg": asciiSafeJson({ path }) } });
+    const response = await fetchImpl("https://content.dropboxapi.com/2/files/download", { method: "POST", signal: AbortSignal.timeout(30000), headers: { ...(await auth()), "Dropbox-API-Arg": asciiSafeJson({ path }) } });
     const text = await response.text();
     if (response.status === 409 && /not_found/.test(text)) return null;
     if (!response.ok) throw new Error(`Dropbox download failed (${response.status})`);
@@ -352,7 +352,7 @@ export function createFeedDropbox({ getToken, fetchImpl = fetch, feedDir = FEED_
     const names = [];
     let url = "https://api.dropboxapi.com/2/files/list_folder", body = { path, recursive: false, include_deleted: false };
     for (;;) {
-      const response = await fetchImpl(url, { method: "POST", headers: { ...(await auth()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const response = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(30000), headers: { ...(await auth()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (response.status === 409) {
         const error = await response.text();
         if (/not_found/.test(error)) return [];
@@ -653,6 +653,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     const catalogReads = new Map();
     const request = async (method, args) => {
       if (now() < graphCooldownUntil) throw Object.assign(new Error("graph_rate_limited"), { status: 429, requestDispatched: false });
+      if (args[2]?.signal?.aborted) throw Object.assign(new Error("check_deadline_exceeded"), { requestDispatched: false });
       try { return await graph[method](...args); }
       catch (error) {
         if (isRateLimited(error)) {
@@ -663,19 +664,19 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       }
     };
     return {
-      get: (path, params) => {
+      get: (path, params, options) => {
         // Media ownership, feed and product-tag reads must always be fresh.
         const catalogPath = path.endsWith("/catalog_product_search") || path.endsWith("/products") || params?.fields === "product_group{id,retailer_id}";
-        if (!catalogPath) return request("get", [path, params]);
+        if (!catalogPath) return request("get", [path, params, options]);
         const key = JSON.stringify([path, params]);
-        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params]));
+        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params, options]));
         return catalogReads.get(key);
       },
       post: (...args) => request("post", args)
     };
   };
-  const preflightCheck = async ({ proposal, manifest, attest = false, schedule } = {}) => {
-    const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now() });
+  const preflightCheck = async ({ proposal, manifest, attest = false, schedule, deadline } = {}) => {
+    const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now(), ...(deadline ? { deadline } : {}) });
     if (!attest) return check();
     if (!NEW_ARRIVALS_RE.test(String(proposal?.folderName))) return { ok: false, problems: ["attestation_folder_invalid"], items: [] };
     return serial(proposal.folderName, async () => {
