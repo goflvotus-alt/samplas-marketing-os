@@ -100,7 +100,7 @@ export const COUPON_WRITE_TOOLS = [
     name: "preview_coupon_issue", title: "Preview issuing a coupon to exact members",
     description: "Check the coupon is ACTIVE target-issue (M), each member exists and is not blacklisted, and the Cafe24 issue ledger shows no issue of this coupon to the member. Accepts up to 100 IDs. Duplicate and ineligible IDs are excluded from the single approval. Batch requires confirmed email OFF; SMS is disabled. Writes nothing.",
     input: strict({ campaignId, couponNo, memberIds: { type: "array", minItems: 1, maxItems: MAX_ISSUE_MEMBERS, items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$" } },
-      nativeBulk: { type: "boolean", description: "Live test only (default false): one Cafe24 POST with a member_id array. Only a TEST coupon and 2-11 members, each in the server test member list; any excluded member blocks the whole approval." } },
+      nativeBulk: { type: "boolean", description: "Default false: one Cafe24 POST with a member_id array of 2-11 members; any excluded member blocks the whole approval. Test mode: a TEST coupon and only server-listed test members. Customer mode: only when the server enables it, an ACTIVE exact M/M coupon with issue email OFF, never a TEST coupon." } },
       ["campaignId", "couponNo", "memberIds"]),
     requiredScopes: ["coupon:issue"], annotations: preview,
     run: (args, _up, ctx) => guarded("preview_coupon_issue", async () => previewResult("preview_coupon_issue", await flowOf(ctx).preview("issue", args, ctx)))

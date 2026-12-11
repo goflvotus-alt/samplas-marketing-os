@@ -308,7 +308,7 @@ const server = isMainModule ? createServer(async (req, res) => {
       downloadWritesEnabled: env.COUPON_DOWNLOAD_WRITES === "on",
       claim: (key, hash, downloadWritesEnabled) =>
         claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash, Date.now(), downloadWritesEnabled,
-          parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS)),
+          parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS), env.COUPON_NATIVE_BULK_CUSTOMERS === "on"),
       cafe24Write: cafe24CouponWrite });
     // STEP 07-G approval page: personal passkeys (WebAuthn, Touch ID) enrolled with a one-time shell invite
     // (scripts/coupon-passkey-admin.mjs). Loopback, Basic/Bearer credentials and the MCP bearer never approve.
