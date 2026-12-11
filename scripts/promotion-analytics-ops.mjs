@@ -19,8 +19,9 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
   AnalyticsError, SCHEMA_VERSION, analyticsStorePath, audienceSummary, backupAnalyticsStore, baselinePeriod, computeBaseline,
-  getCampaign, importCampaignAudience, initAnalyticsStore, normalizeCampaign, openAnalyticsStore, planAudience, registerCampaign,
-  saveSnapshot, snapshotHistory, tx
+  baselineMemberCounts, baselineMemberStatus, baselineStatusOf, campaignAudience, getCampaign, importCampaignAudience, initAnalyticsStore,
+  normalizeCampaign, openAnalyticsStore, openAnalyticsStoreReadOnly, planAudience, registerCampaign, saveBaselineMembers, saveSnapshot,
+  snapshotHistory, tx
 } from "./promotion-analytics.mjs";
 import { couponTermsOf, parseTestReleaseMembers } from "./coupon-write-flow.mjs";
 import { ordersIn, splitWindows } from "./mcp/member-tools.mjs";
@@ -98,7 +99,14 @@ export function preflight({ env, root, persistentRoot = "/var/data", minFreeByte
     if (version === null) blockers.push("the analytics store path holds a file that is not SQLite");
     else if (version > SCHEMA_VERSION) blockers.push(`the analytics store schema ${version} is newer than this code (${SCHEMA_VERSION})`);
   } else checks.store = { exists: false };
+  // The coupon write store (read-only source of the approved actions) must be a readable SQLite file.
   checks.couponWriteStore = { exists: existsSync(p.couponWriteDb) };
+  if (!checks.couponWriteStore.exists) blockers.push("the coupon write store does not exist");
+  else {
+    try { accessSync(p.couponWriteDb, constants.R_OK); checks.couponWriteStore.readable = schemaVersionOf(p.couponWriteDb) !== null; }
+    catch { checks.couponWriteStore.readable = false; }
+    if (!checks.couponWriteStore.readable) blockers.push("the coupon write store is not a readable SQLite file");
+  }
   if (p.storePath === p.couponWriteDb || inside(p.storePath, dirname(p.couponWriteDb)) ||
       inside(real(dirname(p.storePath)), real(dirname(p.couponWriteDb)))) blockers.push("the analytics store path collides with the coupon write store");
   const storeBytes = checks.store.bytes ?? 0;
@@ -155,17 +163,52 @@ export async function collectOrders(up, memberIds, period) {
   return out;
 }
 
-// used_coupon: only T and F are decided; anything else is counted as unverified.
+// used_coupon: only T and F are decided; anything else is counted as unverified. Current state at the read, never
+// part of the BASELINE (later D+N/DAILY snapshots carry usage).
 function couponUsageOf(ledgerRows, customerIssueNos) {
   const rows = ledgerRows.filter(r => customerIssueNos.has(String(r.issue_no)));
   return { used: rows.filter(r => r.used_coupon === "T").length, unused: rows.filter(r => r.used_coupon === "F").length,
     unverified: rows.filter(r => r.used_coupon !== "T" && r.used_coupon !== "F").length };
 }
 const day = iso => new Date(Date.parse(iso) + 9 * 3_600_000).toISOString().slice(0, 10);
+const isoOf = v => typeof v === "string" && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null;
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+// Normalised order fingerprint: per member (sorted), the read completeness and every order row's analysis fields,
+// sorted, so array or key order never changes it. Internal (hash input only), never printed or stored.
+function ordersFingerprint(orders) {
+  return [...orders.entries()].sort(([a], [b]) => byText(a, b)).map(([memberId, r]) => [memberId, r.complete === true,
+    (r.orders ?? []).map(o => [String(o.order_id ?? ""), isoOf(o.order_date) ?? String(o.order_date ?? ""), o.paid ?? null, o.canceled ?? null,
+      o.actual_order_amount?.payment_amount == null ? null : String(o.actual_order_amount.payment_amount)])
+      .map(x => JSON.stringify(x)).sort(byText)]);
+}
+// Audience rows as stored (identity, attribution, classification, reason, times), sorted by coupon and issue number.
+const AUDIENCE_KEYS = ["couponNo", "issueNo", "memberId", "actionId", "classification", "testIssue", "exclusionReason", "issuedAt", "expiresAt"];
+const audienceKey = rows => rows.map(r => AUDIENCE_KEYS.map(k => k === "couponNo" ? String(r.couponNo) : k === "testIssue" ? Boolean(r.testIssue) : r[k] ?? null))
+  .map(x => JSON.stringify(x)).sort(byText);
+// Kinds of difference between two audience lists (counts only, no identities).
+function audienceDifferences(stored, planned) {
+  const index = rows => new Map(rows.map(r => [`${r.couponNo}:${r.issueNo}`, r]));
+  const a = index(stored), b = index(planned);
+  const out = {};
+  const add = k => { out[k] = (out[k] ?? 0) + 1; };
+  for (const [key, p] of b) {
+    const s = a.get(key);
+    if (!s) { add("audience issue missing"); continue; }
+    if (s.memberId !== p.memberId) add("audience member");
+    if ((s.actionId ?? null) !== (p.actionId ?? null)) add("audience action");
+    if (s.classification !== p.classification || Boolean(s.testIssue) !== Boolean(p.testIssue)) add("audience classification");
+    if ((s.exclusionReason ?? null) !== (p.exclusionReason ?? null)) add("test exclusion reason");
+    if (s.issuedAt !== p.issuedAt || s.expiresAt !== p.expiresAt) add("audience issue or expiry time");
+  }
+  for (const key of a.keys()) if (!b.has(key)) add("audience issue not in plan");
+  return out;
+}
 
 // PREVIEW: builds the plan from live reads. Writes nothing. The hash covers the campaign, the live coupon terms, the
-// whole issue ledger, the audience rows and classifications, the test member list and the baseline (member level), so
-// any change after PREVIEW yields another hash and REGISTER refuses the old one.
+// issue ledger identities, the audience rows and classifications, the test member list, the order fingerprint and the
+// baseline, so any change after PREVIEW yields another hash and REGISTER refuses the old one. Coupon use (used_coupon)
+// is reported as the current state and is not part of the hash or the BASELINE.
 export async function buildPlan({ up, input, couponStorePath, testMemberIds, collect = { collectLedger, collectOrders } }) {
   const blockers = [];
   const couponNo = String(input?.couponNo ?? "");
@@ -189,6 +232,14 @@ export async function buildPlan({ up, input, couponStorePath, testMemberIds, col
 
   const customers = audience.rows.filter(r => r.classification === "CUSTOMER");
   if (customers.some(r => !r.issuedAt || !r.expiresAt)) blockers.push("a customer issue has no readable issue or expiry time");
+  // Exact times: the ledger issue time must equal the time the approved action verified, and the campaign start and
+  // end must equal each customer's issue and expiry time.
+  const approvedTime = customers.filter(r => r.approvedIssuedAt !== r.issuedAt).length;
+  if (approvedTime) blockers.push(`${approvedTime} customer issues differ from (or lack) the issue time the approved action verified`);
+  const startTime = customers.filter(r => r.issuedAt !== campaign.campaignStartAt).length;
+  if (startTime) blockers.push(`${startTime} customer issue times differ from campaignStartAt`);
+  const endTime = customers.filter(r => r.expiresAt !== campaign.campaignEndAt).length;
+  if (endTime) blockers.push(`${endTime} customer expiry times differ from campaignEndAt`);
   const issueDays = [...new Set(customers.map(r => r.issuedAt && day(r.issuedAt)))];
   if (issueDays.length !== 1 || !issueDays[0]) fail("UNVERIFIED", "customer issues do not share one issue day; the baseline period is ambiguous");
   const issuedAt = customers.map(r => r.issuedAt).sort()[0];
@@ -207,65 +258,84 @@ export async function buildPlan({ up, input, couponStorePath, testMemberIds, col
   const payload = { period: { since: period.since, until: period.until, days: period.days }, issuedCouponCount: counts.customerIssues,
     uniqueCustomerCount: counts.uniqueCustomers, testIssueCount: counts.testIssues, excludedIssueCount: counts.excludedIssues,
     buyers: baseline.buyers, nonBuyers: baseline.nonBuyers, paidOrders: baseline.paidOrders, paidAmount: baseline.paidAmount,
-    partialClaimOrders: baseline.partialClaimOrders, couponUsage: couponUsageOf(collected.ledger.rows, new Set(customers.map(r => r.issueNo))) };
+    partialClaimOrders: baseline.partialClaimOrders };
   // Expected figures from the input are checks only: a difference holds the registration, never adjusts the data.
   const expect = input.expect ?? {};
-  for (const [k, v] of Object.entries({ ...expect, baseline: undefined })) if (v !== undefined && counts[k] !== v) blockers.push(`${k}: expected ${v}, read ${counts[k]}`);
+  for (const [k, v] of Object.entries(expect)) if (!["baseline", "states"].includes(k) && counts[k] !== v) blockers.push(`${k}: expected ${v}, read ${counts[k]}`);
   for (const [k, v] of Object.entries(expect.baseline ?? {})) if (payload[k] !== v) blockers.push(`baseline ${k}: expected ${v}, computed ${payload[k]}`);
+  for (const [k, v] of Object.entries(expect.states ?? {})) if (baseline[k] !== v) blockers.push(`${k}: expected ${v}, computed ${baseline[k]}`);
 
-  const ledgerKey = collected.ledger.rows.map(r => [r.issue_no, r.member_id, r.issued_date, r.expiration_date, r.used_coupon ?? null, r.used_date ?? null, r.related_order_id ?? null])
-    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  const plannedAudience = audience.rows.map(r => ({ ...r, couponNo }));
+  const ledgerKey = collected.ledger.rows.map(r => JSON.stringify([String(r.issue_no), String(r.member_id), r.issued_date ?? null, r.expiration_date ?? null])).sort(byText);
   const hash = sha({ calcVersion: CALC_VERSION, campaign, couponNo, actionId: input.actionId, issuedCount: collected.ledger.issuedCount, ledgerKey,
-    audience: audience.rows, testMemberIds: [...testMemberIds].sort(), excludeIssueNos, baseline: { ...baseline, unverified: [...baseline.unverified].sort() } });
+    audience: audienceKey(plannedAudience), testMemberIds: [...testMemberIds].sort(), excludeIssueNos, orders: ordersFingerprint(orders),
+    baseline: { ...payload, readCompleteness: baseline.readCompleteness, completeness: baseline.completeness, unverified: [...baseline.unverified].sort(),
+      members: baseline.members.map(m => [m.memberId, baselineStatusOf(m), m.paidOrders, m.paidAmount, m.partialClaimOrders]).sort((a, b) => byText(a[0], b[0])) } });
+  const currentCouponUsage = { ...couponUsageOf(collected.ledger.rows, new Set(customers.map(r => r.issueNo))), readAt: "now (not part of BASELINE)" };
   return {
     hash, blockers, campaign, couponNo, actionId: input.actionId, excludeIssueNos, testMemberIds, ledger: collected.ledger, issuedAt,
+    audience: plannedAudience, members: baseline.members, period,
+    // asOf: the data's reference time (the issue time; the window ends the day before). collectedAt is set at save.
     snapshot: { asOf: issuedAt, readCompleteness: baseline.readCompleteness, completeness: baseline.completeness, unverified: baseline.unverified, payload },
     // Printable view: counts and states only.
     summary: { campaignId: campaign.campaignId, couponNo, actionId: input.actionId, planHash: hash, counts, baseline: payload,
-      readCompleteness: baseline.readCompleteness, completeness: baseline.completeness, unverified: baseline.unverified, skipped: audience.skipped, blockers }
+      baselineMembers: { BUYER: baseline.members.filter(m => m.buyer === true).length, NON_BUYER: baseline.members.filter(m => m.buyer === false).length,
+        UNVERIFIED: baseline.members.filter(m => m.buyer === null).length },
+      readCompleteness: baseline.readCompleteness, completeness: baseline.completeness, unverified: baseline.unverified, currentCouponUsage,
+      skipped: audience.skipped, blockers }
   };
 }
 
-// REGISTER: campaign, audience and BASELINE snapshot in one transaction, from a plan rebuilt live whose hash must equal
-// the PREVIEW hash. Any failure rolls back all three; re-running the same plan is a no-op (resume after a failure =
-// PREVIEW again, then REGISTER with the new hash).
+// REGISTER: campaign, audience, per-member baseline status and BASELINE snapshot in one transaction, from a plan rebuilt
+// live whose hash must equal the PREVIEW hash. The stored audience must equal the planned rows exactly (identity,
+// attribution, classification, reason, times), not only in count. Any failure rolls back everything; re-running the
+// same plan adds nothing (resume after a failure = PREVIEW again, then REGISTER with the new hash).
 export function registerPlan(db, plan, { planHash, couponStorePath, now = Date.now() }) {
   if (plan.hash !== planHash) fail("CONFLICT", "the plan changed since PREVIEW (ledger, terms, audience, settings or orders); run PREVIEW again");
   if (plan.blockers.length) fail("BLOCKED", `the plan has blockers: ${plan.blockers.join("; ")}`);
+  const id = plan.campaign.campaignId;
   return tx(db, () => {
     const campaign = registerCampaign(db, plan.campaign, now);
-    const imported = importCampaignAudience(db, { campaignId: plan.campaign.campaignId, couponStorePath, actionId: plan.actionId, ledger: plan.ledger,
+    const imported = importCampaignAudience(db, { campaignId: id, couponStorePath, actionId: plan.actionId, ledger: plan.ledger,
       testMemberIds: plan.testMemberIds, excludeIssueNos: plan.excludeIssueNos, now });
     if (imported.conflicts.length) fail("CONFLICT", `${imported.conflicts.length} audience rows conflict with stored rows`);
-    const stored = audienceSummary(db, plan.campaign.campaignId, { asOf: new Date(now).toISOString() });
-    const p = plan.snapshot.payload;
-    if (stored.issuedCouponCount !== p.issuedCouponCount || stored.uniqueCustomerCount !== p.uniqueCustomerCount ||
-        stored.testIssueCount !== p.testIssueCount || stored.excludedIssueCount !== p.excludedIssueCount) {
-      fail("CONFLICT", "stored audience counts differ from the plan");
-    }
-    const snapshot = saveSnapshot(db, { campaignId: plan.campaign.campaignId, point: "BASELINE", calcVersion: CALC_VERSION, source: SOURCE, now, ...plan.snapshot });
-    return { campaignCreated: campaign.created, audience: { inserted: imported.inserted, unchanged: imported.unchanged }, snapshot };
+    const stored = campaignAudience(db, id).filter(r => r.couponNo === plan.couponNo);
+    const diff = audienceDifferences(stored, plan.audience);
+    if (Object.keys(diff).length) fail("CONFLICT", `stored audience differs from the approved plan: ${JSON.stringify(diff)}`);
+    const members = saveBaselineMembers(db, { campaignId: id, calcVersion: CALC_VERSION, period: plan.period, members: plan.members, now });
+    const snapshot = saveSnapshot(db, { campaignId: id, point: "BASELINE", calcVersion: CALC_VERSION, source: SOURCE, now, ...plan.snapshot });
+    return { campaignCreated: campaign.created, audience: { inserted: imported.inserted, unchanged: imported.unchanged },
+      baselineMembers: { ...members, initial: baselineMemberCounts(db, id, CALC_VERSION, "initial") }, snapshot };
   });
 }
 
-// VERIFY: compares the stored campaign, audience counts and latest BASELINE revision with a live plan. Writes nothing.
+// VERIFY: compares the stored campaign, every audience row, the per-member baseline status and the latest BASELINE
+// revision with a live plan. Never match while the live plan has blockers or is not COMPLETE. Writes nothing (the
+// caller opens the store read-only). Output: counts and kinds of difference only.
 export function verifyPlan(db, plan) {
   const id = plan.campaign.campaignId;
   const differences = [];
   const stored = getCampaign(db, id);
-  if (!stored) return { mode: "VERIFY", registered: false, differences: ["campaign not registered"] };
+  if (!stored) return { mode: "VERIFY", registered: false, match: false, differences: ["campaign not registered"] };
   const { createdAt, updatedAt, ...doc } = stored;
   if (sha(doc) !== sha(plan.campaign)) differences.push("campaign document");
+  if (plan.blockers.length) differences.push(`live plan has ${plan.blockers.length} blockers`);
+  if (plan.snapshot.readCompleteness !== "COMPLETE" || plan.snapshot.completeness !== "COMPLETE") differences.push("live read or calculation not COMPLETE");
+  const audienceDiff = audienceDifferences(campaignAudience(db, id).filter(r => r.couponNo === plan.couponNo), plan.audience);
+  for (const [k, n] of Object.entries(audienceDiff)) differences.push(`${k} (${n})`);
+  const statuses = baselineMemberStatus(db, id, CALC_VERSION);
+  const statusDiff = plan.members.filter(m => statuses.get(m.memberId) !== baselineStatusOf(m)).length + [...statuses.keys()].filter(k => !plan.members.some(m => m.memberId === k)).length;
+  if (statusDiff) differences.push(`baseline member status (${statusDiff})`);
   const summary = audienceSummary(db, id);
   const last = snapshotHistory(db, id, "BASELINE", CALC_VERSION).at(-1) ?? null;
-  for (const k of ["issuedCouponCount", "uniqueCustomerCount", "testIssueCount", "excludedIssueCount"]) if (summary[k] !== plan.snapshot.payload[k]) differences.push(`audience ${k}`);
   if (!last) differences.push("no BASELINE snapshot");
   else {
     for (const k of Object.keys(plan.snapshot.payload)) if (sha(last.payload[k] ?? null) !== sha(plan.snapshot.payload[k])) differences.push(`baseline ${k}`);
     if (last.completeness !== plan.snapshot.completeness || last.readCompleteness !== plan.snapshot.readCompleteness) differences.push("baseline completeness");
   }
   return { mode: "VERIFY", registered: true, match: differences.length === 0, differences, audience: summary,
-    baselineRevision: last?.revision ?? null, baselineCollectedAt: last?.collectedAt ?? null, livePlanHash: plan.hash };
+    baselineMembers: baselineMemberCounts(db, id, CALC_VERSION, "latest"), baselineRevision: last?.revision ?? null,
+    baselineCollectedAt: last?.collectedAt ?? null, currentCouponUsage: plan.summary.currentCouponUsage, livePlanHash: plan.hash };
 }
 
 // ---- CLI -------------------------------------------------------------------------------------------------------
@@ -316,7 +386,7 @@ export async function runCli(argv, { env = process.env, root = resolve(dirname(f
     }
     case "verify": {
       const live = await plan();
-      const db = openAnalyticsStore(paths.storePath);
+      const db = openAnalyticsStoreReadOnly(paths.storePath);
       try { return verifyPlan(db, live); } finally { db.close(); }
     }
     case "backup": {

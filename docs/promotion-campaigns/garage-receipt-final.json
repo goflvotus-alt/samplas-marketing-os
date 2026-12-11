@@ -12,21 +12,44 @@
       "쿠폰 사용 주문 매출",
       "쿠폰 사용 후 재구매율"
     ],
-    "targetDefinition": { "source": "COUPON DIRECTOR approved issue action (VERIFIED items only)", "actionIds": ["31a160a2-d716-4795-a6a9-60e2ff223939"] },
-    "coupons": [{ "couponNo": "6086973523300001311" }],
+    "targetDefinition": {
+      "source": "COUPON DIRECTOR approved issue action (VERIFIED items only)",
+      "actionIds": [
+        "31a160a2-d716-4795-a6a9-60e2ff223939"
+      ]
+    },
+    "coupons": [
+      {
+        "couponNo": "6086973523300001311"
+      }
+    ],
     "campaignStartAt": "2026-12-11T15:25:23+09:00",
     "campaignEndAt": "2027-03-11T15:25:23+09:00",
-    "baselinePeriod": { "since": "2026-09-12", "until": "2026-12-10" }
+    "baselinePeriod": {
+      "since": "2026-09-12",
+      "until": "2026-12-10"
+    }
   },
   "couponNo": "6086973523300001311",
   "actionId": "31a160a2-d716-4795-a6a9-60e2ff223939",
-  "excludeIssueNos": { "6086973556601830181": "프로모션 시작 전 운영 검증 목적으로 발급한 테스트 쿠폰" },
+  "excludeIssueNos": {
+    "6086973556601830181": "프로모션 시작 전 운영 검증 목적으로 발급한 테스트 쿠폰"
+  },
   "expect": {
     "ledgerIssues": 11,
     "customerIssues": 10,
     "uniqueCustomers": 10,
     "testIssues": 1,
     "excludedIssues": 0,
-    "baseline": { "buyers": 1, "nonBuyers": 9, "paidOrders": 2, "paidAmount": 327000 }
+    "baseline": {
+      "buyers": 1,
+      "nonBuyers": 9,
+      "paidOrders": 2,
+      "paidAmount": 327000
+    },
+    "states": {
+      "readCompleteness": "COMPLETE",
+      "completeness": "COMPLETE"
+    }
   }
 }

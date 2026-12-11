@@ -163,3 +163,26 @@ Backups: `backup --execute` copies only the analytics store; an existing backup 
 copy leaves no partial file. The copy is on the same disk, so it is not a backup against loss of the disk itself.
 Render's own disk snapshots (every 24 hours, kept 7 days) restore the whole disk only, including the coupon write store
 and other data, so they are not used to restore this store alone.
+
+## STEP 2-C-A additions
+
+- `verify` opens the store strictly read-only (`openAnalyticsStoreReadOnly`): no file creation, chmod, PRAGMA or schema
+  change; a missing store, another schema version or a missing table is refused. SQLite may still add its `-wal`/`-shm`
+  side files when a read-only reader opens a WAL database; the database file and its mode are unchanged.
+- `preflight` also refuses a missing or unreadable coupon write store.
+- The plan hash includes a normalised order fingerprint per member (order ID, order time, paid, canceled, payment
+  amount, read completeness), sorted so row or key order does not change it. It is never printed or stored.
+- REGISTER checks that the stored audience equals the planned rows (coupon, issue number, member, action,
+  classification, test reason, issue and expiry time), not only their counts. VERIFY reports the kinds of difference
+  with counts, and never matches while the live plan has blockers or is not COMPLETE.
+- Exact times: each customer issue time must equal the time the approved action verified and `campaignStartAt`; each
+  expiry must equal `campaignEndAt`.
+- The BASELINE holds only pre-issue purchases and the fixed audience counts. Current coupon use (`used_coupon`, T/F
+  decided, anything else unverified) is shown by PREVIEW and VERIFY as `currentCouponUsage` and is not part of the plan
+  hash or the BASELINE; D+N and DAILY snapshots will carry it. `asOf` is the issue time; `collectedAt` the save time.
+- `baseline_members`: per distinct customer, BUYER / NON_BUYER / UNVERIFIED for the baseline window, calc version,
+  period, basis (order counts) and collection time; saved in the REGISTER transaction. The first revision is the fixed
+  classification; a later correction is a new revision. Member IDs there are internal; output carries counts only. No
+  first-purchase or dormancy classification.
+- The first registration of `garage-receipt-final` needs, in `expect`: 11 / 10 / 10 / 1 / 0 issues, 1 / 9 / 2 /
+  327,000 baseline, readCompleteness and completeness COMPLETE, and no blockers.

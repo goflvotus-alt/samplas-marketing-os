@@ -83,6 +83,11 @@ export function openAnalyticsStore(path, { create = false } = {}) {
     CREATE TABLE IF NOT EXISTS audience_imports (
       campaign_id TEXT NOT NULL, action_id TEXT NOT NULL, coupon_no TEXT NOT NULL, imported_at TEXT NOT NULL, result TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS baseline_members (
+      campaign_id TEXT NOT NULL, member_id TEXT NOT NULL, calc_version TEXT NOT NULL, revision INTEGER NOT NULL,
+      period_since TEXT NOT NULL, period_until TEXT NOT NULL, status TEXT NOT NULL, basis TEXT NOT NULL, collected_at TEXT NOT NULL,
+      PRIMARY KEY (campaign_id, member_id, calc_version, revision)
+    );
     CREATE TABLE IF NOT EXISTS snapshots (
       campaign_id TEXT NOT NULL, point TEXT NOT NULL, calc_version TEXT NOT NULL, revision INTEGER NOT NULL,
       as_of TEXT NOT NULL, collected_at TEXT NOT NULL, source TEXT NOT NULL, read_completeness TEXT NOT NULL, completeness TEXT NOT NULL,
@@ -94,6 +99,21 @@ export function openAnalyticsStore(path, { create = false } = {}) {
   return db;
 }
 export const initAnalyticsStore = path => openAnalyticsStore(path, { create: true });
+
+// Strictly read-only connection (VERIFY): no file creation, chmod, PRAGMA or schema change. The store must exist with
+// this schema version and every table. A read-only reader of a WAL database may still add SQLite's -wal/-shm side files.
+export const STORE_TABLES = ["campaigns", "campaign_coupons", "audience", "audience_changes", "audience_imports", "baseline_members", "snapshots"];
+export function openAnalyticsStoreReadOnly(path) {
+  if (!existsSync(path)) fail("NOT_FOUND", `promotion analytics store does not exist (${path})`);
+  const db = new DatabaseSync(path, { readOnly: true });
+  const version = db.prepare("PRAGMA user_version").get().user_version;
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
+  if (version !== SCHEMA_VERSION || STORE_TABLES.some(t => !tables.has(t))) {
+    db.close();
+    fail("CONFLICT", `store schema ${version} or its tables do not match this code (${SCHEMA_VERSION})`);
+  }
+  return db;
+}
 
 // Consistent copy of the whole store (campaigns, audience classifications, every snapshot revision) for backup; restore
 // is opening the copy. The destination must not exist yet.
@@ -237,7 +257,7 @@ export function planAudience(campaign, { couponStorePath, actionId, ledger, test
     const testIssue = tests.has(issue.memberId) || Object.hasOwn(excludeIssueNos, issue.issueNo);
     rows.push({ ...issue, actionId: action.id, classification: testIssue ? "TEST" : "CUSTOMER", testIssue,
       exclusionReason: testIssue ? excludeIssueNos[issue.issueNo] ?? "member on the test member list at import" : null,
-      source: "coupon-director-verified", verifiedAt: iso(item.updated) });
+      source: "coupon-director-verified", verifiedAt: iso(item.updated), approvedIssuedAt: isoTime(verification.issuedDate) });
   }
   // Ledger rows no approved action of this import issued: kept, never counted as campaign issues.
   for (const issue of ledgerRows) {
@@ -386,6 +406,42 @@ export function computeBaseline(audience, ordersByMember, period, { includeMembe
     unverified: [...unverified], ...(includeMembers ? { members } : {}) };
 }
 
+// ---- Per-member baseline status ----------------------------------------------------------------------------------
+// BUYER / NON_BUYER / UNVERIFIED per distinct customer, from computeBaseline member rows (internal only, never output).
+// The first revision is the fixed classification; a later different result (for example a past order canceled
+// afterwards) is stored as the next revision, so the original stays readable. Same result again: nothing is added.
+const STATUS = m => m.buyer === true ? "BUYER" : m.buyer === false ? "NON_BUYER" : "UNVERIFIED";
+export function saveBaselineMembers(db, { campaignId, calcVersion, period, members, now = Date.now() }) {
+  return tx(db, () => {
+    const out = { added: 0, unchanged: 0, revised: 0 };
+    for (const m of members) {
+      const status = STATUS(m);
+      const basis = JSON.stringify({ paidOrders: m.paidOrders, partialClaimOrders: m.partialClaimOrders, read: m.buyer === null && m.paidOrders === null && m.partialClaimOrders === null ? "INCOMPLETE" : "COMPLETE" });
+      const last = db.prepare("SELECT revision, status, basis, period_since, period_until FROM baseline_members WHERE campaign_id = ? AND member_id = ? AND calc_version = ? ORDER BY revision DESC LIMIT 1")
+        .get(campaignId, m.memberId, calcVersion);
+      if (last && last.status === status && last.basis === basis && last.period_since === period.since && last.period_until === period.until) { out.unchanged++; continue; }
+      db.prepare("INSERT INTO baseline_members VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(campaignId, m.memberId, calcVersion, (last?.revision ?? 0) + 1,
+        period.since, period.until, status, basis, iso(now));
+      out[last ? "revised" : "added"]++;
+    }
+    return out;
+  });
+}
+// Counts per status; which: "initial" (first revision of each member) or "latest".
+export function baselineMemberCounts(db, campaignId, calcVersion, which = "initial") {
+  const rows = db.prepare(`SELECT status FROM baseline_members b WHERE campaign_id = ? AND calc_version = ? AND revision =
+    (SELECT ${which === "latest" ? "MAX" : "MIN"}(revision) FROM baseline_members WHERE campaign_id = b.campaign_id AND member_id = b.member_id AND calc_version = b.calc_version)`)
+    .all(campaignId, calcVersion);
+  return { BUYER: rows.filter(r => r.status === "BUYER").length, NON_BUYER: rows.filter(r => r.status === "NON_BUYER").length, UNVERIFIED: rows.filter(r => r.status === "UNVERIFIED").length };
+}
+// Latest status per member (internal comparison in VERIFY).
+export function baselineMemberStatus(db, campaignId, calcVersion) {
+  return new Map(db.prepare(`SELECT member_id, status FROM baseline_members b WHERE campaign_id = ? AND calc_version = ? AND revision =
+    (SELECT MAX(revision) FROM baseline_members WHERE campaign_id = b.campaign_id AND member_id = b.member_id AND calc_version = b.calc_version)`)
+    .all(campaignId, calcVersion).map(r => [r.member_id, r.status]));
+}
+export const baselineStatusOf = STATUS;
+
 // ---- Snapshots -------------------------------------------------------------------------------------------------
 // point: "BASELINE", "D+0" ... "D+90" or "DAILY:YYYY-MM-DD". Re-collecting the same point and calc version with the
 // same payload changes nothing; a different payload (a later cancel or refund) is stored as the next revision, and
@@ -396,7 +452,7 @@ export function computeBaseline(audience, ordersByMember, period, { includeMembe
 export const READ_STATES = ["COMPLETE", "PARTIAL", "UNAVAILABLE"];
 export const CALC_STATES = ["COMPLETE", "PARTIAL", "UNVERIFIED", "INCONSISTENT", "UNAVAILABLE"];
 export const BASELINE_FIELDS = ["period", "issuedCouponCount", "uniqueCustomerCount", "testIssueCount", "excludedIssueCount", "buyers", "nonBuyers",
-  "paidOrders", "paidAmount", "partialClaimOrders", "couponUsage"];
+  "paidOrders", "paidAmount", "partialClaimOrders"];
 const POINT = /^(BASELINE|D\+\d{1,3}|DAILY:\d{4}-\d{2}-\d{2})$/;
 export function saveSnapshot(db, { campaignId, point, calcVersion, asOf, source, readCompleteness, completeness, unverified = [], payload, now = Date.now() }) {
   if (!getCampaign(db, campaignId)) fail("NOT_FOUND", "unknown campaign");
