@@ -81,6 +81,10 @@ function causeLine(f){
   const products=(f.products??[]).slice(0,10).map(p=>typeof p==='object'?`${p.productNo??'?'}${p.reasons?.length?'('+p.reasons.map(r=>PUBLICATION_REASON_KO[r]??r).join(', ')+')':''}`:p);
   return [PUBLICATION_STEP_KO[f.step]??f.step,reasonKo(f.reason),products.length?'상품 '+products.join(', '):''].filter(Boolean).join(' · ');
 }
+const RETRYABLE=new Set(['SOURCE_OR_APPROVAL_CHANGED','SLOT_OR_APPROVAL_CHANGED','CHECK_FAILED','LOCKED','LOCK_UNAVAILABLE','CONTAINERS_EXPIRED']);
+const FINAL={ARCHIVED:'종료: 게시와 보관 완료',SLOT_MISSED:'종료: 게시 시각을 놓쳐 게시 안 됨 · 일정 변경 후 다시 승인',
+  PUBLISH_OUTCOME_UNKNOWN:'종료: 게시 결과 미확인 · 자동 재게시 안 함 · Instagram에서 확인',
+  PLAN_CHANGED:'종료: 승인 내용 변경으로 중단 · 다시 승인',EXISTING_POST_RECORD:'종료: 같은 회차 태그 원장 존재로 중단'};
 const kst=iso=>iso?new Date(Date.parse(iso)+9*3600e3).toISOString().slice(5,16).replace('-','/').replace('T',' '):'';
 
 // Eight stages from Render's ledgers and the Mac's READY/UPLOADED folders. Nothing is estimated: a count without a
@@ -88,7 +92,10 @@ const kst=iso=>iso?new Date(Date.parse(iso)+9*3600e3).toISOString().slice(5,16).
 export function publicationProgress(body,now=Date.now()){
   const d=body?.detail??null, local=body?.local??null, state=body?.state??'NOT_REQUESTED';
   const job=d?.job, att=d?.attestation, tags=d?.tags, slot=d?.request?.slotIso??d?.approval?.slotIso??local?.ready?.slotIso??null;
-  const requested=state!=='NOT_REQUESTED', published=Boolean(job?.published)||['MEDIA_PINNED','REGISTERED'].includes(state)||['MEDIA_PINNED','REGISTERED'].includes(job?.state);
+  // Published only when a Meta media ID is known (status or publish job); a state name alone is not proof.
+  const requested=state!=='NOT_REQUESTED', published=Boolean(body?.mediaId||job?.published);
+  // Retryable states are re-checked by Render every 15 s until the slot window closes: shown as retrying, never final.
+  const retrying=RETRYABLE.has(state);
   const failAt=FAIL_STAGE[state]??(job&&FAIL_STAGE[job.state]===5?5:null);
   const s=(label,status,text)=>({label,status,text});
   const noDetail='세부 수량은 Render 업데이트 후 표시';
@@ -115,7 +122,7 @@ export function publicationProgress(body,now=Date.now()){
   const at=step==='publish'?5:step==='containers'?4:step==='prepare'?1:failAt;
   if(failAt!=null){
     const stage=at??failAt, cause=causeLine(why);
-    stages[stage]={...stages[stage],status:'fail',text:[FAIL_WHY[state]??FAIL_WHY[job?.state]??stages[stage].text,cause&&'원인: '+cause].filter(Boolean).join(' ')};
+    stages[stage]={...stages[stage],status:retrying?'active':'fail',text:(retrying?'재시도 중: ':'')+[FAIL_WHY[state]??FAIL_WHY[job?.state]??stages[stage].text,cause&&'원인: '+cause].filter(Boolean).join(' ')};
   }
   const firstFailure=first?{at:kst(first.at),state:PUBLICATION_STATE_KO[first.state]??first.state,text:causeLine(first)}:null;
   const history=(d?.history??[]).map(h=>`${kst(h.at)} ${PUBLICATION_STATE_KO[h.state]??h.state}${h.step||h.reason?' · '+[PUBLICATION_STEP_KO[h.step]??h.step,reasonKo(h.reason)].filter(Boolean).join(' · '):''}${h.products?.length?' · 상품 '+h.products.join(', '):''}`);
@@ -123,6 +130,9 @@ export function publicationProgress(body,now=Date.now()){
   const tagsDone=tags?.state==='TAG_VERIFIED';
   const summary={scheduled:requested?`예약 완료 ${kst(slot)}`:'예약 전',published:published?'게시 완료':'게시 전',
     tags:tagsDone?`상품 태그 완료 ${tags.verified??'?'}/${tags.planned??'?'}`:published?(tags?.state?PUBLICATION_STATE_KO[tags.state]??tags.state:'상품 태그 대기'):'상품 태그 게시 후 진행'};
-  const label=published?(local?.uploaded?'게시 완료 · 보관 완료':'게시 완료'):PUBLICATION_STATE_KO[state]??state;
-  return {label,slot,stages,published,summary,firstFailure,history,failed:failAt!=null,terminal:Boolean(local?.uploaded)||failAt!=null&&state!=='CHECK_FAILED'&&state!=='LOCKED'};
+  // Final outcomes, each distinct; anything else keeps the 20 s refresh.
+  const end=local?.uploaded&&published?'ARCHIVED':published?null:FINAL[state]?state:null;
+  const label=end==='ARCHIVED'?'게시 완료 · 보관 완료':published?'게시 완료':(retrying?'재시도 대기 · ':'')+(PUBLICATION_STATE_KO[state]??state);
+  return {label,slot,stages,published,summary,firstFailure,history,retrying,end,endLabel:end?FINAL[end]:null,
+    failed:failAt!=null&&!retrying,terminal:Boolean(end)};
 }

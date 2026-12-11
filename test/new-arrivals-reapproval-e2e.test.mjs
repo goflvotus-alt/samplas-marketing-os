@@ -218,3 +218,30 @@ test('a failed episode shows its cause in the Picker and can be re-approved; the
   await w.api.check();
   assert.equal(w.counts().publishes, 0);
 });
+
+test('UI: a transient failure right before the slot shows retrying, then the post publishes and the view recovers', async t => {
+  const w = await world(t);
+  await w.save(products);
+  assert.equal(await (w.button())(), 'QUEUED');
+  w.at(slot - 10 * 60_000);
+  await w.api.check(); await w.api.check();
+  const view = async () => publicationProgress(await (await w.render('https://mos.invalid/api/new-arrivals/publications?folder=' + folder + '&detail=1', { method: 'GET' })).json());
+  w.soldOut.add(products[5]);
+  w.at(slot); await w.api.check();
+  let v = await view();
+  assert.equal(v.retrying, true);
+  assert.equal(v.terminal, false, 'auto refresh continues');
+  assert.equal(v.published, false);
+  assert.equal(v.stages[5].status, 'active');
+  assert.match(v.stages[5].text, /재시도 중: .*상품 16006/);
+  w.soldOut.clear();
+  w.at(slot + 60_000); await w.api.check();
+  assert.equal(w.counts().publishes, 1);
+  v = await view();
+  assert.equal(v.published, true);
+  assert.equal(v.retrying, false);
+  assert.equal(v.terminal, false, 'tags and UPLOADED still to come');
+  assert.equal(v.stages[5].status, 'done');
+  assert.equal(v.summary.published, '게시 완료');
+  assert.match(v.firstFailure.text, /16006/, 'the earlier failure stays visible');
+});

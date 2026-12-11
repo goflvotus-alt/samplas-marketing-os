@@ -43,7 +43,7 @@ if(save&&review){
     cause.textContent=view.firstFailure?`최초 실패 ${view.firstFailure.at} · ${view.firstFailure.state}${view.firstFailure.text?' · '+view.firstFailure.text:''}`:'';
     log.hidden=!view.history?.length;
     logList.replaceChildren(...(view.history??[]).map(line=>{const li=document.createElement('li');li.textContent=line;return li;}));
-    stamp.textContent='마지막 갱신 '+new Date(at).toLocaleTimeString('ko-KR',{hour12:false})+(view.terminal?' · 자동 갱신 종료':' · 20초마다 자동 갱신');
+    stamp.textContent='마지막 갱신 '+new Date(at).toLocaleTimeString('ko-KR',{hour12:false})+(view.terminal?' · '+view.endLabel+' · 자동 갱신 종료':' · 20초마다 자동 갱신');
   }
   async function refresh(){
     const folder=identity.dataset.folder, current=revision;

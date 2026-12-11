@@ -37,6 +37,37 @@ test('failures name the stage and the reason; reservation is never shown as publ
   const missed = publicationProgress({ state: 'SLOT_MISSED', local });
   assert.equal(missed.stages[4].status, 'fail');
   assert.match(missed.stages[4].text, /게시하지 않았습니다/);
-  assert.equal(publicationProgress({ state: 'SOURCE_OR_APPROVAL_CHANGED', local }).stages[4].status, 'fail');
+  // Retryable: shown on its stage as retrying, not as a final failure.
+  assert.equal(publicationProgress({ state: 'SOURCE_OR_APPROVAL_CHANGED', local }).stages[4].status, 'active');
   for (const code of ['QUEUED', 'PUBLISHING', 'SLOT_MISSED', 'TAG_VERIFIED']) assert.match(PUBLICATION_STATE_KO[code], /[가-힣]/);
+});
+
+test('published only with a Meta media ID: a state name alone is not proof', () => {
+  assert.equal(publicationProgress({ state: 'MEDIA_PINNED', local }).published, false);
+  assert.equal(publicationProgress({ state: 'REGISTERED', local, detail: { job: { state: 'REGISTERED', children: 20, slides: 20, parent: true, published: false } } }).published, false);
+  const v = publicationProgress({ state: 'MEDIA_PINNED', mediaId: '18100000000000001', local });
+  assert.equal(v.published, true);
+  assert.equal(v.label, '게시 완료');
+  assert.equal(v.terminal, false, 'tags and UPLOADED still pending: keep refreshing');
+});
+
+test('retryable failures keep the 20 s refresh; final outcomes are distinct and stop it', () => {
+  for (const state of ['SOURCE_OR_APPROVAL_CHANGED', 'SLOT_OR_APPROVAL_CHANGED', 'CHECK_FAILED', 'LOCKED', 'LOCK_UNAVAILABLE', 'CONTAINERS_EXPIRED']) {
+    const v = publicationProgress({ state, local, detail: { failure: { step: 'publish', reason: 'graph_rate_limited', products: [{ productNo: 15973 }] } } });
+    assert.equal(v.terminal, false, state);
+    assert.equal(v.retrying, true, state);
+    assert.equal(v.failed, false, state);
+    assert.match(v.label, /^재시도 대기/, state);
+  }
+  const ends = {
+    SLOT_MISSED: publicationProgress({ state: 'SLOT_MISSED', local }),
+    PUBLISH_OUTCOME_UNKNOWN: publicationProgress({ state: 'PUBLISH_OUTCOME_UNKNOWN', local }),
+    ARCHIVED: publicationProgress({ state: 'REGISTERED', mediaId: '1', local: { ...local, uploaded: '20261210-200500 NEW-ARRIVALS-20261210' } })
+  };
+  for (const [end, v] of Object.entries(ends)) { assert.equal(v.terminal, true, end); assert.equal(v.end, end); }
+  assert.match(ends.SLOT_MISSED.endLabel, /게시 시각을 놓쳐 게시 안 됨/);
+  assert.match(ends.PUBLISH_OUTCOME_UNKNOWN.endLabel, /결과 미확인 · 자동 재게시 안 함/);
+  assert.match(ends.ARCHIVED.endLabel, /게시와 보관 완료/);
+  assert.equal(new Set(Object.values(ends).map(v => v.endLabel)).size, 3);
+  assert.equal(ends.SLOT_MISSED.published, false);
 });
