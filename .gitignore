@@ -7,6 +7,10 @@ RENDER_ENV_FROM_EXISTING.private.env
 
 # Local runtime cache and private business data
 work/
+# Local SQLite stores (coupon write store, promotion analytics) and their WAL/SHM files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 baselines/**/work-samples/
 *.csv
 *.log
