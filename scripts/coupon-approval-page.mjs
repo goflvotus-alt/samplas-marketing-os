@@ -114,7 +114,8 @@ function termsTable(view) {
     (t.request?.issue_type === "M" && t.request?.issue_sub_type === "M")));
   if (view.kind === "issue") rows.push(["동일 회원 발급", "기존 발급 이력 확인 및 중복 발급 차단"]);
   if (t.memberIds) rows.push(["발급 대상 회원", t.memberIds.join(", ")], ["발급 수량", `${t.issueCount}건 (SMS 발송 안 함${t.batchIssue ? ", 이메일 발송 안 함" : ""})`]);
-  if (t.nativeBulk) rows.push(["Native Bulk 실측", `Cafe24 POST 1회, member_id 배열 [${t.memberIds.join(", ")}], 재시도 없음`]);
+  if (t.nativeBulk) rows.push([t.nativeBulkMode === "customer" ? "Native Bulk 고객 발급 (24시간 해제 대기 유지)" : "Native Bulk 실측 (TEST)",
+    `Cafe24 POST 1회, member_id 배열 [${t.memberIds.join(", ")}], 재시도 없음`]);
   if (t.unverifiedConditions?.length) rows.push(["미확인 조건 (UNVERIFIED)", t.unverifiedConditions.join(", ")]);
   if (t.change) rows.push(["변경", `${t.change.before} → ${t.change.after}`]);
   if (t.replaces) rows.push(["기존 쿠폰 대비 변경", `<pre>${escape(JSON.stringify(t.replaces, null, 2))}</pre>`]);

@@ -33,6 +33,12 @@ export function parseTestReleaseMembers(value) {
 // each listed in COUPON_TEST_RELEASE_MEMBERS, only for a coupon this store classifies TEST (live 2/2 VERIFIED, 2026-12-08).
 export const NATIVE_BULK_MIN = 2;
 export const NATIVE_BULK_MAX = 11;
+// STEP 8: two Native Bulk modes, bound into the approved terms (nativeBulkMode) and so into the request hash.
+// "test": a TEST coupon and only COUPON_TEST_RELEASE_MEMBERS (STEP 4-6). "customer": off unless the server setting
+// COUPON_NATIVE_BULK_CUSTOMERS=on; a coupon that is NOT a TEST coupon (2+ members are a batch, so the batch rules apply
+// too: ACTIVE exact M/M, issue email OFF, whole ledger read), never the
+// test-mode release exemption. Terms stored before STEP 8 carry no mode and are read as "test".
+const nativeBulkModeOf = terms => terms.nativeBulkMode ?? "test";
 const nativeBulkSize = ids => Array.isArray(ids) && ids.length >= NATIVE_BULK_MIN && ids.length <= NATIVE_BULK_MAX &&
   ids.every(id => typeof id === "string" && MEMBER_ID.test(id)) && new Set(ids).size === ids.length;
 export const ADMIN_RESULT_NO_ISSUE = "NO_ISSUE_IN_ADMIN_HISTORY";
@@ -210,7 +216,7 @@ function requiredFieldRefusal(resultText) {
 // Called by the write gateway right before the Cafe24 call: moves one reserved item to "dispatching" exactly once,
 // only for the exact method/path/body that was reserved, and only while the approval is still usable (expiry and
 // passkey re-checked here). A replay, a second process, a changed body, an expired or revoked approval gets false.
-export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEnabled = false, testReleaseMembers = []) {
+export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEnabled = false, testReleaseMembers = [], customerNativeBulk = false) {
   return transaction(db, () => {
     const item = db.prepare(`SELECT i.action_id, i.body, a.terms FROM items AS i JOIN actions AS a ON a.id = i.action_id
       WHERE i.key = ? AND i.status = 'reserved' AND i.payload_hash = ?`).get(key, hash);
@@ -232,9 +238,11 @@ export function claimDispatch(db, key, hash, now = Date.now(), downloadWritesEna
       const rows = db.prepare("SELECT key, status FROM items WHERE action_id = ? ORDER BY seq").all(item.action_id);
       if (String(terms.couponNo) !== issueCouponNo || !Array.isArray(members) || !isDeepStrictEqual(JSON.parse(item.body).member_id, members) ||
           !isDeepStrictEqual(rows.map(r => r.key), members.map(m => `issue:${issueCouponNo}:${m}`)) || rows[0].key !== key ||
-          rows.some(r => r.status !== "reserved") || !testCouponNos(db).has(issueCouponNo) ||
-          // STEP 6: the server allowlist is read again at claim time (the gateway passes COUPON_TEST_RELEASE_MEMBERS).
-          !members.every(m => testReleaseMembers.includes(m)) || terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
+          rows.some(r => r.status !== "reserved") ||
+          // STEP 6/8: the server settings are read again at claim time (the gateway passes COUPON_TEST_RELEASE_MEMBERS and
+          // COUPON_NATIVE_BULK_CUSTOMERS). test: TEST coupon and every member listed; customer: setting on, never a TEST coupon.
+          !(nativeBulkModeOf(terms) === "test" ? testCouponNos(db).has(issueCouponNo) && members.every(m => testReleaseMembers.includes(m))
+            : nativeBulkModeOf(terms) === "customer" && customerNativeBulk === true && !testCouponNos(db).has(issueCouponNo)) || terms.coupon?.download || hasUnresolvedCreate(db, issueCouponNo, terms.coupon?.name)) return false;
       const moved = db.prepare("UPDATE items SET status = 'dispatching', updated = ? WHERE action_id = ? AND status = 'reserved'").run(now, item.action_id).changes;
       if (moved !== rows.length) throw new FlowError("CONFLICT", "native bulk claim raced");
       return true;
@@ -362,7 +370,7 @@ function issueMemberProblem(member, memberId, gradeNo, batchIssue) {
 }
 
 export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL_MS, maxMembers = MAX_ISSUE_MEMBERS, writesEnabled = () => true,
-  downloadWritesEnabled = () => false, waitForIssueRead = wait, releaseMinAgeMs = RELEASE_MIN_AGE_MS, testReleaseMembers = () => [], approvalPath = id => `/api/coupon-approvals/${id}` }) {
+  downloadWritesEnabled = () => false, waitForIssueRead = wait, releaseMinAgeMs = RELEASE_MIN_AGE_MS, testReleaseMembers = () => [], customerNativeBulk = () => false, approvalPath = id => `/api/coupon-approvals/${id}` }) {
   const db = openStore(path);
   const tx = action => transaction(db, action);
   const audit = (actor, actionId, event, detail) => auditRow(db, now(), actor, actionId, event, detail);
@@ -426,11 +434,21 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
       members.push({ memberId, ok: !reasons.length, reasons });
     }
     // Native Bulk gate, checked at preview AND again at execute (a setting change after approval blocks the POST).
+    let nativeBulkMode = null;
     if (nativeBulk) {
+      // The one POST adds every member at once; verify must still read the whole ledger afterwards, so the issues already
+      // there plus this batch must fit the scan cap (unchanged). Otherwise refuse before anything is sent.
+      if (full?.rows && full.rows.length + memberIds.length > LEDGER_SCAN_MAX) {
+        blocked.push(`native bulk would take the coupon ledger to ${full.rows.length + memberIds.length} issues, past the ${LEDGER_SCAN_MAX}-issue verify cap`);
+      }
       const allowed = new Set(testReleaseMembers() ?? []);
+      const testCoupon = testCouponNos(db).has(String(couponNo));
+      nativeBulkMode = testCoupon && memberIds.every(memberId => allowed.has(memberId)) ? "test" : "customer";
       if (!nativeBulkSize(memberIds)) blocked.push(`native bulk needs ${NATIVE_BULK_MIN}-${NATIVE_BULK_MAX} unique members`);
-      if (memberIds.some(memberId => !allowed.has(memberId))) blocked.push("native bulk members must each be listed in COUPON_TEST_RELEASE_MEMBERS");
-      if (!testCouponNos(db).has(String(couponNo))) blocked.push("native bulk requires a TEST coupon created by this flow under a test campaign");
+      if (nativeBulkMode === "customer") {
+        if (customerNativeBulk() !== true) blocked.push("customer native bulk is off (COUPON_NATIVE_BULK_CUSTOMERS is not on); test mode needs a TEST coupon and only members listed in COUPON_TEST_RELEASE_MEMBERS");
+        if (testCoupon) blocked.push("customer native bulk refuses a TEST coupon; a TEST coupon takes only members listed in COUPON_TEST_RELEASE_MEMBERS");
+      }
     }
     const confirmed = selectEligible ? members.filter(m => m.ok).map(m => m.memberId) : memberIds;
     if (!selectEligible || !confirmed.length) {
@@ -441,7 +459,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (shown?.period.type === "F" && Date.parse(shown.period.end ?? "") <= now()) blocked.push("coupon usable period has ended");
     return { blocked, conditionHash: conditionHash(coupon), members,
       terms: { couponNo, coupon: shown, memberIds: confirmed, issueCount: confirmed.length, issuanceState: issuanceState ?? null, issueSms: false,
-        ...(batchIssue ? { batchIssue: true, campaignId, issueEmail: false } : {}), ...(nativeBulk ? { nativeBulk: true, nativeBulkPosts: 1 } : {}) } };
+        ...(batchIssue ? { batchIssue: true, campaignId, issueEmail: false } : {}), ...(nativeBulk ? { nativeBulk: true, nativeBulkPosts: 1, nativeBulkMode } : {}) } };
   }
   async function statusChecks({ couponNo, status }) {
     const { coupon, issuanceState, blocked } = await couponCheck(couponNo);
@@ -507,7 +525,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
   }
   // Release: clears the holds of an earlier action only when Cafe24 shows the write did not happen.
   async function releaseChecks({ actionId }) {
-    const target = db.prepare("SELECT id, kind FROM actions WHERE id = ?").get(actionId);
+    const target = db.prepare("SELECT id, kind, terms FROM actions WHERE id = ?").get(actionId);
     if (!target || target.kind === "release") return { blocked: ["target action not found"], conditionHash: sha("none"), releasable: [], terms: { releaseOf: actionId } };
     const rows = db.prepare(`SELECT * FROM items WHERE action_id = ? AND status IN (${OPEN.map(() => "?").join(", ")}) ORDER BY seq`).all(actionId, ...OPEN);
     const blocked = [];
@@ -515,7 +533,9 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     if (!rows.length) blocked.push("no open server record for this action");
     // STEP 11: a create that Cafe24 definitely refused for a missing required field wrote nothing, so it needs no ledger-lag
     // wait. Every other failure (uncertain, submitted, mismatch, 5xx, timeout, other 4xx or 422 messages) keeps the wait.
-    const testMembers = new Set(target.kind === "issue" ? testReleaseMembers() ?? [] : []);
+    // A customer Native Bulk action never gets the test-mode exemption (STEP 8), whatever the settings say.
+    const customerBulk = target.kind === "issue" && JSON.parse(target.terms ?? "{}").nativeBulkMode === "customer";
+    const testMembers = new Set(target.kind === "issue" && !customerBulk ? testReleaseMembers() ?? [] : []);
     const testCoupons = testMembers.size ? testCouponNos(db) : new Set();
     // An in-flight record (reserved or dispatching: a POST may be under way) never gets the test-mode zero wait.
     const testExempt = row => { const t = JSON.parse(row.target); return !["reserved", "dispatching"].includes(row.status) &&
@@ -939,6 +959,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
 
   // The whole coupon ledger: complete pages, a stable issued_count equal to the row count, valid unique identities.
   // Anything else returns a reason. ponytail: 299-row cap (three 100-row pages); page further if coupons grow past it.
+  const LEDGER_SCAN_MAX = 299;
   async function readFullLedger(couponNo) {
     if (!adapter.readAllIssues) return { reason: "whole coupon issue ledger is not readable" };
     const readIssuedCount = async () => {
@@ -950,7 +971,7 @@ export function openCouponWriteFlow({ path, adapter, now = Date.now, ttlMs = TTL
     };
     try {
       const before = await readIssuedCount();
-      if (before === null || before > 299) return { reason: "coupon issued_count unavailable or beyond scan budget" };
+      if (before === null || before > LEDGER_SCAN_MAX) return { reason: "coupon issued_count unavailable or beyond scan budget" };
       const full = await adapter.readAllIssues(couponNo);
       if (!full?.complete || !Array.isArray(full.rows) || full.rows.length !== before || before !== await readIssuedCount()) {
         return { reason: "coupon issue pages incomplete or issued_count not reconciled" };
