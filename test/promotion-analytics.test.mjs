@@ -210,7 +210,9 @@ test("store: never created by opening; explicit init only; 0600 files (with WAL/
   db.close();
   assert.throws(() => openAnalyticsStore(path), /schema 2 is newer than this code \(1\)/);
   const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
-  assert.equal(/promotion-analytics/.test(server), false, "server.mjs does not import or open the analytics store");
+  // STEP 5-B: the only reference is the dashboard route prefix, served by a lazy import (nothing loaded at start).
+  assert.equal(/promotion-analytics/.test(server.replace('url.pathname.startsWith("/api/promotion-analytics/")', "")), false, "server.mjs does not import or open the analytics store");
+  assert.doesNotMatch(server, /^import .*promotion-/m);
 });
 
 test("store: a backup keeps campaigns, audience classifications and every snapshot revision", t => {

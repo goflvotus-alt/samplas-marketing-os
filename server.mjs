@@ -180,6 +180,18 @@ function loadMcpRoute() {
   return mcpRoutePromise;
 }
 const operatorSessions = new Set();
+// PROMOTION ANALYTICS STEP 5-B dashboard reads, loaded on first use (server start loads neither the analytics store
+// nor the MCP upstream). Own route-level gate: real loopback, operator session or the configured internal Basic
+// credential, so API_READ_AUTH=off never opens it. The coupon and member read credentials stay inside the server.
+// The gate runs here before the module is loaded, so an unauthorized request loads nothing and opens no store.
+let promotionDashboardPromise = null;
+const isPromotionDashboardAuthorized = (req) => isLocalRequest(req) || hasOperatorSession(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req));
+function loadPromotionDashboard() {
+  promotionDashboardPromise ||= import("./scripts/promotion-dashboard-api.mjs").then((m) => m.promotionDashboardFromEnv({ env, port, workDir,
+    authorized: isPromotionDashboardAuthorized,
+    log: (entry) => console.warn(`[promotion-dashboard] ${JSON.stringify(entry)}`) })).catch((error) => { promotionDashboardPromise = null; throw error; });
+  return promotionDashboardPromise;
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -325,6 +337,10 @@ const server = isMainModule ? createServer(async (req, res) => {
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.
     if (url.pathname.startsWith("/api/") && !isApiRequestAllowed(req, url.pathname)) {
       return json(res, { ok: false, error: "Unauthorized" }, 401);
+    }
+    if (url.pathname.startsWith("/api/promotion-analytics/")) {
+      if (!isPromotionDashboardAuthorized(req)) return json(res, { ok: false, error: "UNAUTHORIZED", data: null }, 401);
+      return (await loadPromotionDashboard())(req, res, url);
     }
     if (url.pathname === "/") {
       return serveFile(res, join(outputDir, "samplas-marketing-os.html"));

@@ -12268,3 +12268,201 @@ body.entity-compare-on .entity-compare-trend-legend {
     max-width: none;
   }
 }
+
+/* PROMOTION ANALYTICS STEP 5-C: every rule is scoped to #PromotionAnalytics (no shared class changes). */
+#PromotionAnalytics [hidden] {
+  display: none !important;
+}
+
+#PromotionAnalytics .pa-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+
+#PromotionAnalytics .pa-field {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#PromotionAnalytics .pa-field select {
+  min-width: 260px;
+}
+
+#PromotionAnalytics #paRefreshButton[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+#PromotionAnalytics .pa-header-meta {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  margin: 4px 0 14px;
+}
+
+#PromotionAnalytics .pa-meta-item {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+}
+
+#PromotionAnalytics .pa-meta-item > span {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#PromotionAnalytics .pa-meta-item strong {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+#PromotionAnalytics .pa-tabs {
+  margin: 14px 0;
+}
+
+#PromotionAnalytics .pa-status {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+#PromotionAnalytics .pa-status small {
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+#PromotionAnalytics .pa-tone-good { color: var(--green); border-color: rgba(32, 111, 84, 0.35); background: rgba(32, 111, 84, 0.07); }
+#PromotionAnalytics .pa-tone-warn { color: #8a6412; border-color: rgba(215, 166, 66, 0.55); background: rgba(215, 166, 66, 0.1); }
+#PromotionAnalytics .pa-tone-bad { color: var(--red); border-color: rgba(169, 66, 61, 0.4); background: rgba(169, 66, 61, 0.07); }
+#PromotionAnalytics .pa-tone-muted { color: var(--muted); background: #f1efe8; }
+
+#PromotionAnalytics .pa-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+#PromotionAnalytics .pa-status-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  text-transform: uppercase;
+  margin-left: 6px;
+}
+
+#PromotionAnalytics .pa-notice {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+
+#PromotionAnalytics .pa-notice strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+
+#PromotionAnalytics .pa-notice p {
+  margin: 2px 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+#PromotionAnalytics .pa-kpi strong {
+  display: block;
+  margin-top: 6px;
+}
+
+#PromotionAnalytics .pa-kpi {
+  min-height: 112px;
+}
+
+#PromotionAnalytics .pa-null {
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 0.8em;
+}
+
+#PromotionAnalytics .pa-note {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 6px;
+}
+
+#PromotionAnalytics .pa-flag {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 800;
+  color: #8a6412;
+  background: rgba(215, 166, 66, 0.14);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-left: 4px;
+}
+
+#PromotionAnalytics .pa-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+#PromotionAnalytics .pa-card {
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+#PromotionAnalytics .pa-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+#PromotionAnalytics .pa-card-head h4 {
+  margin: 0;
+  font-size: 15px;
+}
+
+#PromotionAnalytics .pa-table-wrap {
+  margin-top: 8px;
+}
+
+@media (max-width: 1100px) {
+  #PromotionAnalytics .pa-header-meta { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 720px) {
+  #PromotionAnalytics .pa-header-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #PromotionAnalytics .pa-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #PromotionAnalytics .pa-field select { min-width: 0; width: 100%; }
+}

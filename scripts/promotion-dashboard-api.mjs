@@ -1,0 +1,323 @@
+// PROMOTION ANALYTICS STEP 5-B: read-only dashboard API over the stored campaign ledger and the live STEP 3/STEP 4
+// engines. GET only. No route here writes: the store is opened read-only (openAnalyticsStoreReadOnly), never created,
+// and no snapshot or baseline is saved. Responses carry aggregates only: no member, order or issue ID, no audience row,
+// no raw order, no credential and no internal error text.
+//
+//   GET /api/promotion-analytics/campaigns                       registered campaigns (store only)
+//   GET /api/promotion-analytics/campaigns/:id                   campaign, coupon terms, audience, initial BASELINE (store only)
+//   GET /api/promotion-analytics/campaigns/:id/observation       current coupon (STEP 3) and CRM (STEP 4) figures (live Cafe24 GET)
+//   GET /api/promotion-analytics/campaigns/:id/history           stored BASELINE and performance snapshots (store only)
+//
+// Access is decided by the caller-supplied authorized(req) (server.mjs: real loopback, operator session or the
+// configured internal Basic credential). It is checked on every request, so API_READ_AUTH=off never opens it.
+import { AnalyticsError, BASELINE_FIELDS, analyticsStorePath, audienceSummary, baselineMemberCounts, campaignAudience, getCampaign, openAnalyticsStoreReadOnly,
+  reportingPoints, snapshotHistory } from "./promotion-analytics.mjs";
+import { CALC_VERSION as BASELINE_CALC_VERSION } from "./promotion-analytics-ops.mjs";
+import { PERFORMANCE_FIELDS, collectCouponPerformance, performancePayload } from "./promotion-performance.mjs";
+import { CRM_FIELDS, DEFAULT_FOLLOW_UP_DAYS, collectCrmConversion, crmPayload, initialBaselineStatus } from "./promotion-crm-performance.mjs";
+import { ToolError, createUpstream } from "./mcp/upstream.mjs";
+
+export const PROMOTION_DASHBOARD_PREFIX = "/api/promotion-analytics/";
+// Small campaigns only (STEP 6 owns large collection). Calls count real upstream GETs; reads served from the shared
+// order memo do not count. A refused call is a failed read, so the engines report PARTIAL, never a final value.
+export const DASHBOARD_LIMITS = { maxCustomers: 20, maxUpstreamCalls: 300, maxDurationMs: 90_000 };
+
+const ID = /^[A-Za-z0-9_-]{3,64}$/;
+const STORE_SOURCE = "promotion-analytics store (read-only)";
+const LIVE_SOURCE = "cafe24 GET via /api/coupon-director and /api/member-director (live); promotion-analytics store (read-only)";
+const DAY = 86_400_000;
+const iso = t => new Date(t).toISOString();
+const pick = (obj, keys) => obj && typeof obj === "object" ? Object.fromEntries(keys.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]])) : null;
+const CAMPAIGN_LIST_FIELDS = ["campaignId", "campaignName", "campaignType", "campaignStatus", "campaignStartAt", "campaignEndAt"];
+const CAMPAIGN_FIELDS = [...CAMPAIGN_LIST_FIELDS, "objective", "primaryKpi", "secondaryKpis", "baselinePeriod", "reportingWindows", "createdAt", "updatedAt"];
+const AUDIENCE_FIELDS = ["audienceStatus", "issuedCouponCount", "uniqueCustomerCount", "testIssueCount", "excludedIssueCount"];
+// couponTermsOf (coupon-write-flow.mjs) keys; notifications are left out.
+const TERMS_FIELDS = ["couponNo", "name", "benefit", "amountBasis", "minPurchase", "sites", "scope", "products", "categories", "memberGrade", "period",
+  "perMember", "perOrder", "download"];
+const SNAPSHOT_PAYLOAD_FIELDS = [...new Set([...BASELINE_FIELDS, ...PERFORMANCE_FIELDS, ...CRM_FIELDS])];
+const READ_ORDER = ["COMPLETE", "PARTIAL", "UNAVAILABLE"];
+const CALC_ORDER = ["COMPLETE", "UNVERIFIED", "PARTIAL", "INCONSISTENT", "UNAVAILABLE"];
+const worst = (order, values) => values.reduce((a, b) => (order.indexOf(b) > order.indexOf(a) ? b : a), order[0]);
+
+class HttpError extends Error {
+  constructor(status, code) { super(code); this.status = status; this.code = code; }
+}
+const meta = ({ source = STORE_SOURCE, asOf = null, collectedAt = null, readCompleteness = "COMPLETE", completeness = "COMPLETE", unverified = [] } = {}) =>
+  ({ source, asOf, collectedAt, readCompleteness, completeness, unverified });
+
+function send(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+  res.end(JSON.stringify(body));
+}
+const failure = (res, status, error) => send(res, status, { ok: false, error, data: null,
+  meta: meta({ source: null, readCompleteness: "UNAVAILABLE", completeness: "UNAVAILABLE", unverified: [error] }) });
+
+// Opens the existing store read-only; a missing store or a schema mismatch is UNAVAILABLE, never created or migrated.
+function withStore(storePath, fn) {
+  let db;
+  try { db = openAnalyticsStoreReadOnly(storePath); }
+  catch (e) {
+    if (e instanceof AnalyticsError && e.code === "NOT_FOUND") throw new HttpError(503, "STORE_UNAVAILABLE");
+    if (e instanceof AnalyticsError && e.code === "CONFLICT") throw new HttpError(503, "STORE_SCHEMA_MISMATCH");
+    throw new HttpError(503, "STORE_UNAVAILABLE");
+  }
+  try { return fn(db); } finally { db.close(); }
+}
+function campaignOf(db, id) {
+  const c = getCampaign(db, id);
+  if (!c) throw new HttpError(404, "CAMPAIGN_NOT_FOUND");
+  return c;
+}
+
+function listCampaigns(db, at) {
+  const ids = db.prepare("SELECT campaign_id FROM campaigns ORDER BY campaign_id").all().map(r => r.campaign_id);
+  return ids.map(id => ({ ...pick(getCampaign(db, id), CAMPAIGN_LIST_FIELDS), audienceSummary: pick(audienceSummary(db, id, { asOf: at }), AUDIENCE_FIELDS) }));
+}
+
+// Initial BASELINE: revision 1 of the BASELINE snapshot and the first stored status of each member (never changed here).
+// Its own limits (snapshot state, UNVERIFIED members, counts that disagree, customers without or beyond a
+// classification) give its completeness; partial counts are kept. status: STORED (verified) or the worst state.
+function baselineOf(db, id) {
+  const revisions = snapshotHistory(db, id, "BASELINE", BASELINE_CALC_VERSION);
+  const first = revisions[0] ?? null;
+  if (!first) return { status: "UNAVAILABLE", completeness: "UNAVAILABLE", unverified: ["BASELINE not stored"], calcVersion: BASELINE_CALC_VERSION, revision: null,
+    revisionCount: 0, asOf: null, collectedAt: null, readCompleteness: null, snapshotCompleteness: null, payload: null, initialMemberStatus: null,
+    missingClassificationCount: null, extraClassificationCount: null };
+  const p = pick(first.payload, BASELINE_FIELDS);
+  const counts = baselineMemberCounts(db, id, BASELINE_CALC_VERSION, "initial");
+  const total = counts.BUYER + counts.NON_BUYER + counts.UNVERIFIED;
+  const classified = new Set(initialBaselineStatus(db, id, BASELINE_CALC_VERSION).keys());
+  const customers = new Set(campaignAudience(db, id).filter(r => r.classification === "CUSTOMER").map(r => r.memberId));
+  const missing = [...customers].filter(m => !classified.has(m)).length, extra = [...classified].filter(m => !customers.has(m)).length;
+  const issues = [];
+  const add = (state, reason) => issues.push([state, reason]);
+  if (first.readCompleteness !== "COMPLETE") add("PARTIAL", `initial BASELINE snapshot read is ${first.readCompleteness}`);
+  if (first.completeness !== "COMPLETE") add(CALC_ORDER.includes(first.completeness) ? first.completeness : "UNVERIFIED", `initial BASELINE snapshot is ${first.completeness}`);
+  if (!total) add("UNVERIFIED", "BASELINE member statuses not stored");
+  else {
+    if (counts.UNVERIFIED) add("UNVERIFIED", "some customers have an UNVERIFIED initial BASELINE classification");
+    if ((p.buyers != null && p.buyers !== counts.BUYER) || (p.nonBuyers != null && p.nonBuyers !== counts.NON_BUYER)) add("INCONSISTENT", "BASELINE snapshot and stored member statuses differ");
+    if (p.uniqueCustomerCount != null && p.uniqueCustomerCount !== total) add("INCONSISTENT", "BASELINE uniqueCustomerCount differs from the initial classifications");
+  }
+  if (customers.size && (missing || extra)) add("INCONSISTENT", "initial classifications do not match the campaign customers");
+  const completeness = worst(CALC_ORDER, ["COMPLETE", ...issues.map(([state]) => state)]);
+  return { status: completeness === "COMPLETE" ? "STORED" : completeness, completeness, unverified: issues.map(([, r]) => r), calcVersion: BASELINE_CALC_VERSION,
+    revision: first.revision, revisionCount: revisions.length, asOf: first.asOf, collectedAt: first.collectedAt, readCompleteness: first.readCompleteness,
+    snapshotCompleteness: first.completeness, payload: p, initialMemberStatus: total ? counts : null,
+    missingClassificationCount: customers.size ? missing : null, extraClassificationCount: customers.size ? extra : null };
+}
+
+function campaignDetail(db, id, now) {
+  const c = campaignOf(db, id);
+  const at = iso(now);
+  const unverified = [];
+  const coupons = db.prepare("SELECT coupon_no, terms_snapshot FROM campaign_coupons WHERE campaign_id = ? ORDER BY coupon_no").all(id)
+    .map(r => { const t = r.terms_snapshot == null ? null : JSON.parse(r.terms_snapshot); return { couponNo: r.coupon_no, terms: t ? pick(t, TERMS_FIELDS) : null }; });
+  if (coupons.some(k => !k.terms)) unverified.push("coupon terms not stored for a campaign coupon");
+  const audience = pick(audienceSummary(db, id, { asOf: at }), AUDIENCE_FIELDS);
+  if (audience.audienceStatus !== "IMPORTED") unverified.push("audience not imported");
+  const baseline = baselineOf(db, id);
+  if (baseline.status === "UNAVAILABLE") unverified.push("BASELINE not stored");
+  else unverified.push(...baseline.unverified);
+  const points = reportingPoints(c.campaignStartAt, c.reportingWindows).map(x => ({ ...x, reached: Date.parse(x.asOf) <= now }));
+  const completeness = worst(CALC_ORDER, [unverified.length ? "UNVERIFIED" : "COMPLETE", baseline.status === "UNAVAILABLE" ? "UNVERIFIED" : baseline.completeness]);
+  return { data: { campaign: pick(c, CAMPAIGN_FIELDS), coupons, audienceSummary: audience, baseline, reportingPoints: points },
+    meta: meta({ asOf: at, collectedAt: at, completeness, unverified }) };
+}
+
+// Stored rows only: a point that was never collected is listed with stored false and no values, never as zero.
+function history(db, id, now) {
+  const c = campaignOf(db, id);
+  const at = iso(now);
+  const keys = db.prepare("SELECT DISTINCT point, calc_version FROM snapshots WHERE campaign_id = ? ORDER BY point, calc_version").all(id);
+  const snapshots = keys.flatMap(k => snapshotHistory(db, id, k.point, k.calc_version).map(s => ({ point: k.point, calcVersion: k.calc_version, revision: s.revision,
+    asOf: s.asOf, collectedAt: s.collectedAt, source: s.source, readCompleteness: s.readCompleteness, completeness: s.completeness, unverified: s.unverified,
+    payload: pick(s.payload, SNAPSHOT_PAYLOAD_FIELDS) })));
+  const storedPoints = new Set(snapshots.map(s => s.point));
+  const points = reportingPoints(c.campaignStartAt, c.reportingWindows).map(x => ({ ...x, reached: Date.parse(x.asOf) <= now, stored: storedPoints.has(x.point) }));
+  return { data: { campaignId: id, snapshots, reportingPoints: points }, meta: meta({ collectedAt: at }) };
+}
+
+// Upstream wrapper: counts real GETs and refuses past the call or time budget (a ToolError, which the engines treat
+// as a failed read). Order detail and order coupon rows are memoised so STEP 3 and STEP 4 share them; coupon and
+// issue ledger reads are never memoised (collectLedger reads the coupon before and after the pages).
+// One engine's ledger read, checked like collectLedger and computeCouponPerformance: the coupon read before and after
+// the pages (exactly once each, unchanged), a readable issued_count, every page an array, the last page short, rows
+// equal to issued_count, and valid, distinct issue numbers of this coupon. Only two verified reads can be SAME.
+const ISSUE_PAGE = 100;
+const ISSUE_NO = /^\d{1,40}$/;
+const LEDGER_KEYS = ["issue_no", "member_id", "used_coupon", "used_date", "related_order_id"];
+function verifiedLedger(e, couponNo) {
+  if (!e || e.failed || e.coupons.length !== 2 || e.coupons.includes(null) || JSON.stringify(e.coupons[0]) !== JSON.stringify(e.coupons[1])) return null;
+  const count = String(e.coupons[1].issued_count ?? "");
+  if (!/^\d{1,15}$/.test(count) || !e.pages.length || e.pages.includes(null) || e.pages.at(-1).length >= ISSUE_PAGE) return null;
+  const rows = e.pages.flat();
+  const ids = rows.map(r => String(r?.issue_no ?? ""));
+  if (rows.length !== Number(count) || new Set(ids).size !== ids.length || rows.some((r, i) => !ISSUE_NO.test(ids[i]) || String(r?.coupon_no ?? "") !== couponNo)) return null;
+  return JSON.stringify([count, rows.map(r => JSON.stringify(LEDGER_KEYS.map(k => r?.[k] ?? null))).sort()]);
+}
+// Evidence of a difference without two verified reads: both first issued_counts readable and different, or one issue
+// number read on both sides (once each) with different values.
+function ledgerDiffers(a, b, couponNo) {
+  const first = e => { const v = String(e?.coupons[0]?.issued_count ?? ""); return /^\d{1,15}$/.test(v) ? v : null; };
+  if (first(a) !== null && first(b) !== null && first(a) !== first(b)) return true;
+  const index = e => {
+    const seen = new Map(), dup = new Set();
+    for (const r of (e?.pages ?? []).filter(Boolean).flat()) {
+      const id = String(r?.issue_no ?? "");
+      if (!ISSUE_NO.test(id) || String(r?.coupon_no ?? "") !== couponNo) continue;
+      if (seen.has(id)) dup.add(id); else seen.set(id, JSON.stringify(LEDGER_KEYS.map(k => r?.[k] ?? null)));
+    }
+    for (const id of dup) seen.delete(id);
+    return seen;
+  };
+  const x = index(a), y = index(b);
+  return [...x].some(([id, v]) => y.has(id) && y.get(id) !== v);
+}
+function ledgerAgreementOf(a, b, couponNo) {
+  const ka = verifiedLedger(a, couponNo), kb = verifiedLedger(b, couponNo);
+  if (ka !== null && kb !== null) return ka === kb ? "SAME" : "DIFFERENT";
+  return ledgerDiffers(a, b, couponNo) ? "DIFFERENT" : "UNKNOWN";
+}
+
+// The budget belongs to one observation: a later request starts a new one.
+// Ledger reads (coupon rows and issue pages) are also recorded per phase ("coupon" = STEP 3 panel, "crm" = STEP 4),
+// in memory only, so the two independent reads of each coupon ledger can be compared after the observation.
+const ISSUES_PATH = /^\/api\/coupon-director\/coupons\/(\d{1,30})\/issues$/;
+function budgetedReader(up, { maxUpstreamCalls, deadline, now }) {
+  const state = { calls: 0, refused: 0, phase: "coupon", ledgers: { coupon: new Map(), crm: new Map() } };
+  const gate = name => (path, params) => {
+    if (state.calls >= maxUpstreamCalls || now() > deadline) { state.refused++; return Promise.reject(new ToolError("UPSTREAM_UNAVAILABLE", "observation read budget reached")); }
+    state.calls++;
+    return up[name](path, params);
+  };
+  const raw = gate("getCouponJson");
+  const coupon = (path, params) => {
+    const no = path === "/api/coupon-director/coupons" ? String(params?.coupon_no ?? "") : ISSUES_PATH.exec(path)?.[1];
+    if (!no) return raw(path, params);
+    const book = state.ledgers[state.phase];
+    const entry = book.get(no) ?? { coupons: [], pages: [], failed: false };
+    book.set(no, entry);
+    return raw(path, params).then(body => {
+      if (path === "/api/coupon-director/coupons") {
+        const rows = Array.isArray(body?.coupons) ? body.coupons.filter(c => String(c?.coupon_no) === no) : [];
+        entry.coupons.push(rows.length === 1 ? rows[0] : null); // readCoupon's rule: the coupon exactly once
+      } else entry.pages.push(Array.isArray(body?.issues) ? body.issues : null);
+      return body;
+    }, e => { entry.failed = true; throw e; });
+  };
+  const memo = new Map();
+  return { state, reader: { getMemberJson: gate("getMemberJson"),
+    getCouponJson: (path, params) => {
+      if (!path.startsWith("/api/coupon-director/orders/")) return coupon(path, params);
+      const key = `${path} ${JSON.stringify(params)}`;
+      if (!memo.has(key)) memo.set(key, coupon(path, params).catch(e => { memo.delete(key); throw e; }));
+      return memo.get(key);
+    } } };
+}
+
+const engineView = (r, payload) => ({ asOf: r.asOf, collectedAt: r.collectedAt, readTiming: r.readTiming, readCompleteness: r.readCompleteness,
+  completeness: r.completeness, unverified: r.unverified, performance: payload });
+
+async function observe({ storePath, upstream, now, limits, id }) {
+  // Store first (closed before any network call); member IDs and audience rows stay inside this function.
+  const { campaign, audience, baselineStatus, baseline } = withStore(storePath, db => {
+    const c = campaignOf(db, id);
+    return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
+  });
+  // The BASELINE group state, beside (not inside) the current purchase figures.
+  const baselineView = pick(baseline, ["status", "completeness", "unverified", "missingClassificationCount", "extraClassificationCount"]);
+  const customers = audience.filter(r => r.classification === "CUSTOMER");
+  const customerCount = new Set(customers.map(r => r.memberId)).size;
+  const start = Date.parse(campaign.campaignStartAt), end = campaign.campaignEndAt == null ? null : Date.parse(campaign.campaignEndAt);
+  const t0 = now();
+  if (!customers.length) throw new HttpError(422, "AUDIENCE_NOT_IMPORTED");
+  if (!baselineStatus.size) throw new HttpError(422, "BASELINE_NOT_STORED");
+  if (end === null) throw new HttpError(422, "CAMPAIGN_END_NOT_SET");
+  if (t0 < start) throw new HttpError(422, "CAMPAIGN_NOT_STARTED");
+  if (t0 > end + DEFAULT_FOLLOW_UP_DAYS * DAY) throw new HttpError(422, "FOLLOW_UP_WINDOW_ENDED");
+  if (customerCount > limits.maxCustomers) throw new HttpError(422, "CAMPAIGN_TOO_LARGE");
+
+  const asOf = iso(t0); // one point for both engines; no caller-supplied asOf
+  const window = { startAt: campaign.campaignStartAt, endAt: campaign.campaignEndAt };
+  const { state, reader } = budgetedReader(upstream(), { maxUpstreamCalls: limits.maxUpstreamCalls, deadline: t0 + limits.maxDurationMs, now });
+  // STEP 3 per coupon, kept apart (never added across coupons). A failed ledger read is UNAVAILABLE, not zero.
+  const coupons = [];
+  for (const couponNo of [...new Set(customers.map(r => String(r.couponNo)))].sort()) {
+    try {
+      const r = await collectCouponPerformance(reader, { couponNo, audience, window, asOf, now });
+      coupons.push({ couponNo, ...engineView(r, performancePayload(r)) });
+    } catch (e) {
+      if (!(e instanceof AnalyticsError || e instanceof ToolError)) throw e;
+      coupons.push({ couponNo, asOf, collectedAt: null, readTiming: null, readCompleteness: "UNAVAILABLE", completeness: "UNAVAILABLE",
+        unverified: ["coupon issue ledger not read"], performance: null });
+    }
+  }
+  state.phase = "crm";
+  const crm = await collectCrmConversion(reader, { campaignId: id, audience, baselineStatus, window, asOf, now });
+  // Elapsed time at the end as well: a call started before the deadline may finish after it (up to the upstream timeout).
+  const elapsedMs = now() - t0;
+  const timeExceeded = elapsedMs > limits.maxDurationMs;
+  const budgetReached = state.refused > 0 || timeExceeded;
+  // The coupon panel and the CRM attribution each read the coupon ledger (same asOf, separate reads). SAME: both reads
+  // returned verified ledgers with identical issued counts and issue rows; DIFFERENT: evidence that the ledger changed
+  // between them; UNKNOWN: a read failed or did not pass the ledger checks. Amount checks play no part here.
+  const agreement = coupons.map(({ couponNo }) => ledgerAgreementOf(state.ledgers.coupon.get(couponNo), state.ledgers.crm.get(couponNo), couponNo));
+  const ledgerAgreement = agreement.includes("DIFFERENT") ? "DIFFERENT" : agreement.includes("UNKNOWN") ? "UNKNOWN" : "SAME";
+  const parts = [...coupons, { readCompleteness: crm.readCompleteness, completeness: crm.completeness, unverified: crm.unverified }];
+  const unverified = [...new Set([...parts.flatMap(p => p.unverified), ...(state.refused > 0 ? ["observation read budget reached: figures are not final"] : []),
+    ...(timeExceeded ? ["observation time limit exceeded: figures are not final"] : []),
+    ...(ledgerAgreement === "DIFFERENT" ? ["coupon ledger differed between the coupon and CRM reads"] : []),
+    ...(ledgerAgreement === "UNKNOWN" ? ["coupon ledger reads of the coupon and CRM engines could not be compared"] : [])])].sort();
+  let readCompleteness = worst(READ_ORDER, parts.map(p => p.readCompleteness));
+  let completeness = worst(CALC_ORDER, parts.map(p => p.completeness));
+  if (budgetReached) { readCompleteness = worst(READ_ORDER, [readCompleteness, "PARTIAL"]); completeness = worst(CALC_ORDER, [completeness, "PARTIAL"]); }
+  if (ledgerAgreement === "DIFFERENT") completeness = worst(CALC_ORDER, [completeness, "INCONSISTENT"]);
+  if (ledgerAgreement === "UNKNOWN") completeness = worst(CALC_ORDER, [completeness, "UNVERIFIED"]);
+  const collectedAt = [crm.collectedAt, ...coupons.map(k => k.collectedAt)].filter(Boolean).sort().at(-1);
+  return { data: { campaignId: id, asOf, coupons, crm: engineView(crm, crmPayload(crm)),
+    load: { customerCount, maxCustomers: limits.maxCustomers, upstreamCalls: state.calls, maxUpstreamCalls: limits.maxUpstreamCalls,
+      elapsedMs, maxDurationMs: limits.maxDurationMs, timeExceeded, budgetReached }, baseline: baselineView },
+  meta: { ...meta({ source: LIVE_SOURCE, asOf, collectedAt, readCompleteness, completeness, unverified }),
+    collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement, baselineStatus: baselineView.status } };
+}
+
+// One observation at a time: a second request for the same campaign joins the running one; another campaign waits
+// for nothing and is refused (429) until it ends.
+export function createPromotionDashboardApi({ authorized, storePath, upstream, now = Date.now, limits = DASHBOARD_LIMITS, log = () => {} }) {
+  let running = null;
+  return async function handle(req, res, url) {
+    try {
+      if (typeof authorized !== "function" || authorized(req) !== true) return failure(res, 401, "UNAUTHORIZED");
+      if (req.method !== "GET") { res.setHeader("Allow", "GET"); return failure(res, 405, "METHOD_NOT_ALLOWED"); }
+      if ([...url.searchParams.keys()].length) return failure(res, 400, "QUERY_NOT_ACCEPTED");
+      const parts = url.pathname.slice(PROMOTION_DASHBOARD_PREFIX.length).split("/");
+      if (parts[0] !== "campaigns" || parts.length > 3 || (parts.length === 3 && !["observation", "history"].includes(parts[2]))) return failure(res, 404, "NOT_FOUND");
+      if (parts.length === 1) {
+        const at = iso(now());
+        return send(res, 200, { ok: true, data: { campaigns: withStore(storePath, db => listCampaigns(db, at)) }, meta: meta({ asOf: at, collectedAt: at }) });
+      }
+      const id = parts[1];
+      if (!ID.test(id)) return failure(res, 400, "INVALID_CAMPAIGN_ID");
+      if (parts.length === 2) return send(res, 200, { ok: true, ...withStore(storePath, db => campaignDetail(db, id, now())) });
+      if (parts[2] === "history") return send(res, 200, { ok: true, ...withStore(storePath, db => history(db, id, now())) });
+      if (running && running.id !== id) return failure(res, 429, "OBSERVATION_BUSY");
+      if (!running) {
+        const promise = observe({ storePath, upstream, now, limits, id }).finally(() => { if (running?.promise === promise) running = null; });
+        running = { id, promise };
+      }
+      return send(res, 200, { ok: true, ...(await running.promise) });
+    } catch (e) {
+      if (e instanceof HttpError) return failure(res, e.status, e.code);
+      log({ route: "promotion-analytics", error: e?.name ?? "Error" }); // no message: it may carry paths or IDs
+      return failure(res, 500, "INTERNAL_ERROR");
+    }
+  };
+}
+
+// server.mjs wiring: the production store path and the loopback upstream with the existing read credentials (same as
+// the promotion-analytics CLI). No new environment variable.
+export const promotionDashboardFromEnv = ({ env, port, workDir, authorized, log }) => createPromotionDashboardApi({ authorized, log,
+  storePath: analyticsStorePath(workDir),
+  upstream: () => createUpstream({ baseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
+    couponCredential: env.COUPON_READ_BASIC_AUTH || "", memberCredential: env.MEMBER_READ_BASIC_AUTH || "" }) });
