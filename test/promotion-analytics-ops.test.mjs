@@ -256,7 +256,9 @@ test("recovery: a failure inside register leaves no campaign, audience or snapsh
 
 test("server start is unchanged: server.mjs loads neither the analytics store nor the operator commands", () => {
   const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
-  assert.equal(/promotion-analytics/.test(server), false);
+  // STEP 5-B: the only reference is the dashboard route prefix, served by a lazy import (nothing loaded at start).
+  assert.equal(/promotion-analytics/.test(server.replace('url.pathname.startsWith("/api/promotion-analytics/")', "")), false);
+  assert.doesNotMatch(server, /^import .*promotion-/m);
 });
 
 // ---- STEP 2-C-A final review ----
