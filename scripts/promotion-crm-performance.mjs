@@ -17,6 +17,7 @@ export const CALC_VERSION = "crm-conversion-v1";
 export const CRM_FINANCIAL_METHOD = "PAYMENT_AMOUNT_AS_SENT_REFUND_NET_UNVERIFIED";
 export const REPEAT_WINDOWS = [7, 14, 30, 60, 90];
 export const DEFAULT_FOLLOW_UP_DAYS = 90;
+export const MAX_FOLLOW_UP_DAYS = 365;
 const DAY = 86_400_000;
 const ORDER_ID = /^\d{8}-\d{7}$/;
 const timeOf = v => typeof v === "string" && v && Number.isFinite(Date.parse(v)) ? Date.parse(v) : typeof v === "number" && Number.isFinite(v) ? v : null;
@@ -50,8 +51,11 @@ export function initialBaselineStatus(db, campaignId, calcVersion = "baseline-v1
 const PURCHASE = new Set(["VALID", "PARTIAL_CLAIM"]);
 const NO_PURCHASE = new Set(["UNPAID", "CANCELED", "PAID_AFTER_POINT"]);
 const SAME = ["order_id", "member_id", "paid", "canceled"];
+// payment_date: absent (null, undefined or "") is "not provided"; anything else must be a readable time.
+const given = v => v !== null && v !== undefined && v !== "";
 function sameOrder(a, b) {
-  return SAME.every(k => String(a?.[k] ?? "") === String(b?.[k] ?? "")) && timeOf(a?.order_date) === timeOf(b?.order_date) &&
+  const paidAtSame = !given(a?.payment_date) || !given(b?.payment_date) || timeOf(a.payment_date) === timeOf(b.payment_date);
+  return paidAtSame && SAME.every(k => String(a?.[k] ?? "") === String(b?.[k] ?? "")) && timeOf(a?.order_date) === timeOf(b?.order_date) &&
     strictMoney(a?.actual_order_amount?.payment_amount) === strictMoney(b?.actual_order_amount?.payment_amount);
 }
 function orderState(row, detail, point) {
@@ -71,7 +75,9 @@ function orderState(row, detail, point) {
   const live = codes.filter(c => c[0] === "N").length;
   if (!live) return { state: "CLAIM_UNVERIFIED" };
   if (row.canceled === "M" && live === codes.length) return { state: "STATE_UNVERIFIED", reason: "partial cancel without a claimed item" };
-  const paidAt = timeOf(o.payment_date);
+  const paidAt = given(o.payment_date) ? timeOf(o.payment_date) : null;
+  if (given(o.payment_date) && paidAt === null) return { state: "STATE_UNVERIFIED", reason: "payment_date given but unreadable" };
+  if (paidAt !== null && paidAt < timeOf(o.order_date)) return { state: "STATE_UNVERIFIED", reason: "payment_date before order_date" };
   if (paidAt !== null && paidAt > point) return { state: "PAID_AFTER_POINT" };
   const timing = paidAt === null ? "CURRENT_PAID_STATE" : "PAYMENT_DATE";
   if (live !== codes.length) return { state: "PARTIAL_CLAIM", amount: null, timing };
@@ -89,15 +95,25 @@ function orderState(row, detail, point) {
 // A current used_coupon F alone never proves non-use (a coupon used and later restored shows F): the order's rows
 // must also show no campaign coupon. The discount amount is not computed here (STEP 3 owns it).
 const DETAIL_PAGE = 100;
-function attribution(memberIssues, orderId, read, couponNos) {
-  if (memberIssues === null) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED" };
+// issuesByCoupon: Map couponNo -> this member's STEP 3 issues of that coupon (null: a coupon without a usable result).
+// Each campaign coupon is checked on its own: its ledger link to this order and its own row on the order must agree.
+// A link of coupon A and a row of coupon B never make a coupon order. A row without a coupon number is not "another
+// coupon": it leaves the order unverified.
+function attribution(issuesByCoupon, orderId, read, couponNos) {
+  if (issuesByCoupon === null) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED" };
   if (read?.status !== "OK" || !Array.isArray(read.rows) || read.rows.length >= DETAIL_PAGE) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", unread: true };
   if (read.rows.some(r => r?.order_id != null && String(r.order_id) !== orderId)) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", inconsistent: true };
-  const row = read.rows.some(r => couponNos.includes(String(r?.coupon_no ?? "")));
-  const linked = memberIssues.some(i => i.link === "LINKED" && i.orderId === orderId && !i.inconsistent);
-  if (linked && row) return { attribution: "CAMPAIGN_COUPON_ORDER" };
-  if (linked !== row) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", disagree: true };
-  if (memberIssues.some(i => i.usage === "USAGE_UNVERIFIED" || (i.usage === "USED" && (i.link !== "LINKED" || i.inconsistent)))) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED" };
+  if (read.rows.some(r => !/^\d{1,30}$/.test(String(r?.coupon_no ?? "")))) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", unknownCoupon: true };
+  let matched = false;
+  for (const no of couponNos) {
+    const linked = issuesByCoupon.get(no).some(i => i.link === "LINKED" && i.orderId === orderId && !i.inconsistent);
+    const row = read.rows.some(r => String(r.coupon_no) === no);
+    if (linked !== row) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", disagree: true };
+    matched ||= linked;
+  }
+  if (matched) return { attribution: "CAMPAIGN_COUPON_ORDER" };
+  const all = [...issuesByCoupon.values()].flat();
+  if (all.some(i => i.usage === "USAGE_UNVERIFIED" || (i.usage === "USED" && (i.link !== "LINKED" || i.inconsistent)))) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED" };
   return { attribution: "NO_CAMPAIGN_COUPON_ORDER" };
 }
 
@@ -116,6 +132,7 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
   const point = asOf == null ? read : timeOf(asOf);
   if (point === null) throw new Error("asOf must be an ISO time");
   if (point > read) throw new Error("asOf is after the read: a future point cannot be measured");
+  if (!Number.isSafeInteger(followUpDays) || followUpDays < 0 || followUpDays > MAX_FOLLOW_UP_DAYS) throw new Error(`followUpDays must be an integer 0..${MAX_FOLLOW_UP_DAYS}`);
   if (point > end + followUpDays * DAY) throw new Error(`asOf is past the campaign end plus ${followUpDays} follow-up days`);
   const readStart = collectionStartedAt == null ? null : timeOf(collectionStartedAt);
   if (collectionStartedAt != null && (readStart === null || readStart > read)) throw new Error("collectionStartedAt must be a time before collectedAt");
@@ -131,43 +148,76 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
   const byMember = new Map();
   for (const r of rows) byMember.set(r.memberId, [...(byMember.get(r.memberId) ?? []), r]);
 
-  // STEP 3 results: one per coupon, same point.
+  // STEP 3 results: one per campaign coupon, same point, and covering exactly this campaign's CUSTOMER issues.
+  // A result whose issues differ from the stored audience (another campaign, a missing or extra issue) or whose
+  // identifiers conflict (completeness INCONSISTENT) is not used for attribution. Its discount status is not needed.
   const results = new Map();
   for (const r of couponResults) {
     const no = String(r?.payload?.couponNo ?? "");
+    if (!couponNos.includes(no)) throw new Error("coupon result of a coupon outside this campaign's audience");
     if (results.has(no)) throw new Error("two coupon results for one coupon");
     if (timeOf(r.asOf) !== point) throw new Error("coupon result describes another point");
     results.set(no, r);
   }
-  const missingCoupon = couponNos.some(no => !results.has(no));
-  if (missingCoupon) { readPartial = true; flag("coupon usage not read for a campaign coupon: coupon attribution unverified"); }
-  const issuesOf = memberId => missingCoupon ? null : couponNos.flatMap(no => results.get(no).internal.issues.filter(i => i.memberId === memberId));
+  const usable = new Map();
+  for (const no of couponNos) {
+    const r = results.get(no);
+    if (!r) { readPartial = true; flag("coupon usage not read for a campaign coupon: coupon attribution unverified"); continue; }
+    const want = rows.filter(x => String(x.couponNo) === no).map(x => `${x.issueNo}:${x.memberId}`).sort();
+    const got = (r.internal?.issues ?? []).map(i => `${i.issueNo}:${i.memberId}`).sort();
+    if (JSON.stringify(want) !== JSON.stringify(got)) { flag("coupon result issues differ from the campaign audience", true); continue; }
+    if (r.completeness === "INCONSISTENT") { flag("coupon result has conflicting identifiers: coupon attribution unverified"); continue; }
+    // STEP 3 reports unknownUsageCount null exactly when its ledger contract failed (incomplete read, issued_count
+    // mismatch, bad issue rows): no usage of that coupon is known, so no order can be attributed.
+    if (r.payload?.unknownUsageCount == null) { readPartial = true; flag("coupon issue ledger not complete: coupon attribution unverified"); continue; }
+    usable.set(no, r);
+  }
+  // Per coupon, this member's issues; null when any campaign coupon has no usable result.
+  const issuesOf = memberId => couponNos.every(no => usable.has(no))
+    ? new Map(couponNos.map(no => [no, usable.get(no).internal.issues.filter(i => i.memberId === memberId)])) : null;
 
-  const owner = new Map(); // orderId -> memberId across members
+  // Issue times must lie inside the campaign window: an issue before the start or after the end is not a valid exposure.
+  const issueTime = r => { const t = timeOf(r.issuedAt); return t !== null && t >= start && t <= end ? t : null; };
+
+  // Pass 1: every listed row per member; order IDs listed with different values, or under two members, are conflicts
+  // and stay out of every count and subtotal.
+  const listed = new Map(), owners = new Map(), conflicted = new Set();
+  for (const memberId of byMember.keys()) {
+    const got = memberOrders.get(memberId);
+    if (!Array.isArray(got?.orders)) continue;
+    const byId = new Map();
+    let invalid = 0;
+    for (const o of got.orders) {
+      const id = String(o?.order_id ?? "");
+      if (!ORDER_ID.test(id) || String(o.member_id ?? "") !== memberId) { flag("order list row without a valid order ID or of another member", true); invalid++; continue; }
+      if (byId.has(id)) { if (JSON.stringify(byId.get(id)) !== JSON.stringify(o)) { flag("the same order returned with different values", true); conflicted.add(id); } continue; }
+      byId.set(id, o);
+      owners.set(id, new Set([...(owners.get(id) ?? []), memberId]));
+    }
+    listed.set(memberId, { byId, invalid });
+  }
+  for (const [id, set] of owners) if (set.size > 1) { flag("the same order ID under two members", true); conflicted.add(id); }
+
   const members = [];
   for (const [memberId, list] of byMember) {
-    const times = list.map(r => timeOf(r.issuedAt));
+    const times = list.map(issueTime);
     const seen = times.filter(t => t !== null && t <= point);
-    if (!seen.length && !times.includes(null)) continue; // every issue after the point: not in this point's audience
+    if (!seen.length && list.every(r => timeOf(r.issuedAt) !== null && timeOf(r.issuedAt) > point)) continue; // issued after the point
     const m = { memberId, baseline: ["BUYER", "NON_BUYER"].includes(baselineStatus.get(memberId)) ? baselineStatus.get(memberId) : "UNVERIFIED",
       exposure: times.includes(null) ? null : Math.min(...seen), orders: [], undecided: 0, unplaced: 0, complete: false };
     if (!baselineStatus.has(memberId)) flag("a customer without a stored baseline classification");
     members.push(m);
-    if (m.exposure === null) { flag("customer issue time unreadable: exposure unverified"); continue; }
+    if (m.exposure === null) { flag("customer issue time unreadable or outside the campaign window: exposure unverified"); continue; }
     const got = memberOrders.get(memberId);
     const covers = got?.complete === true && Array.isArray(got.orders) && got.since <= kstDay(m.exposure) && got.until >= kstDay(point);
     if (!covers) { readPartial = true; flag("order history not read completely for some customers"); }
-    if (!Array.isArray(got?.orders)) continue;
-    // Orders of an incomplete read still count as confirmed purchases; the member stays undecided otherwise.
+    if (!listed.has(memberId)) continue;
+    const { byId, invalid } = listed.get(memberId);
+    // Orders of an incomplete read still prove a purchase; the member's history stays incomplete.
     m.complete = covers;
-    const byId = new Map();
-    for (const o of got.orders) {
-      const id = String(o?.order_id ?? "");
-      if (!ORDER_ID.test(id) || String(o.member_id ?? "") !== memberId) { flag("order list row without a valid order ID or of another member", true); m.unplaced++; continue; }
-      if (byId.has(id)) { if (JSON.stringify(byId.get(id)) !== JSON.stringify(o)) { flag("the same order returned with different values", true); m.unplaced++; } continue; }
-      byId.set(id, o);
-      if (owner.has(id) && owner.get(id) !== memberId) flag("the same order ID under two members", true);
-      owner.set(id, memberId);
+    m.unplaced = invalid; // rows that cannot be placed: invalid, foreign, conflicting or without a time
+    for (const [id, o] of byId) {
+      if (conflicted.has(id)) { m.unplaced++; continue; }
       const at = timeOf(o.order_date);
       if (at === null) { m.unplaced++; flag("order time unreadable"); continue; }
       if (at < m.exposure || at > point) continue;
@@ -183,73 +233,89 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
     m.undecided = m.unplaced + m.orders.filter(o => !PURCHASE.has(o.state) && !NO_PURCHASE.has(o.state)).length;
 
     // STEP 3 cross-check: every coupon-linked order inside the member's window is in the member list with the same values.
-    for (const i of issuesOf(memberId) ?? []) {
-      if (i.link !== "LINKED") continue;
-      const step3 = couponNos.map(no => results.get(no).internal.orders.find(x => x.orderId === i.orderId)).find(Boolean)?.paid;
-      const at = timeOf(step3?.order_date);
-      if (at !== null && (at < m.exposure || at > point)) continue;
-      const mine = byId.get(i.orderId), detail = orderDetails.get(i.orderId);
-      if (!mine && !covers) continue; // the list is incomplete: absence proves nothing
-      if (!mine || !step3 || !sameOrder(mine, step3) || (detail?.status === "OK" && !sameOrder(detail.order, step3))) {
-        flag("a coupon-linked order (STEP 3) differs from or is missing in the member's order history", true);
+    for (const [no, issues] of issuesOf(memberId) ?? []) {
+      for (const i of issues) {
+        if (i.link !== "LINKED") continue;
+        const step3 = usable.get(no).internal.orders.find(x => x.orderId === i.orderId)?.paid;
+        const at = timeOf(step3?.order_date);
+        if (at !== null && (at < m.exposure || at > point)) continue;
+        const mine = byId.get(i.orderId), detail = orderDetails.get(i.orderId);
+        if (!mine && !covers) continue; // the list is incomplete: absence proves nothing
+        if (!mine || !step3 || !sameOrder(mine, step3) || (detail?.status === "OK" && !sameOrder(detail.order, step3))) {
+          flag("a coupon-linked order (STEP 3) differs from or is missing in the member's order history", true);
+        }
       }
     }
   }
 
   // Per member: purchase, first purchase, repeat, coupon type.
+  //   decided purchase: a confirmed purchase, or a complete history with every order decided;
+  //   history complete: the whole window read and every order decided (needed for order counts and amounts).
   for (const m of members) {
     const buys = m.orders.filter(o => PURCHASE.has(o.state));
-    m.purchaser = buys.length ? true : m.complete && m.undecided === 0 ? false : null;
+    m.historyComplete = m.complete && m.undecided === 0;
+    m.purchaser = buys.length ? true : m.historyComplete ? false : null;
     const first = buys[0] ?? null;
     const undecidedBefore = t => !m.complete || m.unplaced > 0 || m.orders.some(o => !PURCHASE.has(o.state) && !NO_PURCHASE.has(o.state) && o.at <= t);
     m.first = first && !undecidedBefore(first.at) ? first : null;
     m.repeats = m.first ? buys.slice(1) : [];
-    m.repeatKnown = m.first ? m.repeats.length > 0 || m.undecided === 0 : false;
+    m.repeatKnown = m.first ? m.repeats.length > 0 || m.historyComplete : false; // a repeat is proven by one confirmed order
     const issues = issuesOf(m.memberId);
     for (const o of buys) {
       const a = attribution(issues, o.orderId, orderCoupons.get(o.orderId), couponNos);
       o.attribution = a.attribution;
       if (a.unread) { readPartial = true; flag("order coupon rows not read for a purchase order"); }
       if (a.inconsistent) flag("order coupon rows name another order", true);
-      if (a.disagree) flag("ledger link and order coupon rows disagree");
+      if (a.disagree) flag("ledger link and order coupon rows disagree for a coupon");
+      if (a.unknownCoupon) flag("order coupon row without a coupon number");
     }
     const kinds = new Set(buys.map(o => o.attribution));
     const both = kinds.has("CAMPAIGN_COUPON_ORDER") && kinds.has("NO_CAMPAIGN_COUPON_ORDER");
-    m.type = m.purchaser === false ? "NO_PURCHASE" : m.purchaser === null ? (both ? "MIXED" : "UNVERIFIED")
-      : both ? "MIXED" : kinds.has("COUPON_ATTRIBUTION_UNVERIFIED") || m.undecided ? "UNVERIFIED"
-      : kinds.has("CAMPAIGN_COUPON_ORDER") ? "COUPON_ONLY" : "NON_COUPON_ONLY";
+    // MIXED is proven by one order of each kind; COUPON_ONLY / NON_COUPON_ONLY need the whole history and every
+    // purchase attributed; NO_PURCHASE a complete history without purchase.
+    m.type = both ? "MIXED" : m.purchaser === false ? "NO_PURCHASE"
+      : m.purchaser && m.historyComplete && !kinds.has("COUPON_ATTRIBUTION_UNVERIFIED") ? (kinds.has("CAMPAIGN_COUPON_ORDER") ? "COUPON_ONLY" : "NON_COUPON_ONLY")
+      : "UNVERIFIED";
   }
   if (members.some(m => m.type === "UNVERIFIED" && m.purchaser !== null)) flag("coupon attribution unverified for some purchases");
 
   const eligible = members.length;
   const decided = members.filter(m => m.purchaser !== null);
-  const known = !inconsistent && decided.length === eligible;
+  const known = !inconsistent && decided.length === eligible; // purchase (conversion) completeness
+  const historyComplete = known && members.every(m => m.purchaser === false || m.historyComplete); // order history completeness
   const buyers = members.filter(m => m.purchaser === true);
   const orders = buyers.flatMap(m => m.orders.filter(o => PURCHASE.has(o.state)));
   const amounts = orders.map(o => o.amount ?? null);
-  const amountsKnown = known && !amounts.includes(null) && sum(amounts) !== null;
+  const amountsKnown = historyComplete && !amounts.includes(null) && sum(amounts) !== null; // amount completeness
   const paid = amountsKnown ? sum(amounts) : null;
   const typeCount = t => members.filter(m => m.type === t).length;
   const typesKnown = !inconsistent && typeCount("UNVERIFIED") === 0;
   const ordersOf = a => orders.filter(o => o.attribution === a);
-  const amountOf = list => amountsKnown && typesKnown ? sum(list.map(o => o.amount)) : null;
+  const attributionKnown = typesKnown && historyComplete && ordersOf("COUPON_ATTRIBUTION_UNVERIFIED").length === 0;
+  const amountOf = list => amountsKnown && attributionKnown ? sum(list.map(o => o.amount)) : null;
+  const subtotal = list => sum(list.map(o => o.amount).filter(a => a != null));
 
   const firsts = members.filter(m => m.first);
   const firstsKnown = known && firsts.length === buyers.length;
-  const repeatKnown = firstsKnown && firsts.every(m => m.repeatKnown);
+  const repeatKnown = firstsKnown && firsts.every(m => m.repeatKnown); // who repeated
+  const repeatOrdersKnown = repeatKnown && historyComplete; // how many repeat orders and which came first
   const repeaters = firsts.filter(m => m.repeats.length);
   const distinctDay = firsts.filter(m => m.repeats.some(o => kstDay(o.at) !== kstDay(m.first.at)));
-  // Fixed windows after each first purchase [first, first + d days], both ends included: only customers whose whole
-  // window ended by the point are in the denominator. A customer still inside the window is observing, even when they
-  // already bought again (alreadyRepeatedObservingCustomers; counting them early would bias the rate upward). A window
-  // that ends after the follow-up limit can never be observed (truncatedCustomers), never "no repeat".
+  // Fixed windows after each first purchase [first, first + d days], both ends included. Exclusive buckets:
+  //   matured (whole window ended by the point; in the denominator), observing (window still open and observable),
+  //   truncated (window ends after the follow-up limit: never observable, never "no repeat"), undecided.
+  // alreadyRepeatedObservingCustomers: observing customers who already bought again (kept out of the rate until the
+  // window ends, which would otherwise bias it upward).
   const followUpEnd = end + followUpDays * DAY;
   const repeatWithinDays = Object.fromEntries(REPEAT_WINDOWS.map(d => {
     let matured = 0, repeated = 0, observing = 0, early = 0, truncated = 0, open = 0;
     for (const m of firsts) {
       const until = m.first.at + d * DAY;
-      if (until > followUpEnd) truncated++;
-      if (until > point) { observing++; if (m.repeats.some(o => o.at <= until)) early++; continue; }
+      if (until > point) {
+        if (until > followUpEnd) truncated++; else observing++;
+        if (m.repeats.some(o => o.at <= until)) early++;
+        continue;
+      }
       const inside = m.orders.filter(o => o !== m.first && o.at >= m.first.at && o.at <= until);
       if (inside.some(o => PURCHASE.has(o.state))) { matured++; repeated++; }
       else if (m.unplaced || inside.some(o => !NO_PURCHASE.has(o.state))) open++;
@@ -264,12 +330,13 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
   const group = g => {
     const list = members.filter(m => m.baseline === g);
     const ok = !inconsistent && list.every(m => m.purchaser !== null);
+    const full = ok && list.every(m => m.purchaser === false || m.historyComplete);
     const buy = list.filter(m => m.purchaser === true);
     const gOrders = buy.flatMap(m => m.orders.filter(o => PURCHASE.has(o.state)));
     return { customers: list.length, purchasingCustomers: ok ? buy.length : null, confirmedPurchasingCustomers: buy.length,
-      unverifiedCustomers: list.filter(m => m.purchaser === null).length, validOrders: ok ? gOrders.length : null,
+      unverifiedCustomers: list.filter(m => m.purchaser === null).length, validOrders: full ? gOrders.length : null, confirmedValidOrders: gOrders.length,
       conversionRate: ok ? rate(buy.length, list.length) : null,
-      paidAmount: ok && gOrders.every(o => o.amount != null) ? sum(gOrders.map(o => o.amount)) : null,
+      paidAmount: full && gOrders.every(o => o.amount != null) ? sum(gOrders.map(o => o.amount)) : null, paidAmountConfirmedSubtotal: subtotal(gOrders),
       repeatPurchasingCustomers: ok && buy.every(m => m.first && m.repeatKnown) ? buy.filter(m => m.repeats.length).length : null };
   };
 
@@ -278,7 +345,7 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
   // to the total by construction (tests check it). COMPLETE only when every amount and attribution is decided.
   const parts = [amountOf(ordersOf("CAMPAIGN_COUPON_ORDER")), amountOf(ordersOf("NO_CAMPAIGN_COUPON_ORDER"))];
   const firstPaid = firstsKnown && amountsKnown ? sum(firsts.map(m => m.first.amount)) : null;
-  const repeatPaid = repeatKnown && amountsKnown ? sum(firsts.flatMap(m => m.repeats.map(o => o.amount))) : null;
+  const repeatPaid = repeatOrdersKnown && amountsKnown ? sum(firsts.flatMap(m => m.repeats.map(o => o.amount))) : null;
   const reconcilable = paid !== null && !parts.includes(null) && firstPaid !== null && repeatPaid !== null;
   const payload = {
     campaignId, couponNos, phase: point <= end ? "CAMPAIGN" : "FOLLOW_UP",
@@ -289,7 +356,7 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
     purchasingCustomerCount: known ? buyers.length : null,
     nonPurchasingCustomerCount: known ? eligible - buyers.length : null,
     purchaseConversionRate: known ? rate(buyers.length, eligible) : null,
-    validOrderCount: known ? orders.length : null,
+    validOrderCount: historyComplete ? orders.length : null,
     confirmedValidOrderCount: orders.length,
     byBaseline: { BUYER: group("BUYER"), NON_BUYER: group("NON_BUYER"), UNVERIFIED: group("UNVERIFIED") },
     // Exclusive customer types: their sum is always eligibleCustomerCount.
@@ -298,25 +365,29 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
     // Overlapping (MIXED in both): never added together as purchasers.
     couponPurchasingCustomerCount: typesKnown ? typeCount("COUPON_ONLY") + typeCount("MIXED") : null,
     nonCouponPurchasingCustomerCount: typesKnown ? typeCount("NON_COUPON_ONLY") + typeCount("MIXED") : null,
+    // Order counts per class: confirmed orders read (final only with attributionStatus COMPLETE).
     couponOrderCount: ordersOf("CAMPAIGN_COUPON_ORDER").length, nonCouponOrderCount: ordersOf("NO_CAMPAIGN_COUPON_ORDER").length,
     couponAttributionUnverifiedOrderCount: ordersOf("COUPON_ATTRIBUTION_UNVERIFIED").length,
     firstCampaignPurchaseCustomerCount: firstsKnown ? firsts.length : null,
     repeatPurchasingCustomerCount: repeatKnown ? repeaters.length : null,
-    repeatPurchasingCustomerCountDistinctDay: repeatKnown ? distinctDay.length : null,
+    repeatPurchasingCustomerCountDistinctDay: repeatOrdersKnown ? distinctDay.length : null,
     repeatPurchaseRate: repeatKnown ? rate(repeaters.length, firsts.length) : null,
-    repeatOrderCount: repeatKnown ? sum(firsts.map(m => m.repeats.length)) : null,
+    repeatOrderCount: repeatOrdersKnown ? sum(firsts.map(m => m.repeats.length)) : null,
     averageDaysToFirstPurchase: firstsKnown ? round1(avg(firsts.map(m => days(m.exposure, m.first.at)))) : null,
     medianDaysToFirstPurchase: firstsKnown ? round1(median(firsts.map(m => days(m.exposure, m.first.at)))) : null,
-    averageDaysToRepeatPurchase: repeatKnown ? round1(avg(repeaters.map(m => days(m.first.at, m.repeats[0].at)))) : null,
+    averageDaysToRepeatPurchase: repeatOrdersKnown ? round1(avg(repeaters.map(m => days(m.first.at, m.repeats[0].at)))) : null,
     repeatWithinDays,
-    // Money: paid orders after exposure at payment_amount as Cafe24 sends it. Totals only when every customer and
-    // amount is decided; the confirmed subtotal is never the total. Not incremental (no control group).
+    // Money: paid orders after exposure at payment_amount as Cafe24 sends it. Totals only with a complete order history
+    // and every amount decided; confirmed subtotals are never totals. Not incremental (no control group).
     campaignAudiencePaidAmount: paid,
     campaignAudienceNetSales: paid, // amounts are known only for claim-free orders, so net equals paid
-    paidAmountConfirmedSubtotal: sum(amounts.filter(a => a !== null)),
+    paidAmountConfirmedSubtotal: subtotal(orders),
     campaignCouponOrderPaidAmount: amountOf(ordersOf("CAMPAIGN_COUPON_ORDER")),
     nonCampaignCouponOrderPaidAmount: amountOf(ordersOf("NO_CAMPAIGN_COUPON_ORDER")),
-    unverifiedAttributionPaidAmount: ordersOf("COUPON_ATTRIBUTION_UNVERIFIED").every(o => o.amount != null) ? sum(ordersOf("COUPON_ATTRIBUTION_UNVERIFIED").map(o => o.amount)) : null,
+    unverifiedAttributionPaidAmount: amountsKnown ? sum(ordersOf("COUPON_ATTRIBUTION_UNVERIFIED").map(o => o.amount)) : null,
+    // Confirmed subtotals per class (orders read so far, amounts known): 0 here is "none confirmed", not a final 0.
+    attributionPaidAmountConfirmedSubtotals: { CAMPAIGN_COUPON_ORDER: subtotal(ordersOf("CAMPAIGN_COUPON_ORDER")),
+      NO_CAMPAIGN_COUPON_ORDER: subtotal(ordersOf("NO_CAMPAIGN_COUPON_ORDER")), COUPON_ATTRIBUTION_UNVERIFIED: subtotal(ordersOf("COUPON_ATTRIBUTION_UNVERIFIED")) },
     firstPurchasePaidAmount: firstPaid,
     repeatPurchasePaidAmount: repeatPaid,
     amountBreakdownStatus: reconcilable ? "COMPLETE" : "UNVERIFIED",
@@ -327,9 +398,10 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
     paymentTimeBasis: orders.length ? (orders.every(o => o.timing === "PAYMENT_DATE") ? "PAYMENT_DATE" : "CURRENT_PAID_STATE") : null,
     amountScope: "PURCHASE_ORDERS_AFTER_EXPOSURE", financialMethod: CRM_FINANCIAL_METHOD, causalLift: null,
     purchaseStatus: inconsistent ? "INCONSISTENT" : known ? "COMPLETE" : "UNVERIFIED",
-    attributionStatus: inconsistent ? "INCONSISTENT" : typesKnown ? "COMPLETE" : "UNVERIFIED",
+    orderHistoryStatus: inconsistent ? "INCONSISTENT" : historyComplete ? "COMPLETE" : "UNVERIFIED",
+    attributionStatus: inconsistent ? "INCONSISTENT" : attributionKnown ? "COMPLETE" : "UNVERIFIED",
     financialStatus: amountsKnown ? "COMPLETE" : "UNVERIFIED",
-    repeatStatus: repeatKnown ? "COMPLETE" : "UNVERIFIED",
+    repeatStatus: repeatOrdersKnown ? "COMPLETE" : "UNVERIFIED",
     readTiming, collectionStartedAt: readStart === null ? null : iso(readStart), collectedAt: iso(read)
   };
   const readCompleteness = eligible && members.every(m => !memberOrders.has(m.memberId)) ? "UNAVAILABLE" : readPartial ? "PARTIAL" : "COMPLETE";
@@ -345,8 +417,8 @@ export const CRM_FIELDS = ["campaignId", "couponNos", "phase", "eligibleCustomer
   "couponAttributionUnverifiedOrderCount", "firstCampaignPurchaseCustomerCount", "repeatPurchasingCustomerCount", "repeatPurchasingCustomerCountDistinctDay",
   "repeatPurchaseRate", "repeatOrderCount", "averageDaysToFirstPurchase", "medianDaysToFirstPurchase", "averageDaysToRepeatPurchase", "repeatWithinDays",
   "campaignAudiencePaidAmount", "campaignAudienceNetSales", "paidAmountConfirmedSubtotal", "campaignCouponOrderPaidAmount", "nonCampaignCouponOrderPaidAmount",
-  "unverifiedAttributionPaidAmount", "firstPurchasePaidAmount", "repeatPurchasePaidAmount", "amountBreakdownStatus", "paymentTimeBasis", "averageOrderValue", "averageSpendPerPurchasingCustomer",
-  "amountScope", "financialMethod", "causalLift", "purchaseStatus", "attributionStatus", "financialStatus", "repeatStatus", "readTiming",
+  "unverifiedAttributionPaidAmount", "attributionPaidAmountConfirmedSubtotals", "firstPurchasePaidAmount", "repeatPurchasePaidAmount", "amountBreakdownStatus", "paymentTimeBasis", "averageOrderValue", "averageSpendPerPurchasingCustomer",
+  "amountScope", "financialMethod", "causalLift", "purchaseStatus", "orderHistoryStatus", "attributionStatus", "financialStatus", "repeatStatus", "readTiming",
   "collectionStartedAt", "collectedAt"];
 // Aggregates only (no member or order IDs): the shape a later crm-conversion-v1 snapshot would carry. Not saved here.
 export const crmPayload = result => Object.fromEntries(CRM_FIELDS.map(k => [k, result.payload[k] ?? null]));
@@ -359,11 +431,17 @@ export const crmPayload = result => Object.fromEntries(CRM_FIELDS.map(k => [k, r
 export async function collectCrmConversion(up, { campaignId = null, audience, baselineStatus, window, asOf, followUpDays, now = Date.now }) {
   const collectionStartedAt = now();
   const point = asOf ?? iso(collectionStartedAt);
+  // Memo only for order detail and order coupon rows (/api/coupon-director/orders/...), which STEP 3 and STEP 4 both
+  // read. The coupon and issue ledger reads (/coupons, /coupons/{no}/issues) always go to Cafe24: collectLedger reads
+  // the coupon before and after the pages to detect a change, and a cached second read would hide it.
   const memo = new Map();
-  const cached = (fn, key, call) => { if (!memo.has(key)) memo.set(key, call().catch(e => { memo.delete(key); throw e; })); return memo.get(key); };
   const reader = { ...up,
-    getCouponJson: (path, params) => cached("c", `c ${path} ${JSON.stringify(params)}`, () => up.getCouponJson(path, params)),
-    getMemberJson: (path, params) => cached("m", `m ${path} ${JSON.stringify(params)}`, () => up.getMemberJson(path, params)) };
+    getCouponJson: (path, params) => {
+      if (!path.startsWith("/api/coupon-director/orders/")) return up.getCouponJson(path, params);
+      const key = `${path} ${JSON.stringify(params)}`;
+      if (!memo.has(key)) memo.set(key, up.getCouponJson(path, params).catch(e => { memo.delete(key); throw e; }));
+      return memo.get(key);
+    } };
   const customers = audience.filter(r => r.classification === "CUSTOMER");
   const couponResults = [];
   for (const couponNo of [...new Set(customers.map(r => String(r.couponNo)))].sort()) {
@@ -374,7 +452,7 @@ export async function collectCrmConversion(up, { campaignId = null, audience, ba
   const memberOrders = new Map(), orderDetails = new Map(), orderCoupons = new Map();
   for (const memberId of [...new Set(customers.map(r => r.memberId))].sort()) {
     const times = customers.filter(r => r.memberId === memberId).map(r => timeOf(r.issuedAt));
-    if (times.includes(null)) continue;
+    if (times.includes(null) || times.some(t => t < timeOf(window.startAt) || t > timeOf(window.endAt))) continue; // exposure unverified
     const since = kstDay(Math.min(...times));
     if (since > until) continue;
     const got = (await collectOrders(reader, [memberId], { since, until })).get(memberId);

@@ -434,3 +434,161 @@ test("repeat windows: already repeated while observing, truncated by the follow-
   const tie = world({ orders: { cust04: [order(O(6), "cust04", { at: same, pay: 2000 }), order(O(5), "cust04", { at: same, pay: 1000 })] } }).payload;
   assert.deepEqual([tie.firstPurchasePaidAmount, tie.repeatPurchasePaidAmount, tie.repeatPurchasingCustomerCountDistinctDay], [1000, 2000, 0], "same time: lower order ID first");
 });
+
+// ---- STEP 4-E-A review ------------------------------------------------------------------------------------------
+
+const lists = (orders, over = {}) => new Map(CUSTOMERS.map(m => [m, over[m] ?? { complete: true, since: "2026-12-11", until: "2027-06-30", orders: orders[m] ?? [] }]));
+const exclusive = p => p.couponOnlyCustomerCount + p.nonCouponOnlyCustomerCount + p.mixedCustomerCount + p.noPurchaseCustomerCount + p.attributionUnverifiedCustomerCount;
+
+test("BLOCKER 1: purchase decided for everyone, but a buyer's second window failed: conversion final, orders and money only as subtotals", () => {
+  const orders = { cust04: [order(O(5), "cust04", { pay: 100000, at: "2026-12-14T10:00:00+09:00" })] };
+  const r = world({ orders, memberOrders: lists(orders, { cust04: { complete: false, since: "2026-12-11", until: "2027-06-30", orders: orders.cust04 } }) });
+  const p = r.payload;
+  assert.deepEqual([p.purchaseStatus, p.purchaseConversionRate, p.purchasingCustomerCount, p.orderHistoryStatus], ["COMPLETE", 0.1, 1, "UNVERIFIED"]);
+  assert.deepEqual([p.validOrderCount, p.campaignAudiencePaidAmount, p.campaignAudienceNetSales, p.averageOrderValue, p.averageSpendPerPurchasingCustomer], [null, null, null, null, null]);
+  assert.deepEqual([p.confirmedValidOrderCount, p.paidAmountConfirmedSubtotal, p.financialStatus], [1, 100000, "UNVERIFIED"]);
+  const g = p.byBaseline.NON_BUYER;
+  assert.deepEqual([g.conversionRate, g.validOrders, g.paidAmount, g.confirmedValidOrders, g.paidAmountConfirmedSubtotal], [1 / 9, null, null, 1, 100000]);
+  assert.deepEqual([p.firstCampaignPurchaseCustomerCount, p.repeatPurchaseRate, p.repeatOrderCount, p.firstPurchasePaidAmount, p.repeatStatus], [null, null, null, null, "UNVERIFIED"]);
+  assert.deepEqual([p.attributionUnverifiedCustomerCount, exclusive(p)], [1, 10], "an incomplete history never makes NON_COUPON_ONLY");
+});
+
+// Fake gateway for the collector: counts every real upstream call; the coupon read can change between its two reads.
+function gateway({ coupons = [{ coupon_no: COUPON, issued_count: "11", coupon_name: "G" }], ledger = ledgerRows(), orders = {}, couponRows = new Map() } = {}) {
+  const calls = [];
+  let couponReads = 0;
+  const all = Object.values(orders).flat();
+  return { calls, up: {
+    async getCouponJson(path, params) {
+      calls.push(path);
+      if (path === "/api/coupon-director/coupons") return { ok: true, coupons: [coupons[Math.min(couponReads++, coupons.length - 1)]] };
+      if (path.endsWith("/issues")) return { ok: true, issues: params.offset ? [] : ledger };
+      if (path === "/api/coupon-director/orders/coupons") return { ok: true, coupons: couponRows.get(params.order_id) ?? [] };
+      const o = all.find(x => path.endsWith(x.order_id));
+      if (o) return { ok: true, order: o };
+      throw new Error(`unexpected ${path}`);
+    },
+    async getMemberJson(path, q) { calls.push(path); return { ok: true, orders: (orders[q.member_id] ?? []).map(({ items, ...o }) => o) }; }
+  } };
+}
+const collect = up => collectCrmConversion(up, { audience: audience(), baselineStatus: baseline(), window: WINDOW, asOf: READ, now: () => Date.parse(READ) });
+const couponCalls = calls => calls.filter(c => c.startsWith("/api/coupon-director/coupons"));
+
+test("BLOCKER 2: the coupon and ledger reads are never memoised, so collectLedger still sees a change between its reads", async () => {
+  const a = gateway();
+  const ok = await collect(a.up);
+  assert.deepEqual(couponCalls(a.calls), ["/api/coupon-director/coupons", `/api/coupon-director/coupons/${COUPON}/issues`, "/api/coupon-director/coupons"], "2 coupon reads + 1 ledger page, all real");
+  assert.deepEqual([ok.completeness, ok.payload.attributionStatus], ["COMPLETE", "COMPLETE"]);
+  const buy = { cust04: [order(O(5), "cust04", { at: "2026-12-14T10:00:00+09:00" })] };
+  const b = gateway({ coupons: [{ coupon_no: COUPON, issued_count: "11", coupon_name: "G" }, { coupon_no: COUPON, issued_count: "12", coupon_name: "G" }], orders: buy });
+  const count = await collect(b.up);
+  assert.equal(couponCalls(b.calls).filter(c => c === "/api/coupon-director/coupons").length, 2, "the second read really ran");
+  assert.deepEqual([count.payload.purchasingCustomerCount, count.payload.attributionUnverifiedCustomerCount, count.payload.attributionStatus], [1, 1, "UNVERIFIED"],
+    "issued_count changed: attribution unverified, the purchase kept");
+  const c = gateway({ coupons: [{ coupon_no: COUPON, issued_count: "11", coupon_name: "G" }, { coupon_no: COUPON, issued_count: "11", coupon_name: "G2" }], orders: buy });
+  const terms = await collect(c.up);
+  assert.deepEqual([terms.payload.purchasingCustomerCount, terms.payload.attributionStatus], [1, "UNVERIFIED"], "coupon terms changed");
+  // Order detail and order coupon rows read by STEP 3 are reused; the ledger stability check still runs.
+  const s = scenario();
+  const ledger = ledgerRows();
+  Object.assign(ledger[1], { used_coupon: "T", used_date: s.orders.cust01[0].order_date, related_order_id: O(1) });
+  Object.assign(ledger[2], { used_coupon: "T", used_date: s.orders.cust02[0].order_date, related_order_id: O(3) });
+  const d = gateway({ ledger, orders: s.orders, couponRows: new Map([[O(1), [couponRow(O(1))]], [O(3), [couponRow(O(3))]]]) });
+  const shared = await collect(d.up);
+  assert.deepEqual([d.calls.filter(x => x === `/api/coupon-director/orders/${O(1)}`).length, d.calls.filter(x => x === "/api/coupon-director/orders/coupons").length], [1, 4],
+    "O(1) detail once; coupon rows once per purchase order (4 orders)");
+  assert.equal(d.calls.filter(x => x === "/api/coupon-director/coupons").length, 2);
+  assert.deepEqual([shared.completeness, shared.payload.mixedCustomerCount, shared.payload.couponOnlyCustomerCount], ["COMPLETE", 1, 1]);
+});
+
+test("several coupons: each coupon's own link and row must agree; identifiers of STEP 3 results must match the audience", () => {
+  const B = "6087000000000009999", ISSUE_B = "6087000000000000001";
+  const s = scenario();
+  const aud = audience();
+  aud.push({ ...aud[0], couponNo: B, issueNo: ISSUE_B });
+  const all = Object.values(s.orders).flat();
+  const byId = new Map(all.map(o => [o.order_id, { status: "OK", order: o }]));
+  const step3 = (couponNo, ledger, rowsMap, audience = aud) => computeCouponPerformance({ couponNo, audience, window: WINDOW, asOf: READ, collectedAt: READ,
+    ledger: { complete: true, issuedCount: ledger.length, rows: ledger }, orders: byId, orderCoupons: rowsMap });
+  const ledgerA = ledgerRows();
+  Object.assign(ledgerA[1], { used_coupon: "T", used_date: s.orders.cust01[0].order_date, related_order_id: O(1) });
+  Object.assign(ledgerA[2], { used_coupon: "T", used_date: s.orders.cust02[0].order_date, related_order_id: O(3) });
+  const ledgerB = used => [{ coupon_no: B, issue_no: ISSUE_B, member_id: "cust01", used_coupon: used ? "T" : "F", ...(used ? { used_date: s.orders.cust01[0].order_date, related_order_id: O(1) } : {}) }];
+  const rowsWith = o1 => new Map(all.map(o => [o.order_id, { status: "OK", rows: o.order_id === O(1) ? o1 : o.order_id === O(3) ? [couponRow(O(3))] : [] }]));
+  // Coupon A's ledger links O(1); O(1)'s rows show only coupon B (B unused in its ledger): not a campaign coupon order.
+  const swap = rowsWith([{ ...couponRow(O(1)), coupon_no: B }]);
+  const r = world({ ...s, aud, rowsFor: swap, couponResults: [step3(COUPON, ledgerA, swap), step3(B, ledgerB(false), swap)] });
+  assert.deepEqual([r.payload.couponOrderCount, r.payload.couponAttributionUnverifiedOrderCount, r.payload.purchasingCustomerCount, r.payload.attributionStatus], [1, 1, 3, "UNVERIFIED"]);
+  // Coupon B's ledger read failed: no purchase order can be called non-coupon.
+  const both = rowsWith([couponRow(O(1)), { ...couponRow(O(1)), coupon_no: B }]);
+  const failedB = computeCouponPerformance({ couponNo: B, audience: aud, window: WINDOW, asOf: READ, collectedAt: READ, ledger: { complete: false, issuedCount: 1, rows: ledgerB(true) }, orders: byId, orderCoupons: both });
+  const f = world({ ...s, aud, rowsFor: both, couponResults: [step3(COUPON, ledgerA, both), failedB] });
+  assert.deepEqual([f.payload.nonCouponOrderCount, f.payload.purchaseConversionRate, f.payload.attributionStatus], [0, 0.3, "UNVERIFIED"], "conversion final, attribution not");
+  // A STEP 3 result computed over another audience (a customer issue missing): not used, flagged.
+  const short = audience().filter(x => x.memberId !== "cust05");
+  const missing = world({ ...s, couponResults: [computeCouponPerformance({ couponNo: COUPON, audience: short, window: WINDOW, asOf: READ, collectedAt: READ,
+    ledger: { complete: true, issuedCount: 11, rows: ledgerA }, orders: byId, orderCoupons: rowsWith([couponRow(O(1))]) })] });
+  assert.deepEqual([missing.completeness, missing.payload.couponOrderCount], ["INCONSISTENT", 0]);
+  assert.throws(() => world({ ...s, couponResults: [step3(COUPON, ledgerA, swap), step3(B, ledgerB(false), swap)] }), /outside this campaign/);
+  // A row without a coupon number is not "another coupon".
+  const blank = world({ ...s, rowsFor: new Map(all.map(o => [o.order_id, { status: "OK", rows: o.order_id === O(4) ? [{ order_id: O(4), coupon_no: "" }] : o.order_id === O(1) ? [couponRow(O(1))] : o.order_id === O(3) ? [couponRow(O(3))] : [] }])) });
+  assert.deepEqual([blank.payload.nonCouponOnlyCustomerCount, blank.payload.attributionUnverifiedCustomerCount], [0, 1]);
+  // Another customer's issue linked to cust01's order: STEP 3 marks a member conflict, so the result is not used.
+  const cross = ledgerRows();
+  Object.assign(cross[2], { used_coupon: "T", used_date: s.orders.cust01[0].order_date, related_order_id: O(1) });
+  const crossRows = rowsWith([couponRow(O(1))]);
+  const x = world({ ...s, rowsFor: crossRows, couponResults: [computeCouponPerformance({ couponNo: COUPON, audience: audience(), window: WINDOW, asOf: READ, collectedAt: READ,
+    ledger: { complete: true, issuedCount: 11, rows: cross }, orders: byId, orderCoupons: crossRows })] });
+  assert.deepEqual([x.payload.couponOrderCount, x.payload.purchaseConversionRate, x.payload.attributionUnverifiedCustomerCount], [0, 0.3, 3]);
+});
+
+test("customer types need the whole history; conflicting orders stay out of every subtotal; exclusive types add up", () => {
+  const s = scenario();
+  const partial = m => ({ complete: false, since: "2026-12-11", until: "2027-06-30", orders: s.orders[m] });
+  const p1 = world({ ...s, memberOrders: lists(s.orders, { cust02: partial("cust02"), cust03: partial("cust03") }) }).payload;
+  assert.deepEqual([p1.couponOnlyCustomerCount, p1.nonCouponOnlyCustomerCount, p1.mixedCustomerCount, p1.attributionUnverifiedCustomerCount, p1.purchasingCustomerCount, exclusive(p1)],
+    [0, 0, 1, 2, 3, 10], "partial COUPON_ONLY and NON_COUPON_ONLY candidates stay UNVERIFIED");
+  // MIXED customer with one more order whose coupon rows are unread.
+  const extra = scenario();
+  extra.orders.cust01.push(order(O(8), "cust01", { pay: 7000, at: "2026-12-17T10:00:00+09:00" }));
+  const all = Object.values(extra.orders).flat();
+  const mixed = world({ ...extra, rowsFor: new Map(all.map(o => [o.order_id, o.order_id === O(8) ? { status: "FAILED" } : { status: "OK", rows: [O(1), O(3)].includes(o.order_id) ? [couponRow(o.order_id)] : [] }])) }).payload;
+  assert.deepEqual([mixed.mixedCustomerCount, mixed.attributionStatus, mixed.amountBreakdownStatus, mixed.campaignAudiencePaidAmount, mixed.campaignCouponOrderPaidAmount, exclusive(mixed)],
+    [1, "UNVERIFIED", "UNVERIFIED", 366000, null, 10]);
+  assert.deepEqual(mixed.attributionPaidAmountConfirmedSubtotals, { CAMPAIGN_COUPON_ORDER: 189000, NO_CAMPAIGN_COUPON_ORDER: 170000, COUPON_ATTRIBUTION_UNVERIFIED: 7000 });
+  // The same order listed twice with another amount: left out of counts and subtotals.
+  const dup = scenario();
+  const details = new Map(Object.values(dup.orders).flat().map(o => [o.order_id, { status: "OK", order: o }]));
+  dup.orders.cust03.push({ ...dup.orders.cust03[0], actual_order_amount: { payment_amount: "1" } });
+  const d = world({ ...dup, details }).payload;
+  assert.deepEqual([d.confirmedValidOrderCount, d.paidAmountConfirmedSubtotal, d.campaignAudiencePaidAmount], [3, 239000, null]);
+  // One paid order listed under two members: counted for neither.
+  const two = scenario();
+  const shared = order(O(9), "cust05", { pay: 30000, at: "2026-12-19T10:00:00+09:00" });
+  two.orders.cust05 = [shared];
+  two.orders.cust06 = [{ ...shared, member_id: "cust06" }];
+  const t = world(two).payload;
+  assert.deepEqual([t.confirmedValidOrderCount, t.paidAmountConfirmedSubtotal, t.purchaseStatus], [4, 359000, "INCONSISTENT"]);
+});
+
+test("payment time, follow-up days, issue outside the window, partial repeat orders, truncated windows", () => {
+  const one = (o, extra = {}) => world({ orders: { cust04: [o] }, ...extra }).payload;
+  const base = order(O(5), "cust04", { at: "2026-12-14T10:00:00+09:00" });
+  const listRow = { ...base, payment_date: "2026-12-14T10:05:00+09:00" };
+  const conflict = world({ orders: { cust04: [listRow] }, details: new Map([[O(5), { status: "OK", order: { ...base, payment_date: "2026-12-14T11:00:00+09:00" } }]]) });
+  assert.equal(conflict.completeness, "INCONSISTENT", "list and detail payment times differ");
+  assert.equal(one({ ...base, payment_date: "abc" }).purchasingCustomerCount, null, "an unreadable payment_date is not 'not provided'");
+  assert.equal(one({ ...base, payment_date: "2026-12-14T09:00:00+09:00" }).purchasingCustomerCount, null, "paid before the order was placed");
+  assert.deepEqual([one({ ...base, payment_date: "" }).purchasingCustomerCount, one({ ...base, payment_date: "" }).paymentTimeBasis], [1, "CURRENT_PAID_STATE"]);
+  for (const f of [1.5, -1, 366, NaN, "30"]) assert.throws(() => computeCrmConversion({ audience: [], window: WINDOW, asOf: READ, collectedAt: READ, followUpDays: f }), /followUpDays/, String(f));
+  const aud = audience(); aud[3].issuedAt = "2026-12-10T10:00:00+09:00"; // before the campaign start
+  const outside = world({ aud, orders: { cust04: [base] } }).payload;
+  assert.deepEqual([outside.eligibleCustomerCount, outside.unverifiedCustomerCount, outside.purchaseConversionRate], [10, 1, null]);
+  // Repeat proven, but a later additional order is undecided: repeat customers known, repeat orders and money not.
+  const rep = world({ orders: { cust04: [base, order(O(6), "cust04", { pay: 5000, at: "2026-12-16T10:00:00+09:00" }), order(O(7), "cust04", { status: "R40", at: "2026-12-18T10:00:00+09:00" })] } }).payload;
+  assert.deepEqual([rep.repeatPurchasingCustomerCount, rep.repeatPurchaseRate, rep.repeatOrderCount, rep.repeatPurchasePaidAmount, rep.repeatStatus], [1, 1, null, null, "UNVERIFIED"]);
+  // Truncated and observing are exclusive: a window ending after the follow-up limit is truncated only.
+  const at = "2027-06-01T10:00:00+09:00", point = "2027-06-05T00:00:00Z";
+  const late = world({ orders: { cust04: [order(O(5), "cust04", { at })] }, memberOrders: lists({ cust04: [order(O(5), "cust04", { at })] }), asOf: point, collectedAt: point }).payload;
+  assert.deepEqual([late.repeatWithinDays[30].truncatedCustomers, late.repeatWithinDays[30].observingCustomers, late.repeatWithinDays[7].observingCustomers, late.repeatWithinDays[7].truncatedCustomers], [1, 0, 1, 0]);
+});
