@@ -139,6 +139,7 @@ import { claimDispatch, openStore as openCouponWriteStore, parseTestReleaseMembe
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
+import { createWeeklyWorkReportScheduler } from "./scripts/weekly-work-scheduler.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
 
@@ -1944,6 +1945,9 @@ const server = isMainModule ? createServer(async (req, res) => {
   // One-off tracking test: armed only by WORK_DIR/tracking-test/schedule.json, runs as a child process.
   const trackingTestTick = createTrackingTestScheduler({ env });
   setInterval(() => trackingTestTick().catch(() => console.error("[TRACKING_TEST] check failed")), 60000);
+  // Weekly work report draft (Sunday 18:00 KST, retries until Monday 12:00): armed only by WORK_DIR/weekly-work-report/config.json.
+  const weeklyWorkReportTick = createWeeklyWorkReportScheduler({ workDir, env });
+  setInterval(() => weeklyWorkReportTick().catch(() => console.error("[WEEKLY_WORK_REPORT] check failed")), 60000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
