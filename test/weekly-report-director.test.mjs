@@ -188,3 +188,16 @@ test("scheduler: a lock left by a crashed run blocks at most 30 minutes", async 
     assert.equal(f.dbx.calls.upload, 1);
   } finally { await rm(f.workDir, { recursive: true }); }
 });
+
+test("scheduler: installed on Sunday evening after 18:00 with startWeek = this week, the first run generates this week at once", async () => {
+  const f = await schedulerFixture({ startWeek: "2026-12-07" });
+  try {
+    f.setClock("2026-12-13T12:30:00Z"); // Sunday 21:30 KST, right after install
+    const r = await f.make()();
+    assert.equal(r.state, "UPLOADED"); assert.equal(r.fileName, "TEST_주간업무보고서_1207-1213.xlsx");
+    assert.ok(f.dbx.files.has(f.target));
+    f.setClock("2026-12-20T09:00:00Z"); // next Sunday 18:00 KST: the following week
+    const next = await f.make()();
+    assert.equal(next.fileName, "TEST_주간업무보고서_1214-1220.xlsx"); assert.equal(f.dbx.calls.upload, 2);
+  } finally { await rm(f.workDir, { recursive: true }); }
+});
