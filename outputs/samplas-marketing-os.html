@@ -2267,6 +2267,40 @@
         </div>
       </section>
 
+      <!-- PROMOTION ANALYTICS STEP 5-C: read-only dashboard over GET /api/promotion-analytics/*.
+           Campaigns are loaded from the API (nothing hard-coded). Live performance is read only when
+           REFRESH PERFORMANCE is pressed and kept in memory only. Rendered by renderPromotionAnalyticsView(). -->
+      <section id="PromotionAnalytics" class="view promotion-analytics">
+        <div class="section-title home-hero">
+          <div>
+            <p class="eyebrow">PROMOTION ANALYTICS</p>
+            <h3 id="paCampaignName">캠페인을 불러오는 중입니다</h3>
+          </div>
+          <div class="pa-header-actions">
+            <label class="pa-field">
+              <span>Campaign</span>
+              <select id="paCampaignSelect" aria-label="캠페인 선택" disabled></select>
+            </label>
+            <button id="paRefreshButton" class="today-jump-button" type="button" disabled>REFRESH PERFORMANCE</button>
+          </div>
+        </div>
+
+        <div id="paHeaderMeta" class="pa-header-meta" aria-live="polite"></div>
+        <div id="paStatusBanner" class="ad-status-banner loading" hidden></div>
+
+        <div class="segmented pa-tabs" role="tablist" aria-label="Promotion Analytics 보기">
+          <button class="segment active" data-pa-tab="Overview" type="button" role="tab">Overview</button>
+          <button class="segment" data-pa-tab="Coupon" type="button" role="tab">Coupon</button>
+          <button class="segment" data-pa-tab="CRM" type="button" role="tab">CRM</button>
+          <button class="segment" data-pa-tab="History" type="button" role="tab">History</button>
+        </div>
+
+        <div class="pa-panel" data-pa-panel="Overview" id="paOverviewPanel"></div>
+        <div class="pa-panel" data-pa-panel="Coupon" id="paCouponPanel" hidden></div>
+        <div class="pa-panel" data-pa-panel="CRM" id="paCrmPanel" hidden></div>
+        <div class="pa-panel" data-pa-panel="History" id="paHistoryPanel" hidden></div>
+      </section>
+
       <!-- STORE-INTEL-UI-A: UI Shell only — 실제 ECOUNT/Clients/Inventory 연결 없음.
            모든 수치는 renderApgujeongIntelligenceView()가 MOCK_APGUJEONG_INTELLIGENCE에서
            채운다(outputs/samplas-marketing-os.js). 다음 배치에서 데이터 연결 시 이
