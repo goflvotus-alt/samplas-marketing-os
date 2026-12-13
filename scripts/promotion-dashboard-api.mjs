@@ -74,6 +74,39 @@ function listCampaigns(db, at) {
   return ids.map(id => ({ ...pick(getCampaign(db, id), CAMPAIGN_LIST_FIELDS), audienceSummary: pick(audienceSummary(db, id, { asOf: at }), AUDIENCE_FIELDS) }));
 }
 
+// Initial BASELINE: revision 1 of the BASELINE snapshot and the first stored status of each member (never changed here).
+// Its own limits (snapshot state, UNVERIFIED members, counts that disagree, customers without or beyond a
+// classification) give its completeness; partial counts are kept. status: STORED (verified) or the worst state.
+function baselineOf(db, id) {
+  const revisions = snapshotHistory(db, id, "BASELINE", BASELINE_CALC_VERSION);
+  const first = revisions[0] ?? null;
+  if (!first) return { status: "UNAVAILABLE", completeness: "UNAVAILABLE", unverified: ["BASELINE not stored"], calcVersion: BASELINE_CALC_VERSION, revision: null,
+    revisionCount: 0, asOf: null, collectedAt: null, readCompleteness: null, snapshotCompleteness: null, payload: null, initialMemberStatus: null,
+    missingClassificationCount: null, extraClassificationCount: null };
+  const p = pick(first.payload, BASELINE_FIELDS);
+  const counts = baselineMemberCounts(db, id, BASELINE_CALC_VERSION, "initial");
+  const total = counts.BUYER + counts.NON_BUYER + counts.UNVERIFIED;
+  const classified = new Set(initialBaselineStatus(db, id, BASELINE_CALC_VERSION).keys());
+  const customers = new Set(campaignAudience(db, id).filter(r => r.classification === "CUSTOMER").map(r => r.memberId));
+  const missing = [...customers].filter(m => !classified.has(m)).length, extra = [...classified].filter(m => !customers.has(m)).length;
+  const issues = [];
+  const add = (state, reason) => issues.push([state, reason]);
+  if (first.readCompleteness !== "COMPLETE") add("PARTIAL", `initial BASELINE snapshot read is ${first.readCompleteness}`);
+  if (first.completeness !== "COMPLETE") add(CALC_ORDER.includes(first.completeness) ? first.completeness : "UNVERIFIED", `initial BASELINE snapshot is ${first.completeness}`);
+  if (!total) add("UNVERIFIED", "BASELINE member statuses not stored");
+  else {
+    if (counts.UNVERIFIED) add("UNVERIFIED", "some customers have an UNVERIFIED initial BASELINE classification");
+    if ((p.buyers != null && p.buyers !== counts.BUYER) || (p.nonBuyers != null && p.nonBuyers !== counts.NON_BUYER)) add("INCONSISTENT", "BASELINE snapshot and stored member statuses differ");
+    if (p.uniqueCustomerCount != null && p.uniqueCustomerCount !== total) add("INCONSISTENT", "BASELINE uniqueCustomerCount differs from the initial classifications");
+  }
+  if (customers.size && (missing || extra)) add("INCONSISTENT", "initial classifications do not match the campaign customers");
+  const completeness = worst(CALC_ORDER, ["COMPLETE", ...issues.map(([state]) => state)]);
+  return { status: completeness === "COMPLETE" ? "STORED" : completeness, completeness, unverified: issues.map(([, r]) => r), calcVersion: BASELINE_CALC_VERSION,
+    revision: first.revision, revisionCount: revisions.length, asOf: first.asOf, collectedAt: first.collectedAt, readCompleteness: first.readCompleteness,
+    snapshotCompleteness: first.completeness, payload: p, initialMemberStatus: total ? counts : null,
+    missingClassificationCount: customers.size ? missing : null, extraClassificationCount: customers.size ? extra : null };
+}
+
 function campaignDetail(db, id, now) {
   const c = campaignOf(db, id);
   const at = iso(now);
@@ -83,27 +116,11 @@ function campaignDetail(db, id, now) {
   if (coupons.some(k => !k.terms)) unverified.push("coupon terms not stored for a campaign coupon");
   const audience = pick(audienceSummary(db, id, { asOf: at }), AUDIENCE_FIELDS);
   if (audience.audienceStatus !== "IMPORTED") unverified.push("audience not imported");
-  // Initial BASELINE: revision 1 of the BASELINE snapshot and the first stored status of each member.
-  const revisions = snapshotHistory(db, id, "BASELINE", BASELINE_CALC_VERSION);
-  const first = revisions[0] ?? null;
-  const counts = baselineMemberCounts(db, id, BASELINE_CALC_VERSION, "initial");
-  let baseline;
-  if (!first) {
-    unverified.push("BASELINE not stored");
-    baseline = { status: "UNAVAILABLE", calcVersion: BASELINE_CALC_VERSION, revision: null, revisionCount: 0, asOf: null, collectedAt: null,
-      readCompleteness: null, completeness: null, payload: null, initialMemberStatus: null };
-  } else {
-    const p = pick(first.payload, BASELINE_FIELDS);
-    const total = counts.BUYER + counts.NON_BUYER + counts.UNVERIFIED;
-    const agree = total > 0 && (p.buyers == null || p.buyers === counts.BUYER) && (p.nonBuyers == null || p.nonBuyers === counts.NON_BUYER);
-    if (!total) unverified.push("BASELINE member statuses not stored");
-    else if (!agree) unverified.push("BASELINE snapshot and stored member statuses differ");
-    baseline = { status: total && agree ? "STORED" : total ? "INCONSISTENT" : "UNVERIFIED", calcVersion: BASELINE_CALC_VERSION, revision: first.revision,
-      revisionCount: revisions.length, asOf: first.asOf, collectedAt: first.collectedAt, readCompleteness: first.readCompleteness, completeness: first.completeness,
-      payload: p, initialMemberStatus: total ? counts : null };
-  }
+  const baseline = baselineOf(db, id);
+  if (baseline.status === "UNAVAILABLE") unverified.push("BASELINE not stored");
+  else unverified.push(...baseline.unverified);
   const points = reportingPoints(c.campaignStartAt, c.reportingWindows).map(x => ({ ...x, reached: Date.parse(x.asOf) <= now }));
-  const completeness = baseline.status === "INCONSISTENT" ? "INCONSISTENT" : unverified.length ? "UNVERIFIED" : "COMPLETE";
+  const completeness = worst(CALC_ORDER, [unverified.length ? "UNVERIFIED" : "COMPLETE", baseline.status === "UNAVAILABLE" ? "UNVERIFIED" : baseline.completeness]);
   return { data: { campaign: pick(c, CAMPAIGN_FIELDS), coupons, audienceSummary: audience, baseline, reportingPoints: points },
     meta: meta({ asOf: at, collectedAt: at, completeness, unverified }) };
 }
@@ -124,6 +141,45 @@ function history(db, id, now) {
 // Upstream wrapper: counts real GETs and refuses past the call or time budget (a ToolError, which the engines treat
 // as a failed read). Order detail and order coupon rows are memoised so STEP 3 and STEP 4 share them; coupon and
 // issue ledger reads are never memoised (collectLedger reads the coupon before and after the pages).
+// One engine's ledger read, checked like collectLedger and computeCouponPerformance: the coupon read before and after
+// the pages (exactly once each, unchanged), a readable issued_count, every page an array, the last page short, rows
+// equal to issued_count, and valid, distinct issue numbers of this coupon. Only two verified reads can be SAME.
+const ISSUE_PAGE = 100;
+const ISSUE_NO = /^\d{1,40}$/;
+const LEDGER_KEYS = ["issue_no", "member_id", "used_coupon", "used_date", "related_order_id"];
+function verifiedLedger(e, couponNo) {
+  if (!e || e.failed || e.coupons.length !== 2 || e.coupons.includes(null) || JSON.stringify(e.coupons[0]) !== JSON.stringify(e.coupons[1])) return null;
+  const count = String(e.coupons[1].issued_count ?? "");
+  if (!/^\d{1,15}$/.test(count) || !e.pages.length || e.pages.includes(null) || e.pages.at(-1).length >= ISSUE_PAGE) return null;
+  const rows = e.pages.flat();
+  const ids = rows.map(r => String(r?.issue_no ?? ""));
+  if (rows.length !== Number(count) || new Set(ids).size !== ids.length || rows.some((r, i) => !ISSUE_NO.test(ids[i]) || String(r?.coupon_no ?? "") !== couponNo)) return null;
+  return JSON.stringify([count, rows.map(r => JSON.stringify(LEDGER_KEYS.map(k => r?.[k] ?? null))).sort()]);
+}
+// Evidence of a difference without two verified reads: both first issued_counts readable and different, or one issue
+// number read on both sides (once each) with different values.
+function ledgerDiffers(a, b, couponNo) {
+  const first = e => { const v = String(e?.coupons[0]?.issued_count ?? ""); return /^\d{1,15}$/.test(v) ? v : null; };
+  if (first(a) !== null && first(b) !== null && first(a) !== first(b)) return true;
+  const index = e => {
+    const seen = new Map(), dup = new Set();
+    for (const r of (e?.pages ?? []).filter(Boolean).flat()) {
+      const id = String(r?.issue_no ?? "");
+      if (!ISSUE_NO.test(id) || String(r?.coupon_no ?? "") !== couponNo) continue;
+      if (seen.has(id)) dup.add(id); else seen.set(id, JSON.stringify(LEDGER_KEYS.map(k => r?.[k] ?? null)));
+    }
+    for (const id of dup) seen.delete(id);
+    return seen;
+  };
+  const x = index(a), y = index(b);
+  return [...x].some(([id, v]) => y.has(id) && y.get(id) !== v);
+}
+function ledgerAgreementOf(a, b, couponNo) {
+  const ka = verifiedLedger(a, couponNo), kb = verifiedLedger(b, couponNo);
+  if (ka !== null && kb !== null) return ka === kb ? "SAME" : "DIFFERENT";
+  return ledgerDiffers(a, b, couponNo) ? "DIFFERENT" : "UNKNOWN";
+}
+
 // The budget belongs to one observation: a later request starts a new one.
 // Ledger reads (coupon rows and issue pages) are also recorded per phase ("coupon" = STEP 3 panel, "crm" = STEP 4),
 // in memory only, so the two independent reads of each coupon ledger can be compared after the observation.
@@ -140,11 +196,13 @@ function budgetedReader(up, { maxUpstreamCalls, deadline, now }) {
     const no = path === "/api/coupon-director/coupons" ? String(params?.coupon_no ?? "") : ISSUES_PATH.exec(path)?.[1];
     if (!no) return raw(path, params);
     const book = state.ledgers[state.phase];
-    const entry = book.get(no) ?? { counts: [], rows: [], failed: false };
+    const entry = book.get(no) ?? { coupons: [], pages: [], failed: false };
     book.set(no, entry);
     return raw(path, params).then(body => {
-      if (path === "/api/coupon-director/coupons") entry.counts.push(String((body?.coupons ?? []).find(c => String(c?.coupon_no) === no)?.issued_count ?? ""));
-      else for (const r of Array.isArray(body?.issues) ? body.issues : []) entry.rows.push(JSON.stringify(["issue_no", "member_id", "used_coupon", "used_date", "related_order_id"].map(k => r?.[k] ?? null)));
+      if (path === "/api/coupon-director/coupons") {
+        const rows = Array.isArray(body?.coupons) ? body.coupons.filter(c => String(c?.coupon_no) === no) : [];
+        entry.coupons.push(rows.length === 1 ? rows[0] : null); // readCoupon's rule: the coupon exactly once
+      } else entry.pages.push(Array.isArray(body?.issues) ? body.issues : null);
       return body;
     }, e => { entry.failed = true; throw e; });
   };
@@ -163,10 +221,12 @@ const engineView = (r, payload) => ({ asOf: r.asOf, collectedAt: r.collectedAt, 
 
 async function observe({ storePath, upstream, now, limits, id }) {
   // Store first (closed before any network call); member IDs and audience rows stay inside this function.
-  const { campaign, audience, baselineStatus } = withStore(storePath, db => {
+  const { campaign, audience, baselineStatus, baseline } = withStore(storePath, db => {
     const c = campaignOf(db, id);
-    return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION) };
+    return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
   });
+  // The BASELINE group state, beside (not inside) the current purchase figures.
+  const baselineView = pick(baseline, ["status", "completeness", "unverified", "missingClassificationCount", "extraClassificationCount"]);
   const customers = audience.filter(r => r.classification === "CUSTOMER");
   const customerCount = new Set(customers.map(r => r.memberId)).size;
   const start = Date.parse(campaign.campaignStartAt), end = campaign.campaignEndAt == null ? null : Date.parse(campaign.campaignEndAt);
@@ -195,20 +255,18 @@ async function observe({ storePath, upstream, now, limits, id }) {
   }
   state.phase = "crm";
   const crm = await collectCrmConversion(reader, { campaignId: id, audience, baselineStatus, window, asOf, now });
-  const budgetReached = state.refused > 0;
+  // Elapsed time at the end as well: a call started before the deadline may finish after it (up to the upstream timeout).
+  const elapsedMs = now() - t0;
+  const timeExceeded = elapsedMs > limits.maxDurationMs;
+  const budgetReached = state.refused > 0 || timeExceeded;
   // The coupon panel and the CRM attribution each read the coupon ledger (same asOf, separate reads). SAME: both reads
-  // returned identical issued counts and issue rows; DIFFERENT: the ledger changed between them (never a confirmed
-  // result); UNKNOWN: a read failed or did not happen.
-  const ledgerOf = (phase, no) => state.ledgers[phase].get(no);
-  const agreement = coupons.map(({ couponNo }) => {
-    const a = ledgerOf("coupon", couponNo), b = ledgerOf("crm", couponNo);
-    if (!a || !b || a.failed || b.failed) return "UNKNOWN";
-    const key = e => JSON.stringify([e.counts, [...e.rows].sort()]);
-    return key(a) === key(b) ? "SAME" : "DIFFERENT";
-  });
+  // returned verified ledgers with identical issued counts and issue rows; DIFFERENT: evidence that the ledger changed
+  // between them; UNKNOWN: a read failed or did not pass the ledger checks. Amount checks play no part here.
+  const agreement = coupons.map(({ couponNo }) => ledgerAgreementOf(state.ledgers.coupon.get(couponNo), state.ledgers.crm.get(couponNo), couponNo));
   const ledgerAgreement = agreement.includes("DIFFERENT") ? "DIFFERENT" : agreement.includes("UNKNOWN") ? "UNKNOWN" : "SAME";
   const parts = [...coupons, { readCompleteness: crm.readCompleteness, completeness: crm.completeness, unverified: crm.unverified }];
-  const unverified = [...new Set([...parts.flatMap(p => p.unverified), ...(budgetReached ? ["observation read budget reached: figures are not final"] : []),
+  const unverified = [...new Set([...parts.flatMap(p => p.unverified), ...(state.refused > 0 ? ["observation read budget reached: figures are not final"] : []),
+    ...(timeExceeded ? ["observation time limit exceeded: figures are not final"] : []),
     ...(ledgerAgreement === "DIFFERENT" ? ["coupon ledger differed between the coupon and CRM reads"] : []),
     ...(ledgerAgreement === "UNKNOWN" ? ["coupon ledger reads of the coupon and CRM engines could not be compared"] : [])])].sort();
   let readCompleteness = worst(READ_ORDER, parts.map(p => p.readCompleteness));
@@ -218,9 +276,10 @@ async function observe({ storePath, upstream, now, limits, id }) {
   if (ledgerAgreement === "UNKNOWN") completeness = worst(CALC_ORDER, [completeness, "UNVERIFIED"]);
   const collectedAt = [crm.collectedAt, ...coupons.map(k => k.collectedAt)].filter(Boolean).sort().at(-1);
   return { data: { campaignId: id, asOf, coupons, crm: engineView(crm, crmPayload(crm)),
-    load: { customerCount, maxCustomers: limits.maxCustomers, upstreamCalls: state.calls, maxUpstreamCalls: limits.maxUpstreamCalls, budgetReached } },
+    load: { customerCount, maxCustomers: limits.maxCustomers, upstreamCalls: state.calls, maxUpstreamCalls: limits.maxUpstreamCalls,
+      elapsedMs, maxDurationMs: limits.maxDurationMs, timeExceeded, budgetReached }, baseline: baselineView },
   meta: { ...meta({ source: LIVE_SOURCE, asOf, collectedAt, readCompleteness, completeness, unverified }),
-    collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement } };
+    collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement, baselineStatus: baselineView.status } };
 }
 
 // One observation at a time: a second request for the same campaign joins the running one; another campaign waits

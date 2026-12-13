@@ -21,7 +21,7 @@ const issueNo = i => String(6087006700000001000n + BigInt(i));
 const TABLES = ["campaigns", "campaign_coupons", "audience", "audience_changes", "audience_imports", "baseline_members", "snapshots"];
 const PRIVATE = /cust\d\d|tester|6087006700|6086973556601830181|2026\d{4}-\d{7}|Basic |secret/;
 
-function makeStore(dir, { baseline = true, audience = true, extraCampaign = false } = {}) {
+function makeStore(dir, { baseline = true, audience = true, extraCampaign = false, snapshot = {}, members = null } = {}) {
   const path = join(dir, "promotion-analytics", "promotion-analytics.sqlite");
   const db = initAnalyticsStore(path);
   const terms = { couponNo: COUPON, name: "GARAGE", benefit: { type: "A", percent: "10.00" }, notifications: { sms: "T" }, internalNote: "secret" };
@@ -38,10 +38,11 @@ function makeStore(dir, { baseline = true, audience = true, extraCampaign = fals
   }
   if (baseline) {
     const period = { since: "2026-09-12", until: "2026-12-10" };
-    saveSnapshot(db, { campaignId: ID, point: "BASELINE", calcVersion: "baseline-v1", asOf: ISSUED, source: "s", readCompleteness: "COMPLETE", completeness: "COMPLETE",
-      payload: { period, issuedCouponCount: 10, uniqueCustomerCount: 10, testIssueCount: 1, excludedIssueCount: 0, buyers: 1, nonBuyers: 9, paidOrders: 2, paidAmount: 327000, partialClaimOrders: 0 },
+    const { payload: over = {}, ...states } = snapshot;
+    saveSnapshot(db, { campaignId: ID, point: "BASELINE", calcVersion: "baseline-v1", asOf: ISSUED, source: "s", readCompleteness: "COMPLETE", completeness: "COMPLETE", ...states,
+      payload: { period, issuedCouponCount: 10, uniqueCustomerCount: 10, testIssueCount: 1, excludedIssueCount: 0, buyers: 1, nonBuyers: 9, paidOrders: 2, paidAmount: 327000, partialClaimOrders: 0, ...over },
       now: Date.parse("2026-12-11T07:00:00Z") });
-    saveBaselineMembers(db, { campaignId: ID, calcVersion: "baseline-v1", period, members: CUSTOMERS.map((m, i) => ({ memberId: m, buyer: i === 0, paidOrders: i === 0 ? 2 : 0, partialClaimOrders: 0 })) });
+    saveBaselineMembers(db, { campaignId: ID, calcVersion: "baseline-v1", period, members: members ?? CUSTOMERS.map((m, i) => ({ memberId: m, buyer: i === 0, paidOrders: i === 0 ? 2 : 0, partialClaimOrders: 0 })) });
     // Later revision: the initial classification must stay 1 / 9 / 0.
     saveBaselineMembers(db, { campaignId: ID, calcVersion: "baseline-v1", period, members: [{ memberId: "cust02", buyer: true, paidOrders: 1, partialClaimOrders: 0 }] });
   }
@@ -55,7 +56,7 @@ const logicalHash = path => {
 };
 
 // Fake gateway: coupon ledger (11 rows, 1 test), member order lists; every call counted.
-function fakeUpstream({ orders = {}, issuedCount = () => "11", memberFail = () => false, couponFail = false, usedOnSecondRead = false } = {}) {
+function fakeUpstream({ orders = {}, issuedCount = () => "11", memberFail = () => false, couponFail = false, usedOnSecondRead = false, issues = null, onMember = () => {} } = {}) {
   const calls = { coupon: 0, issues: 0, orderDetail: 0, orderCoupons: 0, member: 0 };
   const ledger = [{ coupon_no: COUPON, issue_no: TEST_ISSUE, member_id: "tester", used_coupon: "F" },
     ...CUSTOMERS.map((m, i) => ({ coupon_no: COUPON, issue_no: issueNo(i), member_id: m, used_coupon: "F" }))];
@@ -69,6 +70,7 @@ function fakeUpstream({ orders = {}, issuedCount = () => "11", memberFail = () =
       }
       if (path.endsWith("/issues")) {
         calls.issues++;
+        if (issues) return { ok: true, issues: issues(params, ledger) };
         if (params.offset) return { ok: true, issues: [] };
         // The CRM engine's own ledger read sees cust05's coupon used (no linked order): a change between the reads.
         return { ok: true, issues: usedOnSecondRead && calls.issues > 1 ? ledger.map(r => r.member_id === "cust05" ? { ...r, used_coupon: "T", used_date: "2026-12-20T10:00:00+09:00" } : r) : ledger };
@@ -81,6 +83,7 @@ function fakeUpstream({ orders = {}, issuedCount = () => "11", memberFail = () =
     },
     async getMemberJson(path, q) {
       calls.member++;
+      onMember(q.member_id);
       if (memberFail(q.member_id)) throw new ToolError("UPSTREAM_UNAVAILABLE", "x");
       return { ok: true, orders: (orders[q.member_id] ?? []) };
     }
@@ -101,12 +104,12 @@ function call(api, path, { method = "GET" } = {}) {
     api({ method, headers: {} }, res, new URL(path, "http://127.0.0.1")).catch(reject);
   });
 }
-function setup(t, { store = {}, upstream = fakeUpstream(), limits, authorized = () => true } = {}) {
+function setup(t, { store = {}, upstream = fakeUpstream(), limits, authorized = () => true, now = () => Date.parse(READ) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "promo-dash-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const storePath = store === null ? join(dir, "promotion-analytics", "promotion-analytics.sqlite") : makeStore(dir, store);
   let made = 0;
-  const api = createPromotionDashboardApi({ authorized, storePath, upstream: () => { made++; return upstream.up; }, now: () => Date.parse(READ), ...(limits ? { limits } : {}) });
+  const api = createPromotionDashboardApi({ authorized, storePath, upstream: () => { made++; return upstream.up; }, now, ...(limits ? { limits } : {}) });
   return { api, dir, storePath, calls: upstream.calls, made: () => made };
 }
 const P = "/api/promotion-analytics/campaigns";
@@ -374,4 +377,65 @@ registerHooks({ resolve(specifier, context, next) { const r = next(specifier, co
   assert.equal((await http(port, P, { headers: { authorization: basic("proxy:correct") } })).status, 503);
   assert.match(stderr(), /LOADED promotion-dashboard-api\.mjs/, "the hook sees the module once authorized");
   assert.equal(existsSync(join(dir, "promotion-analytics")), false, "authorized read of a missing store creates nothing");
+});
+
+// ---- STEP 5-B final review ----
+test("time limit: a last call that starts before the deadline and ends after it is recorded; a read inside the limit is unchanged", async t => {
+  let clock = Date.parse(READ);
+  const slow = fakeUpstream({ onMember: id => { if (id === "cust10") clock += 2_000; } });
+  const s = setup(t, { upstream: slow, now: () => clock, limits: { maxCustomers: 20, maxUpstreamCalls: 300, maxDurationMs: 1_000 } });
+  const r = (await call(s.api, `${P}/${ID}/observation`)).body;
+  assert.deepEqual([r.data.load.timeExceeded, r.data.load.budgetReached, r.data.load.elapsedMs, r.data.load.maxDurationMs], [true, true, 2_000, 1_000]);
+  assert.notEqual(r.meta.completeness, "COMPLETE");
+  assert.equal(r.meta.readCompleteness, "PARTIAL");
+  assert.ok(r.meta.unverified.includes("observation time limit exceeded: figures are not final"));
+  const fast = setup(t, { limits: { maxCustomers: 20, maxUpstreamCalls: 300, maxDurationMs: 90_000 } });
+  const f = (await call(fast.api, `${P}/${ID}/observation`)).body;
+  assert.deepEqual([f.data.load.timeExceeded, f.data.load.budgetReached, f.meta.completeness], [false, false, "COMPLETE"]);
+});
+
+test("ledger agreement: SAME only for two verified ledgers; identical invalid or incomplete reads are UNKNOWN", async t => {
+  const agree = async upstream => (await call(setup(t, { upstream }).api, `${P}/${ID}/observation`)).body.meta;
+  assert.equal((await agree(fakeUpstream())).ledgerAgreement, "SAME");
+  assert.equal((await agree(fakeUpstream({ usedOnSecondRead: true }))).ledgerAgreement, "DIFFERENT");
+  assert.equal((await agree(fakeUpstream({ issuedCount: n => (n <= 2 ? "11" : "12") }))).ledgerAgreement, "DIFFERENT");
+  // Same wrong answer on both sides: never SAME.
+  for (const [name, up] of [
+    ["issued_count differs from the rows", fakeUpstream({ issuedCount: () => "12" })],
+    ["unreadable issued_count", fakeUpstream({ issuedCount: () => "abc" })],
+    ["duplicate issue row", fakeUpstream({ issues: (q, l) => (q.offset ? [] : [...l, l[1]]), issuedCount: () => "12" })],
+    ["foreign coupon row", fakeUpstream({ issues: (q, l) => (q.offset ? [] : l.map((r, i) => (i === 2 ? { ...r, coupon_no: "1" } : r))) })],
+    ["issues without an array", fakeUpstream({ issues: () => undefined })],
+    ["every page full (incomplete)", fakeUpstream({ issues: q => Array.from({ length: 100 }, (_, i) => ({ coupon_no: COUPON, issue_no: String(7000000000000000000n + BigInt(q.offset + i)), member_id: "x", used_coupon: "F" })), issuedCount: () => "8100" })],
+    ["ledger read failure", fakeUpstream({ couponFail: true })]
+  ]) {
+    const m = await agree(up);
+    assert.equal(m.ledgerAgreement, "UNKNOWN", name);
+    assert.notEqual(m.completeness, "COMPLETE", name);
+  }
+});
+
+test("BASELINE status: incomplete snapshot, UNVERIFIED members and classification mismatches reach the detail; observation keeps them apart", async t => {
+  const detail = async store => (await call(setup(t, { store }).api, `${P}/${ID}`)).body;
+  const ok = await detail({});
+  assert.deepEqual([ok.data.baseline.status, ok.meta.completeness, ok.data.baseline.initialMemberStatus], ["STORED", "COMPLETE", { BUYER: 1, NON_BUYER: 9, UNVERIFIED: 0 }]);
+  const partial = await detail({ snapshot: { readCompleteness: "PARTIAL", completeness: "PARTIAL", payload: { buyers: null, nonBuyers: null } } });
+  assert.deepEqual([partial.data.baseline.status, partial.meta.completeness, partial.data.baseline.revision], ["PARTIAL", "PARTIAL", 1]);
+  assert.ok(partial.meta.unverified.includes("initial BASELINE snapshot is PARTIAL"));
+  const members = CUSTOMERS.map((m, i) => ({ memberId: m, buyer: i === 0 ? true : i === 9 ? null : false, paidOrders: i === 9 ? null : 0, partialClaimOrders: i === 9 ? null : 0 }));
+  const unv = await detail({ members, snapshot: { completeness: "UNVERIFIED", payload: { buyers: null, nonBuyers: null } } });
+  assert.deepEqual([unv.data.baseline.status, unv.data.baseline.initialMemberStatus, unv.meta.completeness], ["UNVERIFIED", { BUYER: 1, NON_BUYER: 8, UNVERIFIED: 1 }, "UNVERIFIED"]);
+  const count = await detail({ snapshot: { payload: { uniqueCustomerCount: 11 } } });
+  assert.deepEqual([count.data.baseline.status, count.meta.completeness], ["INCONSISTENT", "INCONSISTENT"]);
+  assert.ok(count.meta.unverified.includes("BASELINE uniqueCustomerCount differs from the initial classifications"));
+  const missing = await detail({ members: CUSTOMERS.slice(0, 9).map((m, i) => ({ memberId: m, buyer: i === 0, paidOrders: 0, partialClaimOrders: 0 })), snapshot: { payload: { uniqueCustomerCount: 9, nonBuyers: 8 } } });
+  assert.deepEqual([missing.data.baseline.status, missing.data.baseline.missingClassificationCount, missing.data.baseline.extraClassificationCount, missing.meta.completeness],
+    ["INCONSISTENT", 1, 0, "INCONSISTENT"]);
+  assert.deepEqual(missing.data.baseline.initialMemberStatus, { BUYER: 1, NON_BUYER: 8, UNVERIFIED: 0 }, "partial counts kept");
+  assert.doesNotMatch(JSON.stringify([partial, unv, count, missing]), PRIVATE);
+  // Observation: the purchase figures keep their own status; the BASELINE group state is reported beside them.
+  const s = setup(t, { store: { members, snapshot: { completeness: "UNVERIFIED", payload: { buyers: null, nonBuyers: null } } } });
+  const o = (await call(s.api, `${P}/${ID}/observation`)).body;
+  assert.deepEqual([o.data.crm.performance.purchaseStatus, o.data.baseline.status, o.meta.baselineStatus], ["COMPLETE", "UNVERIFIED", "UNVERIFIED"]);
+  assert.equal(o.data.crm.performance.byBaseline.UNVERIFIED.customers, 1);
 });
