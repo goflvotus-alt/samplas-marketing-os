@@ -75,8 +75,11 @@ function orderState(row, detail, point) {
   const live = codes.filter(c => c[0] === "N").length;
   if (!live) return { state: "CLAIM_UNVERIFIED" };
   if (row.canceled === "M" && live === codes.length) return { state: "STATE_UNVERIFIED", reason: "partial cancel without a claimed item" };
-  const paidAt = given(o.payment_date) ? timeOf(o.payment_date) : null;
-  if (given(o.payment_date) && paidAt === null) return { state: "STATE_UNVERIFIED", reason: "payment_date given but unreadable" };
+  // payment_date from the list row or the detail: every given value must be readable (sameOrder already requires two
+  // given values to agree); only when neither side gives one is the current paid state used.
+  const paidDates = [row.payment_date, o.payment_date].filter(given);
+  if (paidDates.some(v => timeOf(v) === null)) return { state: "STATE_UNVERIFIED", reason: "payment_date given but unreadable" };
+  const paidAt = paidDates.length ? timeOf(paidDates[0]) : null;
   if (paidAt !== null && paidAt < timeOf(o.order_date)) return { state: "STATE_UNVERIFIED", reason: "payment_date before order_date" };
   if (paidAt !== null && paidAt > point) return { state: "PAID_AFTER_POINT" };
   const timing = paidAt === null ? "CURRENT_PAID_STATE" : "PAYMENT_DATE";
@@ -404,6 +407,13 @@ export function computeCrmConversion({ campaignId = null, audience, baselineStat
     repeatStatus: repeatOrdersKnown ? "COMPLETE" : "UNVERIFIED",
     readTiming, collectionStartedAt: readStart === null ? null : iso(readStart), collectedAt: iso(read)
   };
+  // Every required aggregate status feeds the overall completeness: a status left UNVERIFIED without a reason flagged
+  // above (for example a paid total beyond the safe integer range) still keeps the result from COMPLETE. Rates that are
+  // null for a normal reason (no customers, windows not matured) have no status here and do not count.
+  if (historyComplete && !amounts.includes(null) && paid === null) flag("paid amount total beyond the safe integer range");
+  for (const k of ["purchaseStatus", "orderHistoryStatus", "attributionStatus", "financialStatus", "repeatStatus"]) {
+    if (payload[k] === "UNVERIFIED" && !unverified.size) flag(`${k} unverified`);
+  }
   const readCompleteness = eligible && members.every(m => !memberOrders.has(m.memberId)) ? "UNAVAILABLE" : readPartial ? "PARTIAL" : "COMPLETE";
   const completeness = readCompleteness !== "COMPLETE" ? readCompleteness : inconsistent ? "INCONSISTENT" : unverified.size ? "UNVERIFIED" : "COMPLETE";
   return { asOf: iso(point), collectedAt: iso(read), readTiming, payload, readCompleteness, completeness, unverified: [...unverified].sort(),

@@ -79,8 +79,8 @@ Conversion can be COMPLETE while orders and money are UNVERIFIED (one buyer's la
 | `STATE_UNVERIFIED` | unknown item status code, items missing or without a code, canceled M with every item normal, unknown paid/canceled | undecided | — |
 | `DETAIL_UNREAD`, `INCONSISTENT`, unreadable time | — | undecided | — |
 
-- **`payment_date`:** null, missing or "" is "not provided". Any other value must be a readable time; otherwise the order is undecided, never treated as missing. When the list, the detail and STEP 3 all give it, the times must match (else INCONSISTENT).
-- **Paid at the point:** proven only by a `payment_date` at or before it. Without one, the current paid state is used. `paymentTimeBasis` says which: `PAYMENT_DATE` or `CURRENT_PAID_STATE`.
+- **`payment_date`:** null, missing or "" is "not provided". Any other value must be a readable time; otherwise the order is undecided, never treated as missing. When the list, the detail and STEP 3 all give it, the times must match (else INCONSISTENT). A time given by only the list or only the detail is checked and used the same way (unreadable or before `order_date`: undecided; after the point: `PAID_AFTER_POINT`).
+- **Paid at the point:** proven only by a `payment_date` at or before it. Only when neither the list nor the detail gives one is the current paid state used. `paymentTimeBasis` says which: `PAYMENT_DATE` or `CURRENT_PAID_STATE`.
 
 - **Duplicates:** one order ID counts once, however often it is listed. Split delivery items are one order.
   - The same ID listed with different values, under two members, or as another member's row is INCONSISTENT.
@@ -161,7 +161,7 @@ A current `used_coupon` F alone is not proof of non-use: a coupon used and later
 - **`paidAmountConfirmedSubtotal`** is the confirmed part only. It is never the total.
 - **Net sales:** amounts are known only for claim-free orders, so net equals paid. A partial claim makes the total null.
 - **Breakdown:** coupon + non-coupon amounts, and first + repeat amounts, each add up to the total. `amountBreakdownStatus` is COMPLETE only when every amount and attribution is decided. The total can be final while the coupon split is not (`unverifiedAttributionPaidAmount`).
-- **Safe sums:** a sum outside the safe integer range is null.
+- **Safe sums:** a sum outside the safe integer range is null. A paid total that is null this way flags a reason, so `financialStatus` UNVERIFIED and the overall `completeness` is not COMPLETE; purchase counts and conversion stay.
 - **`financialMethod`:** `PAYMENT_AMOUNT_AS_SENT_REFUND_NET_UNVERIFIED`.
 - **Three amounts, kept apart:**
   - campaign audience sales after exposure;
@@ -175,7 +175,7 @@ A current `used_coupon` F alone is not proof of non-use: a coupon used and later
   - `UNAVAILABLE`: no member read.
   - `PARTIAL`: a member read incomplete or short of the window, a detail read failed, or a coupon result missing.
 - `completeness`: `COMPLETE`, `PARTIAL`, `UNVERIFIED`, `INCONSISTENT` or `UNAVAILABLE`, as in STEP 2 and STEP 3.
-- **Separate statuses:** `purchaseStatus`, `orderHistoryStatus`, `attributionStatus`, `financialStatus`, `repeatStatus`. `attributionStatus` is COMPLETE only with the order history complete and no attribution-unverified order (a MIXED customer with an extra unverified order keeps it UNVERIFIED).
+- **Separate statuses:** `purchaseStatus`, `orderHistoryStatus`, `attributionStatus`, `financialStatus`, `repeatStatus`. `attributionStatus` is COMPLETE only with the order history complete and no attribution-unverified order (a MIXED customer with an extra unverified order keeps it UNVERIFIED). Any of these statuses UNVERIFIED keeps `completeness` from COMPLETE. Rates null for a normal reason (no customers, windows not matured) have no status and do not count.
 
 ## Time
 

@@ -592,3 +592,41 @@ test("payment time, follow-up days, issue outside the window, partial repeat ord
   const late = world({ orders: { cust04: [order(O(5), "cust04", { at })] }, memberOrders: lists({ cust04: [order(O(5), "cust04", { at })] }), asOf: point, collectedAt: point }).payload;
   assert.deepEqual([late.repeatWithinDays[30].truncatedCustomers, late.repeatWithinDays[30].observingCustomers, late.repeatWithinDays[7].observingCustomers, late.repeatWithinDays[7].truncatedCustomers], [1, 0, 1, 0]);
 });
+
+test("payment time from the order list or the detail: each given time is checked, absent on both sides only is CURRENT_PAID_STATE", () => {
+  const base = order(O(5), "cust04", { at: "2026-12-14T10:00:00+09:00" });
+  const run = (list, detail) => world({ orders: { cust04: [list] }, details: new Map([[O(5), { status: "OK", order: detail }]]) });
+  const listOnly = paid => run({ ...base, payment_date: paid }, { ...base });
+  // 1. list paid after the point, detail without a time: not a purchase at the point.
+  const after = listOnly("2026-12-26T10:00:00+09:00");
+  assert.deepEqual([after.payload.purchasingCustomerCount, after.payload.validOrderCount, after.completeness], [0, 0, "COMPLETE"]);
+  // 2. list paid before the point, detail without a time: a valid purchase timed by payment_date.
+  const before = listOnly("2026-12-14T10:05:00+09:00");
+  assert.deepEqual([before.payload.purchasingCustomerCount, before.payload.paymentTimeBasis, before.completeness], [1, "PAYMENT_DATE", "COMPLETE"]);
+  // 3. list time unreadable, detail without a time: purchase undecided, never "not provided".
+  const bad = listOnly("abc");
+  assert.deepEqual([bad.payload.purchasingCustomerCount, bad.payload.purchaseStatus], [null, "UNVERIFIED"]);
+  // 4. list without a time, detail with a valid time: the detail time is used.
+  const detailOnly = run({ ...base }, { ...base, payment_date: "2026-12-14T10:05:00+09:00" });
+  assert.deepEqual([detailOnly.payload.purchasingCustomerCount, detailOnly.payload.paymentTimeBasis], [1, "PAYMENT_DATE"]);
+  const detailAfter = run({ ...base }, { ...base, payment_date: "2026-12-26T10:00:00+09:00" });
+  assert.equal(detailAfter.payload.purchasingCustomerCount, 0);
+  // 5. both given and different: INCONSISTENT.
+  assert.equal(run({ ...base, payment_date: "2026-12-14T10:05:00+09:00" }, { ...base, payment_date: "2026-12-14T11:00:00+09:00" }).completeness, "INCONSISTENT");
+  // 6. absent on both sides: current paid state.
+  const none = run({ ...base }, { ...base });
+  assert.deepEqual([none.payload.purchasingCustomerCount, none.payload.paymentTimeBasis], [1, "CURRENT_PAID_STATE"]);
+  // 7. paid before the order was placed (list only): undecided.
+  assert.equal(listOnly("2026-12-14T09:00:00+09:00").payload.purchasingCustomerCount, null);
+});
+
+test("completeness follows the required totals: a paid total beyond the safe integer range is not COMPLETE", () => {
+  const big = world({ orders: { cust04: [order(O(5), "cust04", { pay: 5e15, at: "2026-12-14T10:00:00+09:00" }), order(O(6), "cust04", { pay: 5e15 })] } });
+  const p = big.payload;
+  assert.deepEqual([p.campaignAudiencePaidAmount, p.financialStatus], [null, "UNVERIFIED"]);
+  assert.notEqual(big.completeness, "COMPLETE", big.unverified.join("; "));
+  assert.ok(big.unverified.length > 0);
+  assert.deepEqual([p.purchasingCustomerCount, p.purchaseConversionRate, p.purchaseStatus], [1, 0.1, "COMPLETE"], "purchase counts and conversion stay");
+  const zero = world();
+  assert.deepEqual([zero.completeness, zero.payload.financialStatus, zero.payload.repeatStatus, zero.payload.repeatPurchaseRate], ["COMPLETE", "COMPLETE", "COMPLETE", null], "a normal zero read stays COMPLETE");
+});
