@@ -411,6 +411,12 @@ export function refreshPendingBrandsUnattended(workDir, loadSources, { buildComp
   return refreshPendingBrands(workDir, loadSources, { autoApprove: true, buildCompatibility });
 }
 
+export const REVIEWED_ALIASES_ONLY = "reviewed-aliases";
+function isReviewedAliasTarget(candidate, canonical, sources) {
+  const code = normalizeBrandKey(candidate.sourceBrandCode), name = normalizeBrandKey(candidate.rawBrandName);
+  return [...reviewedAliasIndex(canonical, sources).values()].some(target => target.code === code && target.name === name);
+}
+
 export function refreshPendingBrands(workDir, loadSources, { dryRun = false, autoApprove = false, buildCompatibility } = {}) {
   return withPendingBrandWrite(async () => {
     const sources = await loadSources();
@@ -429,6 +435,8 @@ export function refreshPendingBrands(workDir, loadSources, { dryRun = false, aut
         const canonical = await readJson(join(workDir, "brand-master.json"), null);
         const decision = evaluatePendingDecision(candidate, canonical, sources);
         if (!UNATTENDED_AUTO_APPROVE_ACTIONS.includes(decision.action)) continue;
+        // "reviewed-aliases" (ECOUNT 04:00): only brands named by a reviewed ECOUNT alias row (#110) onboard; others stay PENDING.
+        if (autoApprove === REVIEWED_ALIASES_ONLY && !isReviewedAliasTarget(candidate, canonical, sources)) continue;
         try {
           onboarding.push(await reviewPendingBrandUnlocked(workDir, { id: candidate.id, action: decision.action, brandName: candidate.rawBrandName }, buildCompatibility, { sources }));
         } catch (error) {

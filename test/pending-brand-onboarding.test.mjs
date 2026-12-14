@@ -87,6 +87,20 @@ test("AUTO_SAFE NEW rebuild retains UNKNOWN rather than inventing sourcing evide
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("ECOUNT 04:00 run (autoApprove false): a NEW brand is recorded PENDING and nothing is approved", async () => {
+  const sources = { ...fixture(), canonical: { brands: [] } }; const { dir } = await setup(sources);
+  try {
+    const before = await readFile(join(dir, "brand-master.json"), "utf8");
+    const result = await queue.refreshPendingBrands(dir, async () => sources, { autoApprove: false, buildCompatibility: build });
+    assert.equal(queue.isAutoSafePendingDecision(result.candidates[0], sources.canonical, sources)?.action, "NEW", "auto-safe NEW, so only the flag kept it pending");
+    assert.equal(result.candidates[0].status, "PENDING");
+    assert.equal(result.onboarding, undefined);
+    assert.equal(await readFile(join(dir, "brand-master.json"), "utf8"), before, "brand master untouched");
+    const saved = JSON.parse(await readFile(join(dir, "pending-brand-queue.json"), "utf8"));
+    assert.equal(saved.candidates[0].status, "PENDING", "queue written, so the brand stays visible for review");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("true new BOTH observation uses NEW; old BOTH history does not count as fresh evidence", () => {
   const sources = { ...fixture(), canonical: { brands: [] } };
   const first = queue.detectPendingBrands(sources);
@@ -386,5 +400,28 @@ test("verified ECOUNT spellings onboard once, retain source spelling and review 
     const repeated = await queue.refreshPendingBrands(dir, () => ({ ...load(), canonical }), { autoApprove: true, buildCompatibility: build });
     assert.equal(repeated.onboarding.length, 0);
     assert.deepEqual(JSON.parse(await readFile(file, "utf8")), canonical);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("ECOUNT 04:00 run (reviewed-aliases): reviewed ECOUNT alias brands still onboard, every other NEW brand stays PENDING", async () => {
+  const targets = [["B0000BER", "HARTEORDEMN", "HARTE ORDEMN"], ["B0000BFV", "GINZI", "GINJI"], ["B0000PNW", "PLAINNEW", null]];
+  const sources = { canonical: { brands: [] }, cafe24Brands: [], products: [], ecountLines: [], ecountProducts: [] };
+  for (const [code, name, alias] of targets) {
+    sources.cafe24Brands.push({ brand_code: code, brand_name: name });
+    for (let i = 0; i < 3; i++) {
+      sources.products.push({ brand_code: code, brand_name: name, product_name: `[${name}] Style ${code} ${i}`, product_no: `${code}-${i}` });
+      sources.ecountProducts.push({ productCode: `${code}-ERP-${i}`, productName: `${alias ?? name} / Style ${code} ${i}` });
+    }
+  }
+  sources.ecountLines = [sources.ecountProducts[0]];
+  const reviewedAliases = targets.filter(([, , alias]) => alias).map(([brandId, cafe24Name, alias]) => ({ brandId, cafe24Name, alias }));
+  const load = () => ({ ...sources, reviewedAliases });
+  const { dir } = await setup(sources);
+  try {
+    const result = await queue.refreshPendingBrands(dir, load, { autoApprove: queue.REVIEWED_ALIASES_ONLY, buildCompatibility: build });
+    assert.deepEqual(result.onboarding.map(r => r.candidate.canonicalBrandCode).sort(), ["B0000BER", "B0000BFV"]);
+    const plain = result.candidates.find(c => c.sourceBrandCode === "B0000PNW");
+    assert.equal(plain.status, "PENDING");
+    assert.equal(queue.isAutoSafePendingDecision(plain, JSON.parse(await readFile(join(dir, "brand-master.json"), "utf8")), load())?.action, "NEW", "auto-safe NEW, kept PENDING only by the mode");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

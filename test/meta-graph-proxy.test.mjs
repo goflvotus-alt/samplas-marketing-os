@@ -110,7 +110,11 @@ test("NEW COLLECTION: only GET 648461198260362?fields=filter is added; other set
   assert.equal(await refuse(set), "fields not allowed");
   for (const fields of ["id,name,product_count,filter", "filter,products", "filter{x}", "name"]) assert.equal(await refuse(set, { fields }), "fields not allowed", fields);
   for (const params of [{ fields: "filter", limit: "1" }, { fields: "filter", access_token: "x" }, { fields: "filter", method: "POST" }]) assert.equal(await refuse(set, params), "query not allowed");
-  for (const path of [`${set}/products`, "1729035771952716", `${META.catalogId}/product_sets`, `${set}/`]) assert.equal(await refuse(path, { fields: "filter" }), "path not allowed", path);
+  for (const path of ["1729035771952716", `${META.catalogId}/product_sets`, `${set}/`, "1729035771952716/products"]) assert.equal(await refuse(path, { fields: "filter" }), "path not allowed", path);
+  // Members of this one set (STEP 11 preview/verification): option fields only, paging only.
+  assert.equal(await refuse(`${set}/products`, { fields: "id,retailer_product_group_id,availability,url", limit: "500", after: "c" }), null);
+  assert.equal(await refuse(`${set}/products`, { fields: "id,price" }), "fields not allowed");
+  assert.equal(await refuse(`${set}/products`, { fields: "id", filter: "{}" }), "query not allowed");
   const rule = ctx.metaGraphReadRules().find((r) => r.path === set);
   assert.deepEqual(unwrap(ctx.projectGraphResponse(rule, { fields: "filter" }, { id: set, name: "NEW COLLECTION", filter: "{\"a\":1}", product_count: 9 })), { id: set, filter: "{\"a\":1}" });
 });
