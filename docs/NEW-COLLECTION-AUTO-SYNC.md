@@ -1,6 +1,6 @@
-# NEW COLLECTION 자동 추가
+# NEW COLLECTION 자동 동기화
 
-대상 카탈로그는 `593883097881439`, 상품 세트는 `648461198260362`다. 신규 263 시즌 사입 상품의 Cafe24 상품번호를 세트 필터의 추가 분기(`is_any` + `in stock`)에 덧붙인다. 기존 분기와 기존 구성원은 바꾸지 않는다. 모든 쓰기 스위치의 기본값은 OFF다.
+대상 카탈로그는 `593883097881439`, 상품 세트는 `648461198260362`다. 현재·직전 시즌의 신규 사입 상품은 추가 분기(`is_any` + `in stock`)에 덧붙인다. 기간 만료로 승인된 상품번호는 기존 분기 전체에 적용하는 그룹 제외로 기록한다. 모든 쓰기 스위치의 기본값은 OFF다.
 
 ## 구성
 
@@ -21,9 +21,9 @@ node scripts/run-new-collection-sync.mjs initial "$snapshot_dir" "$backup_dir" -
 NEW_COLLECTION_INITIAL=on node scripts/run-new-collection-sync.mjs initial "$snapshot_dir" "$backup_dir" --apply <승인 SHA-256>
 ```
 
-`--preview`는 쓰기 없이 계획, 승인 SHA-256, Meta가 평가한 예상 구성원(기존 세트 ∪ 추가 분기 조회)과 제거·누락·예상 밖 옵션 수, Render ECOUNT 운영 스냅샷의 신선도를 보여 준다. 실행기는 `.env`에 Render 내부 인증이 있는 작업 폴더에서 실행한다.
+`--preview`는 쓰기 없이 계획, 승인 SHA-256, Meta가 평가한 신규 추가 분기와 현재 세트에 승인 예정 제외를 적용한 예상 구성원과 제거·누락·예상 밖 옵션 수, Render ECOUNT 운영 스냅샷의 신선도를 보여 준다. 실행기는 `.env`에 Render 내부 인증이 있는 작업 폴더에서 실행한다.
 
-승인 SHA-256은 모드, KST 실행일, 현재 필터, 새 필터, 예상 옵션 ID 전체, 승인 목록 SHA-256, 원천 SHA-256을 묶는다. 실행기는 잠금 아래 원천을 다시 읽어 같은 SHA가 나올 때만 진행한다. 일일 적용(`daily`)은 최초 검증 기록과 `NEW_COLLECTION_AUTOSYNC=on`이 있어야 하며, 50개 초과 시 해당 실행의 승인 SHA가 필요하다.
+승인 SHA-256은 모드, KST 실행일, 현재 필터, 새 필터, 예상 옵션 ID 전체, 승인 목록 SHA-256, 원천 SHA-256을 묶는다. 실행기는 잠금 아래 원천을 다시 읽어 같은 SHA가 나올 때만 진행한다. 일일 적용(`daily`)은 최초 검증 기록과 `NEW_COLLECTION_AUTOSYNC=on`이 있어야 하며, 일일 추가·기간 제외에는 수량 제한과 수동 해시 입력이 없다. 실행기가 생성한 해시를 서버가 재계산한다. 최초 적용과 수동 롤백은 별도 승인을 유지한다.
 
 ## Render 쓰기 경로
 
@@ -60,7 +60,7 @@ NEW_COLLECTION_AUTOSYNC=on node scripts/run-new-collection-daily.mjs "$config_js
 
 설정 JSON(저장소 밖, 0600): `rootDir`, `discountWorkbook`, `approvedCarnetFile`, `reviewedBrandsFile`, `brandListFile`, `brandAliasesFile`. `rootDir/backups`는 최초 적용과 같은 폴더여야 한다(최초 검증 기록과 일일 1회 기록이 여기에 있다).
 
-쓰기 조건은 모두 기존 것 그대로다: 최초 검증 기록, `NEW_COLLECTION_AUTOSYNC=on`, 50개 초과 시 승인 SHA, Render `NEW_COLLECTION_META_WRITES=on`, 하루 1회 기록, 사후 재조회와 자동 롤백.
+쓰기 조건은 모두 기존 것 그대로다: 최초 검증 기록, `NEW_COLLECTION_AUTOSYNC=on`, 일일 실행의 자동 생성 검증 SHA, Render `NEW_COLLECTION_META_WRITES=on`, 하루 1회 기록, 사후 재조회와 자동 롤백.
 
 macOS LaunchAgent 예시(설치는 별도 승인):
 
@@ -75,3 +75,13 @@ macOS LaunchAgent 예시(설치는 별도 승인):
 - 추가 분기의 `in stock`은 Meta 동적 조건이라 품절·재입고에 따라 옵션 포함 여부가 달라진다.
 - 세트를 쓰는 광고의 노출 상품 범위가 적용 즉시 넓어진다.
 - ECOUNT 04:00 자동 동기화는 `autoApprove: false`로 실행된다. 신규 브랜드는 PENDING으로 기록만 되고 자동 승인되지 않는다. 수동 실행은 `--no-auto-approve`로 같은 동작을 선택한다.
+
+## 6개월 기간과 시즌
+
+- Cafe24 전체 상품 응답의 `created_date`를 KST 날짜로 바꾸고 달력상 6개월을 더한다. 대상 월에 같은 일자가 없으면 그 달 말일을 쓴다. 만료일 당일부터 제외하며 판매·재고 변동은 날짜를 바꾸지 않는다.
+- 승인된 시즌 기준은 KST 1월과 7월에 전환하는 상·하반기 규칙으로 계산한다. 코드 끝자리는 상반기 1, 하반기 3이다. 현재·직전 두 시즌은 신규 선별에 쓰고, 기존 구성원은 시즌 전환만으로 제외하지 않는다.
+- 중복 상품명·품목 연결, 혼재 시즌, 등록일 결측·미래·이상값, 상품 URL 불일치는 보류한다. 삭제된 상품의 재등록 이력까지 현재 Cafe24 전수 응답에서 재현할 수는 없다.
+- ECOUNT 당일 전수 데이터는 식별과 매입유형 확인을 위해 계속 필요하다. 추가 상품의 재고는 Cafe24 판매 상태와 Meta 재고 옵션을 확인하며, 그 재고 옵션은 Meta의 광고 자격 조회 결과와 일치해야 한다.
+- 기간 제외는 승인 해시에 상품번호와 기존 옵션 ID를 묶는다. Render 쓰기에서 기존 상품 구성으로 승인된 옵션 집합을 다시 계산하며, 비승인 제거 또는 예상과 다른 구성은 실패로 처리한다. 수동 롤백은 현재 필터와 연결된 서버 백업의 원본 및 구성원과 일치해야 한다.
+
+현재 옵션이 없는 상품은 기존 추가 분기에 등록된 ID 또는 원본 분기에 등록되면서 Cafe24나 Meta에서 품절이 확인된 ID를 대상으로 한다. 신뢰할 수 있는 등록일과 매칭이 있는 경우에만 만료 처리한다. 이 경우 제외 옵션은 0개이며, 상품번호 자체가 필터의 제외 조건에 남아 재입고로 재편입되지 않는다.

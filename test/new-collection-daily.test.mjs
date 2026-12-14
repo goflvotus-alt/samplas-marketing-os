@@ -39,3 +39,11 @@ test("daily sources stop before any other read when the ECOUNT master is not fro
 test("daily sources refuse a paged (incomplete) ECOUNT inventory", async () => {
   await assert.rejects(collectRawSources(fakes({ itemsTotal: 2 })), /ECOUNT inventory incomplete/);
 });
+
+test("daily sources refuse a missing or truncated continuation page", async () => {
+  for (const response of [{}, { hasMore: true, products: [] }]) {
+    const f = fakes();
+    const get = path => path.endsWith("since_product_no=100") ? response : f.get(path);
+    await assert.rejects(collectRawSources({ ...f, get }), /Cafe24 catalog incomplete/);
+  }
+});

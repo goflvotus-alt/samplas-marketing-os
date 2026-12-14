@@ -1,6 +1,6 @@
 // NEW COLLECTION daily run: collect today's sources (read-only), build the snapshot, then hand it to the existing
 // runner (run-new-collection-sync.mjs daily). Writes happen only inside that runner, behind NEW_COLLECTION_AUTOSYNC=on,
-// the verified initial marker, the 50-product cap and the Render route's own switch (NEW_COLLECTION_META_WRITES=on).
+// the verified initial marker and the Render route's own switch (NEW_COLLECTION_META_WRITES=on).
 // Usage: node scripts/run-new-collection-daily.mjs CONFIG_JSON [--apply]
 // CONFIG_JSON (private, outside the repository): { rootDir, discountWorkbook, approvedCarnetFile, reviewedBrandsFile,
 //   brandListFile, brandAliasesFile }. Backups and the initial marker live in rootDir/backups.
@@ -30,7 +30,8 @@ export async function collectRawSources({ get, fetchPage, wait, now = new Date()
       barcode: i.barcode ?? null, stockQuantity: i.stockQuantity })) };
   const products = [];
   for (let since = 0; ;) {
-    const page = (await get(`/api/cafe24/products/full-catalog?limit=100&since_product_no=${since}`)).products ?? [];
+    const { products: page, hasMore } = await get(`/api/cafe24/products/full-catalog?limit=100&since_product_no=${since}`);
+    if (!Array.isArray(page) || (hasMore === true && page.length < 100)) throw new Error("Cafe24 catalog incomplete");
     products.push(...page);
     if (page.length < 100) break;
     const next = Number(page.at(-1).product_no);

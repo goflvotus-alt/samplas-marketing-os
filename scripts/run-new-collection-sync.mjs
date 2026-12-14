@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
-import { approvalSha256, catalogId, compareMembers, kstDate, planNewCollection, productSetId, runNewCollection, sha256 } from "./new-collection-sync.mjs";
+import { additionFilter, appendVerifiedNumbers, approvalSha256, catalogId, compareMembers, kstDate, planNewCollection, productSetId, runNewCollection, sha256 } from "./new-collection-sync.mjs";
 import { loadEnv, renderAuthHeaders, renderBaseUrl } from "./upload-work-snapshots-to-render.mjs";
 
 const fields = "id,retailer_product_group_id,availability,url";
@@ -70,21 +70,25 @@ const meta = {
     if (id !== productSetId || typeof filter !== "string") throw new Error("Missing raw set filter");
     return { filter, rows: await readRows(productSetId) };
   },
-  // Meta evaluates the proposal as its two OR branches, so the 13.5 KB filter never goes into a URL (HTTP 431 on
-  // 2026-12-07): the unchanged original branch is the live set itself, the added branch is a short is_any + in stock
-  // read. Their union is what the OR filter selects. Reads only.
-  async preview(filter) {
-    const { or: [original, addition] = [] } = JSON.parse(filter);
+  async preview(filter, plan) {
     const live = await meta.readSet();
-    if (!original || !addition || !isDeepStrictEqual(JSON.parse(live.filter), original)) throw new Error("Preview base is not the live filter");
-    const rows = new Map(live.rows.map(row => [row.id, row]));
-    for (const row of await readRows(catalogId, JSON.stringify(addition))) rows.set(row.id, row);
+    const { currentFilter, candidates, excludedProducts } = plan;
+    if (live.filter !== currentFilter || appendVerifiedNumbers(live.filter, candidates, excludedProducts) !== filter) {
+      throw new Error("Preview base is not the live filter");
+    }
+    const dropped = new Set(excludedProducts);
+    const rows = new Map(live.rows.filter(row => !dropped.has(row.retailer_product_group_id)).map(row => [row.id, row]));
+    for (let i = 0; i < candidates.length; i += 60) {
+      for (const row of await readRows(catalogId, JSON.stringify(additionFilter(candidates.slice(i, i + 60))))) {
+        rows.set(row.id, row);
+      }
+    }
     return [...rows.values()];
   },
   // The plan travels with the filter so Production recomputes the approval and checks every expected option itself.
   async writeFilter(filter, plan) {
     return writeSet({ productSetId, mode: plan.mode, runDate: plan.runDate, currentFilterSha256: sha256(plan.currentFilter), filter,
-      filterSha256: sha256(filter), approval: plan.approval, approvedSha256: plan.approvedSha256, sourcesSha256: plan.sourcesSha256, expected: [...plan.expected] });
+      filterSha256: sha256(filter), approval: plan.approval, approvedSha256: plan.approvedSha256, sourcesSha256: plan.sourcesSha256, expected: [...plan.expected], excludedProducts: plan.excludedProducts, excludedOptions: plan.excludedOptions });
   }
 };
 
@@ -93,11 +97,15 @@ async function collect() {
   if (mode === "initial") keys.push("approved-initial");
   const snapshots = await Promise.all(keys.map(async key =>
     [key, JSON.parse(await readFile(join(snapshotDir, key + ".json"), "utf8"))]));
-  const [first, rows] = await Promise.all([meta.readSet(), readRows(catalogId)]);
+  const [first, rows, eligibleRows] = await Promise.all([
+    meta.readSet(), readRows(catalogId),
+    readRows(catalogId, JSON.stringify({ eligibility_status: { eq: "eligible" } }))
+  ]);
+  const eligible = new Set(eligibleRows.map(row => row.id));
   const { filter } = await graph(productSetId, { fields: "filter" });
   if (filter !== first.filter) throw new Error("Meta filter changed during collection");
   return { ...Object.fromEntries(snapshots), meta: {
-    completeness: "COMPLETE", at: new Date().toISOString(), filter, rows, current: first.rows
+    completeness: "COMPLETE", at: new Date().toISOString(), filter, rows: rows.map(row => ({ ...row, eligible: eligible.has(row.id) })), current: first.rows
   } };
 }
 
@@ -117,14 +125,15 @@ async function preview() {
   const { ["approved-initial"]: approvedProducts } = sources;
   const plan = planNewCollection(sources, { mode, approvedProducts });
   const baseline = new Set(sources.meta.current.map(row => row.id));
-  const previewed = new Set((await meta.preview(plan.filter)).map(row => row.id));
-  const comparison = compareMembers(baseline, plan.expected, previewed);
+  const previewed = new Set((await meta.preview(plan.filter, { ...plan, currentFilter: sources.meta.filter })).map(row => row.id));
+  const comparison = compareMembers(baseline, plan.expected, previewed, plan.excludedOptions);
   const { expected, filter, ...report } = plan;
   // The write route refuses unless Production's ECOUNT product master is from today; shown here before approval.
   const { result } = await render("GET", "/api/pending-brands");
   const ecountAt = result?.provenance?.ecountProductsAt ?? null;
   return { ...report, ecountProduction: { at: ecountAt, products: result?.provenance?.ecountProductCount ?? null, fresh: Boolean(ecountAt) && kstDate(new Date(ecountAt)) === plan.runDate },
-    expectedOptions: expected.size, baselineOptions: baseline.size, previewOptions: previewed.size,
+    baselineProducts: new Set(sources.meta.current.map(row => row.retailer_product_group_id)).size,
+    expectedOptions: expected.size, baselineOptions: baseline.size, previewOptions: previewed.size, approvedRemoved: plan.excludedOptions.length,
     removed: comparison.removed.length, missing: comparison.missing, unexpected: comparison.unexpected, previewOk: comparison.ok };
 }
 
@@ -133,6 +142,7 @@ async function preview() {
 async function rollback() {
   const saved = JSON.parse(await readFile(snapshotDir, "utf8"));
   const live = await meta.readSet();
+  if (sha256(saved.filter) !== saved.sha256 || saved.proposedSha256 !== sha256(live.filter)) throw new Error("Rollback backup does not match the live filter");
   const body = { productSetId, mode: "rollback", runDate: kstDate(new Date()), currentFilterSha256: sha256(live.filter), filter: saved.filter,
     filterSha256: sha256(saved.filter), expected: saved.baseline ?? saved.members };
   body.approval = approvalSha256({ mode: "rollback", runDate: body.runDate, currentFilter: live.filter, filter: body.filter, expected: body.expected });

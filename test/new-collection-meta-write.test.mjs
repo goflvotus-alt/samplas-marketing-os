@@ -175,3 +175,71 @@ test("live server with the switch unset: no auth 403, GET 403, authorized POST 4
   assert.match((await off.json()).error, /NEW_COLLECTION_META_WRITES is off/);
   assert.equal((await readdir(dir)).includes("new-collection-backups"), false);
 });
+
+
+test("approved product exclusion is bound to the actual group and exact live options", async () => {
+  const filter = appendVerifiedNumbers(original, [], ["11"]);
+  const body = request({ mode: "daily", filter, filterSha256: sha256(filter), expected: [current[1]],
+    excludedProducts: ["11"], excludedOptions: [current[0]] });
+  body.approval = approvalSha256({ ...body, currentFilter: original });
+  for (const reject of [true, false]) {
+    const { state, deps } = harness({ membersAfter: [current[1]] });
+    const read = deps.meta.readSet;
+    deps.meta.readSet = async () => ({ ...await read(), groups: new Map([[current[0], reject ? "13" : "11"], [current[1], "12"]]) });
+    const result = await applyNewCollectionFilter(body, deps);
+    assert.equal(result.status, reject ? "EXCLUSIONS_CHANGED" : "VERIFIED");
+    assert.equal(state.posts.length, reject ? 0 : 1);
+    if (!reject) assert.deepEqual([result.approvedRemoved, result.removed], [1, 0]);
+  }
+});
+
+test("rolls back an expiry only to the matching persisted prior filter and members", async () => {
+  const prior = appendVerifiedNumbers(original, ["201"]);
+  const applied = appendVerifiedNumbers(prior, [], ["11"]);
+  const wanted = [...current, ...added];
+  const state = { filter: applied, posts: [] };
+  const deps = {
+    now,
+    meta: {
+      readSet: async () => ({ filter: state.filter, ids: new Set(state.filter === prior ? wanted : wanted.slice(1)) }),
+      postFilter: async filter => { state.posts.push(filter); state.filter = filter; return { success: true }; }
+    },
+    findBackup: async () => null,
+    saveBackup: async () => "backup.json",
+    verifyAttempts: 1
+  };
+  const body = { productSetId, mode: "rollback", runDate, currentFilterSha256: sha256(applied), filter: prior,
+    filterSha256: sha256(prior), expected: wanted };
+  body.approval = approvalSha256({ ...body, currentFilter: applied });
+  assert.equal((await applyNewCollectionFilter(body, deps)).status, "FILTER_SHAPE");
+  deps.findBackup = async () => ({ productSetId, filter: prior, members: wanted });
+  assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED");
+  assert.deepEqual(state.posts, [prior]);
+});
+
+test("retains an expired listed product with zero options as a filter exclusion and refuses arbitrary IDs", async () => {
+  for (const wanted of ["11", "999"]) {
+    const live = new Set([current[1]]);
+    const filter = appendVerifiedNumbers(original, [], [wanted]);
+    const body = request({ mode: "daily", filter, filterSha256: sha256(filter), expected: [...live],
+      excludedProducts: [wanted], excludedOptions: [] });
+    body.approval = approvalSha256({ ...body, currentFilter: original });
+    const { state, deps } = harness();
+    deps.meta.readSet = async () => ({ filter: state.filter, ids: live, groups: new Map([[current[1], "12"]]) });
+    const result = await applyNewCollectionFilter(body, deps);
+    assert.equal(result.status, wanted === "11" ? "VERIFIED" : "EXCLUSIONS_CHANGED");
+    assert.equal(state.posts.length, wanted === "11" ? 1 : 0);
+  }
+});
+
+test("a verified daily expiry may remove the last live option", async () => {
+  const filter = appendVerifiedNumbers(original, [], ["11"]);
+  const body = request({ mode: "daily", filter, filterSha256: sha256(filter), expected: [],
+    excludedProducts: ["11"], excludedOptions: [current[0]] });
+  body.approval = approvalSha256({ ...body, currentFilter: original });
+  const { state, deps } = harness();
+  deps.meta.readSet = async () => state.filter === original
+    ? { filter: original, ids: new Set([current[0]]), groups: new Map([[current[0], "11"]]) }
+    : { filter: state.filter, ids: new Set(), groups: new Map() };
+  assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED");
+});

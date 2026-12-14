@@ -9929,14 +9929,23 @@ function newCollectionWriteDeps() {
     meta: {
       async readSet() {
         const { filter } = await graphGet(set, { fields: "filter" });
-        const rows = await graphGetAllPages(`${set}/products`, { fields: "id", limit: "500" }, { maxPages: 100, requireComplete: true });
+        const rows = await graphGetAllPages(`${set}/products`, { fields: "id,retailer_product_group_id", limit: "500" }, { maxPages: 100, requireComplete: true });
         const ids = new Set(rows.map((row) => row.id));
         if (typeof filter !== "string" || ids.size !== rows.length || rows.some((row) => typeof row.id !== "string")) throw new Error("Invalid NEW COLLECTION set read");
-        return { filter, ids };
+        return { filter, ids, groups: new Map(rows.map(row => [row.id, row.retailer_product_group_id])) };
       },
       postFilter: graphPostNewCollectionFilter
     },
     productMaster: async () => JSON.parse(await readFile(join(workDir, PRODUCT_MASTER_FILE), "utf8")),
+    async findBackup(target, proposed) {
+      const dir = join(workDir, "new-collection-backups");
+      for (const name of await fsReaddir(dir)) {
+        if (!name.endsWith(`-${target.slice(0, 16)}.json`)) continue;
+        const record = JSON.parse(await readFile(join(dir, name), "utf8"));
+        if (record.sha256 === target && record.proposedSha256 === proposed) return record;
+      }
+      return null;
+    },
     async saveBackup(record) {
       const dir = join(workDir, "new-collection-backups");
       await mkdir(dir, { recursive: true, mode: 0o700 });
