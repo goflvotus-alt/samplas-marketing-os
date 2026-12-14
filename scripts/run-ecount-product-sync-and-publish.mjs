@@ -127,9 +127,36 @@ export async function replaceFilesTogether(workDir, files, { renameFile = rename
 }
 
 // Reads only existing Production GET routes. brand-sourcing-master has no raw read route, so it is
-// rebuilt from Production's brand master and the product master this run just published, and must
+// rebuilt from Production's brand master and sales snapshots plus the product master this run just published, and must
 // then give Production's sourcing_type for every brand; any difference fails closed.
-export async function mirrorProductionBrandPolicy({ workDir, production }) {
+// Offline sales reach Production only (/api/ecount-sales/import, operator upload), so local
+// work/ecount-sales is not kept current. The rebuild reads Production's monthly snapshots instead,
+// from the first local month through the current KST month; only a month Production lacks (404) is skipped.
+const kstMonth = (date) => new Date(date.getTime() + 9 * 3600 * 1000).toISOString().slice(0, 7);
+function monthRange(first, last) {
+  const months = [];
+  for (let [year, month] = first.split("-").map(Number); ; month += 1) {
+    if (month > 12) { year += 1; month = 1; }
+    const key = `${year}-${String(month).padStart(2, "0")}`;
+    if (key > last) return months;
+    months.push(key);
+  }
+}
+async function productionSalesSnapshots(production, localSnapshots, now) {
+  const last = kstMonth(now);
+  const first = localSnapshots.map((snapshot) => snapshot.month).filter((month) => month <= last).sort()[0] ?? last;
+  const snapshots = [];
+  for (const month of monthRange(first, last)) {
+    try {
+      snapshots.push(await production("GET", `/api/ecount-sales/monthly?month=${month}`));
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  return snapshots;
+}
+
+export async function mirrorProductionBrandPolicy({ workDir, production, now = new Date() }) {
   const master = await production("GET", "/api/brand-master");
   const policyStore = await production("GET", "/api/intelligence/commercial-policy");
   const brands = master?.brands;
@@ -150,7 +177,9 @@ export async function mirrorProductionBrandPolicy({ workDir, production }) {
     throw new Error("Production commercial policy 형식이 다르거나 brand_code가 중복됩니다.");
   }
   const brandMaster = { updatedAt: master.updatedAt ?? null, brands: brands.map(({ sourcing_type: _sourcingType, ...brand }) => brand) };
-  const sourcing = buildBrandSourcingMaster({ ...(await loadInputs(workDir)), brandMaster });
+  const inputs = await loadInputs(workDir);
+  const salesSnapshots = await productionSalesSnapshots(production, inputs.salesSnapshots, now);
+  const sourcing = buildBrandSourcingMaster({ ...inputs, salesSnapshots, brandMaster });
   const derived = new Map(sourcing.brands.map((brand) => [brand.brand_code, brand.sourcing_type ?? null]));
   const mismatched = brands.filter((brand) => (derived.get(brand.brand_code) ?? null) !== (brand.sourcing_type ?? null)).map((brand) => brand.brand_code);
   if (sourcing.brands.length !== brands.length || mismatched.length) throw new Error(`sourcing이 Production과 다릅니다 (${mismatched.length}): ${mismatched.slice(0, 5).join(", ")}`);
