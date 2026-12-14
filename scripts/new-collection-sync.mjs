@@ -41,6 +41,10 @@ export function filterParts(raw) {
   return { original, added, excluded: excluded ?? [] };
 }
 
+export function includedProductNumbers({ original, added }) {
+  return new Set([...original.and[0][group].is_any, ...added]);
+}
+
 export function additionFilter(ids) {
   return branch(ids);
 }
@@ -142,13 +146,16 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
         typeof row.applied !== "boolean")) {
     throw new Error("Invalid garage or discount snapshot");
   }
-  const { added, excluded } = filterParts(meta.filter);
+  const parts = filterParts(meta.filter);
   const catalogOptions = members(meta.rows);
   if ([...members(meta.current)].some(id => !catalogOptions.has(id))) {
     throw new Error("Current set contains options missing from the catalog snapshot");
   }
   const currentGroups = index(meta.current, group);
-  const existing = new Set([...added, ...excluded, ...currentGroups.keys()]);
+  const excluded = new Set(parts.excluded);
+  // A filter-listed group can have no live options while it is sold out or absent from the feed.
+  const added = new Set(parts.added);
+  const listed = mode === "daily" ? includedProductNumbers(parts) : added;
   const cafeByNumber = index(cafe24.rows, "productNo");
   const cafeByIdentity = index(cafe24.rows, "identityKey");
   const codes = index(ecount.rows, "code");
@@ -164,18 +171,20 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
   const expected = members(meta.current);
   const runDate = kstDate(now);
   const seasons = activeSeasons(runDate);
-  for (const id of new Set([...currentGroups.keys(), ...byProduct.keys()])) {
-    if (!productNumber(id)) continue;
+  for (const id of new Set([...currentGroups.keys(), ...listed, ...byProduct.keys()])) {
+    if (!productNumber(id) || excluded.has(id)) continue;
     const current = currentGroups.get(id) ?? [];
-    if (!current.length && existing.has(id)) continue;
     const matches = byProduct.get(id) ?? [];
     const [product] = cafeByNumber.get(id) ?? [];
     const options = metaGroups.get(id) ?? [];
+    const soldOut = product?.soldOut === true ||
+      (options.length > 0 && options.every(row => row.availability === "out of stock"));
+    const existing = current.length > 0 || added.has(id) || (listed.has(id) && soldOut);
     const rules = brandRules.get(product?.brandCode) ?? [];
     const [rule] = rules;
     const tags = new Set(matches.map(row => barcodeSeason(row.barcode)));
     const [season] = tags;
-    if (!current.length && !matches.some(row => seasons.includes(barcodeSeason(row.barcode)) ||
+    if (!existing && !matches.some(row => seasons.includes(barcodeSeason(row.barcode)) ||
         (row.barcode?.startsWith("POP") && seasons.includes(row.barcode.slice(3, 6))))) continue;
     const carnet = product?.brandCode === "B00000KU" &&
       Array.isArray(rule?.approvedProductNumbers) && rule.approvedProductNumbers.includes(id);
@@ -190,11 +199,11 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
     else if (tags.size !== 1 || !season || matches.some(row => row.exact !== true ||
         codes.get(row.code).length !== 1 || barcodeSeason(row.code) !== season)) reason = "ECOUNT_MATCH_OR_SEASON";
     else if (options.some(row => row.productNo !== id)) reason = "META_MATCH_OR_STOCK";
-    else if (current.length && date.expires <= runDate) {
+    else if (existing && date.expires <= runDate) {
       removals.push({ ...detail, reason: "SIX_MONTHS_ELAPSED", optionIds: current.map(row => row.id) });
       for (const row of current) expected.delete(row.id);
       continue;
-    } else if (current.length) continue;
+    } else if (existing && (current.length || added.has(id))) continue;
     else if (date.expires <= runDate) reason = "SIX_MONTHS_ELAPSED";
     else if (!seasons.includes(season) || matches.some(row => row.consignment !== false)) reason = "ECOUNT_MATCH_OR_SEASON";
     else if (rules.length !== 1 || rule.conflict !== false ||
@@ -237,7 +246,7 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
   const sourcesSha256 = sha256(JSON.stringify(["ecount", "cafe24", "garage", "discount", "policy"].map(key => [key, sources[key].at, sources[key].rows])));
   const approval = approvalSha256({ mode, runDate, currentFilter: meta.filter, filter, expected, approvedSha256, sourcesSha256, excludedProducts, excludedOptions });
   return { runDate, seasons, candidates, additions, removals, holds, filter, expected, approval, approvedSha256, sourcesSha256, listMismatch, excludedProducts, excludedOptions,
-    status: listMismatch ? "LIST_MISMATCH" : excludedProducts.length || candidates.length > 50 ? "APPROVAL_REQUIRED" : candidates.length ? "READY" : "NO_CHANGES" };
+    status: listMismatch ? "LIST_MISMATCH" : candidates.length || excludedProducts.length ? "READY" : "NO_CHANGES" };
 }
 
 export async function runNewCollection({
@@ -255,7 +264,7 @@ export async function runNewCollection({
   const enabled = mode === "initial" ? env.NEW_COLLECTION_INITIAL === "on"
     : env.NEW_COLLECTION_AUTOSYNC === "on" && Boolean(initialCompleted);
   if (!enabled) return { ...plan, status: "OFF" };
-  if ((mode === "initial" || plan.status === "APPROVAL_REQUIRED") && approval !== plan.approval) {
+  if (mode === "initial" && approval !== plan.approval) {
     return { ...plan, status: "APPROVAL_REQUIRED" };
   }
   await mkdir(backupDir, { recursive: true, mode: 0o700 });

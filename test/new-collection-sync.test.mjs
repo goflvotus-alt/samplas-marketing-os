@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { activeSeasons, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
+import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
 
 const filter = JSON.stringify({ and: [
   { retailer_product_group_id: { is_any: ["1", "2"] } },
@@ -77,19 +77,83 @@ test("holds duplicate matches, POP, mixed season, garage, applied discount, poli
   assert.deepEqual(planNewCollection(data).candidates, ["2"]);
 });
 
-test("day limit permits 50 and requires approval for 51", () => {
-  const data = fixture();
-  data.policy.rows[0].approvedProductNumbers = [];
-  for (let i = 100; i < 151; i++) {
-    const id = String(i);
-    data.ecount.rows.push({ ...data.ecount.rows[0], productNo: id, code: data.ecount.rows[0].code.slice(0, 8) + id, barcode: data.ecount.rows[0].code.slice(0, 8) + id });
-    data.cafe24.rows.push({ ...data.cafe24.rows[0], productNo: id, identityKey: id });
-    data.meta.rows.push(option("option-" + id, id));
-    data.policy.rows[0].approvedProductNumbers.push(id);
+test("daily runner applies bulk additions, expirations or both without an operator hash", async t => {
+  for (const [adds, expires, incomplete, unexpectedRemoval] of [
+    [51, 0, false, false], [0, 51, false, false], [51, 51, false, false],
+    [51, 51, true, false], [51, 51, false, true]
+  ]) {
+    const data = fixture();
+    const backupDir = await mkdtemp(join(tmpdir(), "new-collection-bulk-"));
+    t.after(() => rm(backupDir, { recursive: true, force: true }));
+    await writeFile(join(backupDir, "648461198260362.initial-verified"), "verified");
+    const old = data.meta.current[0];
+    const example = data.ecount.rows[0];
+    const product = data.cafe24.rows[0];
+    data.ecount.rows = [];
+    data.cafe24.rows = [];
+    data.meta.rows = [old];
+    data.policy.rows[0].approvedProductNumbers = [];
+    for (let i = 0; i < adds + expires; i++) {
+      const id = String(100 + i);
+      const code = example.code.slice(0, 8) + id;
+      const expired = i >= adds;
+      const row = option("option-" + id, id);
+      data.ecount.rows.push({ ...example, productNo: id, code, barcode: code });
+      data.cafe24.rows.push({ ...product, productNo: id, identityKey: id,
+        createdDate: expired ? "2020-01-01T12:00:00+09:00" : product.createdDate });
+      data.meta.rows.push(row);
+      data.policy.rows[0].approvedProductNumbers.push(id);
+      if (expired) data.meta.current.push(row);
+    }
+    if (incomplete) data.ecount.completeness = "PARTIAL";
+    let raw = data.meta.filter;
+    let current = data.meta.current;
+    let writes = 0;
+    const meta = {
+      readSet: async () => ({ filter: raw, rows: current }),
+      preview: async (_filter, plan) => data.meta.rows.filter(row =>
+        plan.expected.has(row.id) && (!unexpectedRemoval || row.id !== old.id)),
+      writeFilter: async (filter, plan) => {
+        writes++;
+        assert.match(plan.approval, /^[0-9a-f]{64}$/);
+        assert.equal(plan.candidates.length, adds);
+        assert.equal(plan.excludedOptions.length, expires);
+        raw = filter;
+        current = data.meta.rows.filter(row => plan.expected.has(row.id));
+      }
+    };
+    const run = () => runNewCollection({ collect: async () => data, meta, backupDir, apply: true,
+      env: { NEW_COLLECTION_AUTOSYNC: "on" } });
+    if (incomplete || unexpectedRemoval) {
+      await assert.rejects(run(), incomplete ? /PARTIAL source/ : /preview diverged/);
+      assert.equal(writes, 0);
+    } else {
+      assert.equal((await run()).status, "VERIFIED");
+      assert.equal(writes, 1);
+      assert.equal(current.length, adds + 1);
+    }
   }
-  assert.equal(planNewCollection(data).status, "APPROVAL_REQUIRED");
-  data.ecount.rows.pop();
-  assert.equal(planNewCollection(data).status, "READY");
+});
+
+test("expired sold-out filters stay excluded after restock", () => {
+  for (const liveFilter of [filter, appendVerifiedNumbers(filter, ["2"])]) {
+    const d = fixture();
+    d.meta.filter = liveFilter;
+    d.cafe24.rows[0].createdDate = "2020-01-01T12:00:00+09:00";
+    d.cafe24.rows[0].soldOut = true;
+    d.meta.rows = [d.meta.current[0]];
+    const expired = planNewCollection(d);
+    assert.deepEqual(expired.excludedProducts, ["2"]);
+    assert.deepEqual(expired.excludedOptions, []);
+    assert.deepEqual(filterParts(expired.filter).excluded, ["2"]);
+    d.meta.filter = expired.filter;
+    d.cafe24.rows[0].soldOut = false;
+    d.meta.rows.push(option("restocked", "2"));
+    const restock = planNewCollection(d);
+    assert.deepEqual(restock.candidates, []);
+    assert.deepEqual([...restock.expected], ["old"]);
+    assert.deepEqual(filterParts(restock.filter).excluded, ["2"]);
+  }
 });
 
 test("both switches are off by default, first write needs approval, and membership failure locks writes", async t => {
@@ -255,7 +319,7 @@ test("season rollover, KST calendar boundary and month-end clamping", () => {
   assert.equal(registrationWindow("2026-02-30T01:00:00+09:00", "2027-02-28"), null);
 });
 
-test("date-bound exclusion requires approval, preserves just-under-six-month members and holds uncertain dates", () => {
+test("date-bound exclusion preserves just-under-six-month members and holds uncertain dates", () => {
   const d = fixture();
   const now = new Date("2027-02-28T03:00:00Z");
   const code = "CAR263OT001";
@@ -265,7 +329,7 @@ test("date-bound exclusion requires approval, preserves just-under-six-month mem
   const expired = planNewCollection(d, { now });
   assert.deepEqual(expired.excludedOptions, ["old"]);
   assert.deepEqual(expired.excludedProducts, ["1"]);
-  assert.equal(expired.status, "APPROVAL_REQUIRED");
+  assert.equal(expired.status, "READY");
   assert.equal(expired.expected.size, 0);
   d.cafe24.rows[0].createdDate = "2026-09-01T12:00:00+09:00";
   assert.deepEqual([...planNewCollection(d, { now }).expected], ["old"]);

@@ -216,3 +216,30 @@ test("rolls back an expiry only to the matching persisted prior filter and membe
   assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED");
   assert.deepEqual(state.posts, [prior]);
 });
+
+test("retains an expired listed product with zero options as a filter exclusion and refuses arbitrary IDs", async () => {
+  for (const wanted of ["11", "999"]) {
+    const live = new Set([current[1]]);
+    const filter = appendVerifiedNumbers(original, [], [wanted]);
+    const body = request({ mode: "daily", filter, filterSha256: sha256(filter), expected: [...live],
+      excludedProducts: [wanted], excludedOptions: [] });
+    body.approval = approvalSha256({ ...body, currentFilter: original });
+    const { state, deps } = harness();
+    deps.meta.readSet = async () => ({ filter: state.filter, ids: live, groups: new Map([[current[1], "12"]]) });
+    const result = await applyNewCollectionFilter(body, deps);
+    assert.equal(result.status, wanted === "11" ? "VERIFIED" : "EXCLUSIONS_CHANGED");
+    assert.equal(state.posts.length, wanted === "11" ? 1 : 0);
+  }
+});
+
+test("a verified daily expiry may remove the last live option", async () => {
+  const filter = appendVerifiedNumbers(original, [], ["11"]);
+  const body = request({ mode: "daily", filter, filterSha256: sha256(filter), expected: [],
+    excludedProducts: ["11"], excludedOptions: [current[0]] });
+  body.approval = approvalSha256({ ...body, currentFilter: original });
+  const { state, deps } = harness();
+  deps.meta.readSet = async () => state.filter === original
+    ? { filter: original, ids: new Set([current[0]]), groups: new Map([[current[0], "11"]]) }
+    : { filter: state.filter, ids: new Set(), groups: new Map() };
+  assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED");
+});

@@ -2,7 +2,7 @@
 // One set, one filter, bound to the approval the operator reviewed; the live set is backed up first,
 // re-read after the write, and restored when the result is not exactly what was approved.
 import { isDeepStrictEqual } from "node:util";
-import { appendVerifiedNumbers, approvalSha256, compareMembers, filterParts, kstDate, productSetId, sha256 } from "./new-collection-sync.mjs";
+import { appendVerifiedNumbers, approvalSha256, compareMembers, filterParts, includedProductNumbers, kstDate, productSetId, sha256 } from "./new-collection-sync.mjs";
 
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const refuse = (httpStatus, status, detail) => ({ ok: false, httpStatus, status, ...(detail ? { detail } : {}) });
@@ -17,7 +17,7 @@ function validate(body) {
   for (const key of ["currentFilterSha256", "filterSha256", "approval"]) if (!hex(body[key])) return key;
   if (body.mode !== "rollback" && !hex(body.sourcesSha256)) return "sourcesSha256";
   if (body.mode === "initial" && !hex(body.approvedSha256)) return "approvedSha256";
-  if (!Array.isArray(body.expected) || !body.expected.length || body.expected.some(id => typeof id !== "string" || !/^\d+$/.test(id)) ||
+  if (!Array.isArray(body.expected) || (body.mode === "initial" && !body.expected.length) || body.expected.some(id => typeof id !== "string" || !/^\d+$/.test(id)) ||
       new Set(body.expected).size !== body.expected.length) return "expected";
   for (const key of ["excludedProducts", "excludedOptions"]) {
     const values = body[key];
@@ -70,13 +70,18 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       const dropped = new Set(excludedProducts);
       const approvedOptions = new Set(excludedOptions);
       if (dropped.size) {
+        if (!(live.groups instanceof Map) || [...live.ids].some(id =>
+          typeof live.groups.get(id) !== "string" || !live.groups.get(id))) return refuse(409, "EXCLUSIONS_CHANGED");
+        const liveParts = filterParts(live.filter);
+        const listed = includedProductNumbers(liveParts);
         const groups = new Set();
         const optionIds = new Set();
         for (const [id, group] of live.groups ?? []) if (dropped.has(group) && live.ids.has(id)) {
           groups.add(group);
           optionIds.add(id);
         }
-        if (!isDeepStrictEqual(groups, dropped) || !isDeepStrictEqual(optionIds, approvedOptions)) {
+        if ([...dropped].some(id => liveParts.excluded.includes(id) || (!groups.has(id) && !listed.has(id))) ||
+            !isDeepStrictEqual(optionIds, approvedOptions)) {
           return refuse(409, "EXCLUSIONS_CHANGED");
         }
       }
