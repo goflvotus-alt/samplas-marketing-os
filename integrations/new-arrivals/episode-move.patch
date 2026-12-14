@@ -1,0 +1,309 @@
+--- a/new-arrivals.js
++++ b/new-arrivals.js
+@@ -136,7 +136,13 @@
+   const d = new Date(t);
+   return d.getUTCFullYear() === +id.slice(0, 4) && d.getUTCMonth() === +id.slice(4, 6) - 1 && [0, 3].includes(d.getUTCDay());
+ }
+-const slotOf = (id) => `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T20:00:00+09:00`;
++const slotOf = (id, time = '20:00') => `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}T${time}:00+09:00`;
++// Exception episodes (moved by the operator) may fall on any real calendar date; new drafts stay Wed/Sun (draftIdOk).
++function episodeIdOk(id) {
++  if (!/^\d{8}$/.test(String(id))) return false;
++  const d = new Date(Date.UTC(+id.slice(0, 4), +id.slice(4, 6) - 1, +id.slice(6, 8)));
++  return d.getUTCFullYear() === +id.slice(0, 4) && d.getUTCMonth() === +id.slice(4, 6) - 1 && d.getUTCDate() === +id.slice(6, 8);
++}
+ 
+ function modeToSave(mode) {
+   if (mode === 'fit-black') return { mode: 'fit', background: 'black', crop: 'center' };
+@@ -648,7 +654,8 @@
+   }
+ 
+   async function putDraft(id, body) {
+-    if (!draftIdOk(id)) throw Object.assign(new Error('draft id must be a Wed/Sun YYYYMMDD'), { status: 400 });
++    const prev = episodeIdOk(id) ? await readJson(path.join(cfg.draftsDir, `${id}.json`)) : null;
++    if (!draftIdOk(id) && !prev?.slotIso) throw Object.assign(new Error('draft id must be a Wed/Sun YYYYMMDD'), { status: 400 });
+     const catalog = await buildCatalog();
+     const defaultMode = MODES.has(body?.defaultMode) ? body.defaultMode : 'fit-white';
+     // Hover images are mostly lookbook shots on colored backdrops: Fit+White would add white bars.
+@@ -658,8 +665,7 @@
+     const coverCfg = cover.naCover(body?.cover);
+     if (!problems.length && items.length > MAX_SLIDES - 1) problems.push('grid_cover_allows_19_images');
+     if (problems.length) throw Object.assign(new Error(problems.join(',')), { status: 400 });
+-    const prev = await readJson(path.join(cfg.draftsDir, `${id}.json`));
+-    const draft = { schemaVersion: 1, id, slotIso: slotOf(id), defaultMode, hoverMode, cover: coverCfg, editorial: cover.normalizeEditorial(body?.editorial), items, savedFolder: prev?.savedFolder || null, updatedAt: new Date().toISOString() };
++    const draft = { schemaVersion: 1, id, slotIso: prev?.slotIso || slotOf(id), ...(prev?.movedFrom ? { movedFrom: prev.movedFrom } : {}), defaultMode, hoverMode, cover: coverCfg, editorial: cover.normalizeEditorial(body?.editorial), items, savedFolder: prev?.savedFolder || null, updatedAt: new Date().toISOString() };
+     await writeJsonAtomic(path.join(cfg.draftsDir, `${id}.json`), draft);
+     return draft;
+   }
+@@ -718,16 +724,79 @@
+     return renderGridFor(items, catalog, body?.cover);
+   }
+ 
+-  async function saveDraftToReady(id) {
+-    if (!draftIdOk(id)) throw Object.assign(new Error('bad draft id'), { status: 400 });
+-    const folder = `NEW-ARRIVALS-${id}`;
+-    // Once an episode is scheduled or posted, the READY copy is what the archive runner moves: never re-save over it.
+-    for (const p of [path.join(cfg.schedulesDir, folder), path.join(cfg.outboxDir, `${folder}.json`)]) {
++  // Once an episode is scheduled (Chrome schedule.json / outbox) or posted, the READY copy is what the archive runner
++  // moves: never re-save over it. A schedules/<folder> holding only the approved caption.txt is not a schedule.
++  async function assertEpisodeOpen(folder) {
++    for (const p of [path.join(cfg.schedulesDir, folder, 'schedule.json'), path.join(cfg.outboxDir, `${folder}.json`)]) {
+       if (await fs.stat(p).then(() => true, () => false)) throw Object.assign(new Error(`episode_locked:${p}`), { status: 409 });
+     }
+     for (const r of cfg.uploadedRoots) {
+       if ((await listDirs(r)).some((n) => stripStamp(n) === folder)) throw Object.assign(new Error(`episode_locked:uploaded:${r}`), { status: 409 });
++    }
++  }
++
++  // API publication state through the Picker's own relay. Fail closed: anything but a definite answer blocks a move.
++  async function apiState(folder) {
++    if (process.env.NEW_ARRIVALS_PICKER_API_PUBLISH !== 'on') return 'NOT_REQUESTED';
++    const res = await cfg.fetch(`${new URL(cfg.saveUrl).origin}/api/new-arrivals/api-publication?folder=${encodeURIComponent(folder)}`).catch(() => null);
++    const body = await res?.json().catch(() => null);
++    return typeof body?.state === 'string' ? body.state : 'UNKNOWN';
++  }
++
++  // Exception date/time for an episode: same products, order, cover, editorial and caption. A new date becomes a new
++  // episode (READY folder NEW-ARRIVALS-<date>); the source draft, its READY folder and backups are kept as they are.
++  async function moveDraft(id, body = {}) {
++    const date = String(body.date || ''), time = String(body.time || '');
++    if (!episodeIdOk(id) || !episodeIdOk(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw Object.assign(new Error('bad_date_or_time'), { status: 400 });
++    const src = await readJson(path.join(cfg.draftsDir, `${id}.json`));
++    if (!src?.items?.length) throw Object.assign(new Error('draft_not_found'), { status: 404 });
++    const slotIso = slotOf(date, time);
++    // The API approval needs the slot at least 5 minutes ahead; keep a margin for saving and the tag pre-check.
++    if (Date.parse(slotIso) < Date.now() + 15 * 60e3) throw Object.assign(new Error('slot_too_soon'), { status: 400 });
++    const from = `NEW-ARRIVALS-${id}`, to = `NEW-ARRIVALS-${date}`;
++    await assertEpisodeOpen(to);
++    const live = ['NOT_REQUESTED', 'SLOT_MISSED'];
++    if (date !== id) {
++      // An approved or scheduled source would still publish on its own date: moving it would post twice.
++      if (!live.includes(await apiState(from))) throw Object.assign(new Error('source_api_approved'), { status: 409 });
++      if (await fs.stat(path.join(cfg.outboxDir, `${from}.json`)).then(() => true, () => false)) throw Object.assign(new Error('source_scheduled'), { status: 409 });
++      if (!live.includes(await apiState(to))) throw Object.assign(new Error('target_api_approved'), { status: 409 });
+     }
++    const stamp = new Date().toISOString().replace(/[:.]/g, '');
++    const target = path.join(cfg.draftsDir, `${date}.json`);
++    const existing = date === id ? null : await readJson(target);
++    if (existing && body.replace !== true) throw Object.assign(new Error(`target_draft_exists:${existing.items?.length || 0}`), { status: 409 });
++    if (existing) {
++      const keep = path.join(cfg.draftsDir, '_replaced');
++      await fs.mkdir(keep, { recursive: true });
++      for (const f of [`${date}.json`, `${date}.tag-proposal.json`]) await fs.rename(path.join(cfg.draftsDir, f), path.join(keep, `${stamp}-${f}`)).catch((e) => { if (e.code !== 'ENOENT') throw e; });
++    }
++    // Caption follows the content: the source's saved caption, else the fixed template. A different caption already
++    // waiting for the target date is set aside (renamed, not deleted).
++    const capOf = async (folder) => {
++      for (const f of [path.join(cfg.saveRoot, folder, 'caption.txt'), path.join(cfg.schedulesDir, folder, 'caption.txt')]) {
++        const text = await fs.readFile(f, 'utf8').catch(() => null);
++        if (text?.trim()) return { file: f, text: text.trim() };
++      }
++      return null;
++    };
++    if (date !== id) {
++      const srcCap = await capOf(from), tgtFile = path.join(cfg.schedulesDir, to, 'caption.txt');
++      const tgtText = (await fs.readFile(tgtFile, 'utf8').catch(() => null))?.trim() || null;
++      if (tgtText && srcCap && tgtText !== srcCap.text) await fs.rename(tgtFile, `${tgtFile}.replaced-${stamp}`);
++      if (tgtText && !srcCap) await fs.rename(tgtFile, `${tgtFile}.replaced-${stamp}`);
++      if (srcCap && tgtText !== srcCap.text) { await fs.mkdir(path.dirname(tgtFile), { recursive: true }); await fs.writeFile(tgtFile, `${srcCap.text}\n`, { flag: 'wx' }); }
++    }
++    const draft = { ...src, id: date, slotIso, savedFolder: date === id ? src.savedFolder : null, savedAt: date === id ? src.savedAt : null,
++      ...(date === id ? {} : { movedFrom: { id, slotIso: src.slotIso, movedAt: new Date().toISOString() } }), updatedAt: new Date().toISOString() };
++    await writeJsonAtomic(target, draft);
++    return { ok: true, id: date, folder: to, slotIso, from: id, replaced: Boolean(existing) };
++  }
++
++  async function saveDraftToReady(id) {
++    if (!episodeIdOk(id)) throw Object.assign(new Error('bad draft id'), { status: 400 });
++    const folder = `NEW-ARRIVALS-${id}`;
++    await assertEpisodeOpen(folder);
+     const draft = await readJson(path.join(cfg.draftsDir, `${id}.json`));
+     if (!draft) throw Object.assign(new Error('draft_not_found'), { status: 404 });
+     if (!draft.items.length) throw Object.assign(new Error('empty_draft'), { status: 400 });
+@@ -906,7 +975,7 @@
+         .finally(() => { job.running = false; job.finishedAt = new Date().toISOString(); });
+       return { ok: true, started: true, crawl: job };
+     }));
+-    app.get('/api/new-arrivals/drafts/:id', wrap(async (req) => (await readJson(path.join(cfg.draftsDir, `${draftIdOk(req.params.id) ? req.params.id : 'x'}.json`))) || { id: req.params.id, items: [], defaultMode: 'fit-white', hoverMode: 'crop-center', cover: cover.naCover(), editorial: cover.normalizeEditorial() }));
++    app.get('/api/new-arrivals/drafts/:id', wrap(async (req) => (await readJson(path.join(cfg.draftsDir, `${episodeIdOk(req.params.id) ? req.params.id : 'x'}.json`))) || { id: req.params.id, items: [], defaultMode: 'fit-white', hoverMode: 'crop-center', cover: cover.naCover(), editorial: cover.normalizeEditorial() }));
+     app.put('/api/new-arrivals/drafts/:id', wrap((req) => putDraft(req.params.id, req.body)));
+     app.delete('/api/new-arrivals/drafts/:id', wrap(async (req) => {
+       if (!draftIdOk(req.params.id)) throw Object.assign(new Error('bad draft id'), { status: 400 });
+@@ -920,6 +989,7 @@
+       return { ok:true };
+     }));
+     app.post('/api/new-arrivals/drafts/:id/save', wrap((req) => saveDraftToReady(req.params.id)));
++    app.post('/api/new-arrivals/drafts/:id/move', wrap((req) => moveDraft(req.params.id, req.body)));
+     // STEP 1 product tag check of the current selection (Render, GET only on Cafe24/Meta/Instagram): per product
+     // READY / SOLD_OUT / CATALOG_MISSING / APPROVAL_REQUIRED / MAPPING_REQUIRED / CHECK_FAILED. Never stored.
+     app.post('/api/new-arrivals/tag-check', wrap(async (req) => {
+@@ -956,7 +1026,7 @@
+     }));
+   }
+ 
+-  return { mount, crawl, refreshIntel, updateStockState, buildCatalog, putDraft, saveDraftToReady, coverPreview, autoTagFor, scanHistory, backgroundTick, job, cfg };
++  return { mount, crawl, refreshIntel, updateStockState, buildCatalog, putDraft, saveDraftToReady, moveDraft, coverPreview, autoTagFor, scanHistory, backgroundTick, job, cfg };
+ }
+ 
+-module.exports = { availableStock, verifyLiveStock, createNewArrivals, crawlCutoff, coverageOf, MAX_PAGES, tagProposal, effectiveMode, parseListPage, upcomingSlots, draftIdOk, modeToSave, urlKey, SITE_IMAGE_RE };
++module.exports = { availableStock, verifyLiveStock, createNewArrivals, crawlCutoff, coverageOf, MAX_PAGES, tagProposal, effectiveMode, parseListPage, upcomingSlots, draftIdOk, episodeIdOk, modeToSave, urlKey, SITE_IMAGE_RE };
+--- a/public/new-arrivals.js
++++ b/public/new-arrivals.js
+@@ -87,6 +87,7 @@
+ const kst = (iso) => (iso ? new Date(Date.parse(iso) + 9 * 3600e3).toISOString().slice(0, 10) : null);
+ const kstTime = (iso) => (iso ? new Date(Date.parse(iso) + 9 * 3600e3).toISOString().slice(0, 16).replace('T', ' ') : null);
+ const md = (id) => `${Number(id.slice(4, 6))}/${Number(id.slice(6))}`;
++const slotTime = (iso) => (iso ? kstTime(iso).slice(11, 16) : '20:00');
+ const weekday = (id) => WEEKDAY[new Date(`${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6)}T12:00:00+09:00`).getUTCDay()];
+ function dday(iso) {
+   if (!iso) return null;
+@@ -608,12 +609,13 @@
+ function renderSlots() {
+   const ids = new Map();
+   for (const s of catalog.slots) ids.set(s.id, false);
+-  for (const d of catalog.drafts) if (!ids.has(d.id)) ids.set(d.id, true);
++  // Exception episodes (moved date) are listed with the slot stored in the draft; past = its slot has passed.
++  for (const d of catalog.drafts) if (!ids.has(d.id)) ids.set(d.id, !(Date.parse(d.slotIso) > Date.now()));
+   setHtml($('slots'), [...ids.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([id, past]) => {
+     const d = catalog.drafts.find((x) => x.id === id);
+     const n = id === draftId ? sel.length : d?.count || 0;
+-    return `<button type="button" class="slot ${id === draftId ? 'on' : ''} ${past ? 'past' : ''}" data-slot="${id}" aria-pressed="${id === draftId}" title="${past ? '지난 회차' : '20:00 게시 회차'}${d?.savedFolder ? ` · READY 저장됨 (${esc(d.savedFolder)})` : ''}">
+-      <b>${md(id)} ${weekday(id)}</b><span>${n}/${MAX - 1}${d?.savedFolder ? ' · READY' : ''}</span></button>`;
++    return `<button type="button" class="slot ${id === draftId ? 'on' : ''} ${past ? 'past' : ''}" data-slot="${id}" aria-pressed="${id === draftId}" title="${past ? '지난 회차' : `${slotTime(d?.slotIso)} 게시 회차`}${d?.savedFolder ? ` · READY 저장됨 (${esc(d.savedFolder)})` : ''}">
++      <b>${md(id)} ${weekday(id)}${d?.slotIso && slotTime(d.slotIso) !== '20:00' ? ` ${slotTime(d.slotIso)}` : ''}</b><span>${n}/${MAX - 1}${d?.savedFolder ? ' · READY' : ''}</span></button>`;
+   }).join(''));
+   $('slots').querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+ }
+@@ -640,6 +642,8 @@
+   sel = sel.map((s, i) => ({ ...s, ed: d.items[i].ed || null }));
+   pv = 0;
+   savedAt = d.updatedAt ? kstTime(d.updatedAt).slice(11) : null;
++  const slot = kstTime(d.slotIso || `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6)}T20:00:00+09:00`);
++  $('moveDate').value = slot.slice(0, 10); $('moveTime').value = slot.slice(11, 16);
+   stockFiltered = false;
+   setDirty(false);
+   renderAll();
+@@ -748,6 +752,42 @@
+     if (JSON.stringify(sel) === before) openReview(firstSlide());
+   } catch (error) { setStatus(`최신 재고 검수 실패: ${error.message}`, 'error'); }
+   finally { $('reviewBtn').disabled = !sel.length; }
++});
++
++// Exception date/time: the server copies this episode (products, order, cover, caption) to the chosen slot, then the
++// READY folder for that date is saved. The original episode and its READY folder stay. Approved or scheduled
++// episodes are refused by the server so nothing can post twice; a time change on the same date needs re-approval.
++$('moveForm').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  const date = $('moveDate').value.replace(/-/g, ''), time = $('moveTime').value.slice(0, 5);
++  if (!sel.length || !/^\d{8}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return setStatus('게시 날짜와 시간을 입력하세요.', 'error');
++  const from = draftId, confirm = $('moveBtn').dataset.confirm === `${date}T${time}`;
++  $('moveBtn').disabled = true;
++  try {
++    if (dirty || stockFiltered) await saveDraft();
++    let r;
++    try { r = await api(`/api/new-arrivals/drafts/${from}/move`, { method: 'POST', body: JSON.stringify({ date, time, replace: confirm }) }); }
++    catch (err) {
++      if (!/target_draft_exists/.test(err.message) || confirm) throw err;
++      $('moveBtn').dataset.confirm = `${date}T${time}`;
++      setTimeout(() => { delete $('moveBtn').dataset.confirm; $('moveBtn').textContent = '게시 일정 변경'; }, 8000);
++      $('moveBtn').textContent = '확인 후 다시 누르기';
++      return setStatus(`${md(date)} 회차에 다른 임시 저장 구성이 있습니다. 보관 폴더로 옮기고 이 구성으로 바꾸려면 8초 안에 다시 누르세요.`, 'error');
++    }
++    delete $('moveBtn').dataset.confirm; $('moveBtn').textContent = '게시 일정 변경';
++    await loadCatalog();
++    await loadDraft(r.id);
++    setStatus(`${md(from)} 회차 구성을 ${md(r.id)} ${time} 회차로 옮겼습니다. READY/${r.folder} 저장 중…`);
++    const s = await api(`/api/new-arrivals/drafts/${r.id}/save`, { method: 'POST' });
++    await loadCatalog();
++    setStatus(!s.ok ? `일정 변경 후 저장 검증 불일치: ${s.mismatches.join(', ')}`
++      : `READY/${s.folder} 저장 완료 (${md(r.id)} ${time}, ${s.slides}장). 원래 ${md(from)} 회차와 READY는 그대로 있습니다. 최종 검수에서 API 자동 게시를 승인하세요.`, s.ok ? '' : 'error');
++  } catch (err) {
++    const why = { source_api_approved: '원래 회차가 이미 API 게시 승인됨: 날짜를 옮기면 두 번 게시될 수 있습니다', source_scheduled: '원래 회차가 이미 예약됨',
++      target_api_approved: '바꿀 날짜 회차가 이미 승인됨', slot_too_soon: '게시 시각이 15분 이내 또는 지난 시각', bad_date_or_time: '날짜·시간 형식 오류' };
++    const key = Object.keys(why).find((k) => err.message.includes(k));
++    setStatus(`게시 일정 변경 실패: ${key ? why[key] : err.message}`, 'error');
++  } finally { $('moveBtn').disabled = false; }
+ });
+ 
+ // Switching episode keeps work: unsaved changes are saved into the current episode first.
+--- a/public/new-arrivals.html
++++ b/public/new-arrivals.html
+@@ -135,6 +135,11 @@
+           <button id="reviewDraft" type="button">임시 저장</button>
+           <button id="saveBtn" type="button" class="primary">READY 폴더 저장</button>
+         </div>
++        <form id="moveForm" class="tray-actions move-form" title="예외 회차: 같은 상품·순서·표지·캡션으로 게시 날짜와 시간을 바꿉니다">
++          <input id="moveDate" type="date" required aria-label="게시 날짜" />
++          <input id="moveTime" type="time" required step="60" aria-label="게시 시간" />
++          <button id="moveBtn" type="submit">게시 일정 변경</button>
++        </form>
+       </aside>
+     </div>
+     <div id="status" class="toast" role="status" hidden></div>
+--- a/public/new-arrivals.css
++++ b/public/new-arrivals.css
+@@ -117,6 +117,9 @@
+ .tray-actions { display: flex; gap: 6px; margin-top: auto; }
+ .tray-actions button { flex: 1; }
+ .tray-actions .ghost { flex: none; }
++.move-form { margin-top: 6px; }
++.move-form input { flex: 1; min-width: 0; }
++.move-form button { flex: none; }
+ 
+ /* final review */
+ .review { position: fixed; inset: 0; z-index: 30; display: grid; grid-template-columns: minmax(0, 1fr) 380px; background: rgba(5,5,5,.97); }
+--- a/new-arrivals.test.js
++++ b/new-arrivals.test.js
+@@ -500,4 +500,52 @@
+   assert.ok(!updated.products.some((p) => p.no === b.no));
+   assert.equal(updated.stockByProductNo[b.no], true);
+   assert.deepEqual(await fs.readFile(draftPath), before);
++});
++
++test('episode date/time change: same products and caption move to an exception date; locks and approvals prevent double posts', async () => {
++  const { na, rows, dir } = await setup();
++  const keys = rows.flatMap((r) => r.images.map((i) => `${r.no}:${i.kind}`)).slice(0, 5);
++  const src = await na.putDraft('20991209', { items: keys.map((key) => ({ key })), cover: { season: '26AW' } });
++  const drafts = path.join(dir, 'drafts'), schedules = process.env.NEW_ARRIVALS_SCHEDULES_DIR, outbox = process.env.NEW_ARRIVALS_OUTBOX_DIR;
++  // Caption-only schedules folder (approved caption) is not a schedule and does not lock the date.
++  await fs.mkdir(path.join(schedules, 'NEW-ARRIVALS-20991210'), { recursive: true });
++  await fs.writeFile(path.join(schedules, 'NEW-ARRIVALS-20991210', 'caption.txt'), 'OLD CAPTION\n');
++  await fs.mkdir(path.join(schedules, 'NEW-ARRIVALS-20991209'), { recursive: true });
++  await fs.writeFile(path.join(schedules, 'NEW-ARRIVALS-20991209', 'caption.txt'), 'NEW ARRIVALS | 26AW\n');
++  const before = await fs.readFile(path.join(drafts, '20991209.json'), 'utf8');
++  const moved = await na.moveDraft('20991209', { date: '20991210', time: '20:00' });
++  assert.deepEqual([moved.id, moved.folder, moved.slotIso], ['20991210', 'NEW-ARRIVALS-20991210', '2099-12-10T20:00:00+09:00']);
++  const d = JSON.parse(await fs.readFile(path.join(drafts, '20991210.json'), 'utf8'));
++  assert.deepEqual(d.items, src.items);
++  assert.deepEqual([d.cover, d.editorial, d.defaultMode], [src.cover, src.editorial, src.defaultMode]);
++  assert.equal(d.movedFrom.id, '20991209');
++  assert.equal(await fs.readFile(path.join(drafts, '20991209.json'), 'utf8'), before, 'source draft kept');
++  assert.equal(await fs.readFile(path.join(schedules, 'NEW-ARRIVALS-20991210', 'caption.txt'), 'utf8'), 'NEW ARRIVALS | 26AW\n');
++  assert.ok((await fs.readdir(path.join(schedules, 'NEW-ARRIVALS-20991210'))).some((f) => f.startsWith('caption.txt.replaced-')), 'different caption set aside');
++  // Exception draft keeps its slot through later edits (Thursday id is accepted only because the draft exists).
++  const edited = await na.putDraft('20991210', { items: keys.slice(0, 4).map((key) => ({ key })), cover: { season: '26AW' } });
++  assert.equal(edited.slotIso, '2099-12-10T20:00:00+09:00');
++  await assert.rejects(na.putDraft('20991211', { items: [] }), /Wed\/Sun/);
++  // Target already has a draft: explicit replace, old draft kept in _replaced.
++  await assert.rejects(na.moveDraft('20991209', { date: '20991210', time: '21:30' }), /target_draft_exists:4/);
++  const again = await na.moveDraft('20991209', { date: '20991210', time: '21:30', replace: true });
++  assert.equal(again.slotIso, '2099-12-10T21:30:00+09:00');
++  assert.equal((await fs.readdir(path.join(drafts, '_replaced'))).filter((f) => f.endsWith('20991210.json')).length, 1);
++  // Same date, new time: slot changes in place, READY link kept (re-save and re-approval follow).
++  const same = await na.moveDraft('20991210', { date: '20991210', time: '19:00' });
++  assert.equal(same.slotIso, '2099-12-10T19:00:00+09:00');
++  // Chrome schedule / outbox on the target date locks it.
++  await fs.writeFile(path.join(outbox, 'NEW-ARRIVALS-20991213.json'), JSON.stringify({ folderName: 'NEW-ARRIVALS-20991213' }));
++  await assert.rejects(na.moveDraft('20991209', { date: '20991213', time: '20:00' }), /episode_locked/);
++  await assert.rejects(na.moveDraft('20991209', { date: '20991216', time: '25:00' }), /bad_date_or_time/);
++  await assert.rejects(na.moveDraft('20991209', { date: '20000101', time: '20:00' }), /slot_too_soon/);
++  // API-approved source: moving would post twice (fail closed on an unknown state too).
++  process.env.NEW_ARRIVALS_PICKER_API_PUBLISH = 'on';
++  try {
++    for (const [state, ok] of [['QUEUED', false], ['UNKNOWN_SHAPE', false], ['NOT_REQUESTED', true]]) {
++      na.cfg.fetch = async (url) => ({ ok: true, status: 200, json: async () => (String(url).includes('NEW-ARRIVALS-20991209') ? (state === 'UNKNOWN_SHAPE' ? {} : { state }) : { state: 'NOT_REQUESTED' }) });
++      const run = na.moveDraft('20991209', { date: '20991217', time: '20:00', replace: true });
++      if (ok) assert.equal((await run).id, '20991217'); else await assert.rejects(run, /source_api_approved/);
++    }
++  } finally { delete process.env.NEW_ARRIVALS_PICKER_API_PUBLISH; }
+ });

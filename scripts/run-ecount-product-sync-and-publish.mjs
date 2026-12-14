@@ -230,7 +230,7 @@ export async function runEcountSyncAndPublish({ workDir, sync, upload, productio
     }
 
     result.stage = "onboarding";
-    log(dryRun || autoApprove ? "[4/5] Production pending refresh (NEW만 자동 승인)…" : "[4/5] Production pending refresh (신규 브랜드 감지만, 자동 승인 없음)…");
+    log(dryRun || autoApprove === true ? "[4/5] Production pending refresh (NEW만 자동 승인)…" : autoApprove ? "[4/5] Production pending refresh (검증된 ECOUNT 별칭 브랜드만 자동 승인)…" : "[4/5] Production pending refresh (신규 브랜드 감지만, 자동 승인 없음)…");
     try {
       // autoApprove false still records new brands in the pending queue; it only skips the unattended approval.
       const refresh = await production("POST", `/api/pending-brands/refresh${dryRun ? "?dryRun=1" : ""}`, dryRun ? {} : { autoApprove });

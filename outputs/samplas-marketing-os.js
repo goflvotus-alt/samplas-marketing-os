@@ -13,6 +13,8 @@ const navItems = [
   // STEP65-5: Navigation Integration. hidden 진입(URL 직접 입력)만 있던 STEP65-3/65-4를
   // 대체해 Sidebar에 정식 노출한다 — 직원이 클릭만으로 진입 가능해야 한다는 지시대로.
   { view: "PromotionSummary", label: "Promotion Intelligence", hash: "promotion-summary", group: "management", hidden: false },
+  // PROMOTION ANALYTICS STEP 5-C: campaign dashboard (read-only /api/promotion-analytics/*).
+  { view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-analytics", group: "management", hidden: false },
   { view: "Sales", label: "Commerce", hash: "commerce", group: "management", hidden: false },
   { view: "Content", label: "Content", hash: "content", group: "management", hidden: false },
   { view: "ProductRegistry", label: "Product Registry", hash: "product-registry", group: "management", hidden: false },
@@ -730,6 +732,7 @@ const viewHashMap = {
   BrandDashboard: "brand-dashboard",
   EntityOverview: "brands",
   PromotionSummary: "promotion-summary",
+  PromotionAnalytics: "promotion-analytics",
   ApgujeongIntelligence: "store-apgujeong-intelligence",
   VailIntelligence: "store-vail-intelligence"
 };
@@ -794,6 +797,7 @@ function setActiveView(view, options = {}) {
   if (targetView === "InventoryIntelligence" && shouldLoadRoute) renderInventoryIntelligenceView();
   if (targetView === "Calendar" && shouldLoadRoute) renderCalendarView();
   if (targetView === "PromotionSummary" && shouldLoadRoute) renderPromotionSummaryView();
+  if (targetView === "PromotionAnalytics" && shouldLoadRoute) renderPromotionAnalyticsView();
   // Store Intelligence는 동일한 read-only endpoint에서 매장 코드만 바꿔 조회한다.
   if (targetView === "ApgujeongIntelligence" && shouldLoadRoute) renderApgujeongIntelligenceView();
   if (targetView === "VailIntelligence" && shouldLoadRoute) renderVailIntelligenceView();
@@ -1052,6 +1056,458 @@ function renderKpis(data) {
   target.innerHTML = items.map(([label, value, delta]) => (
     `<article class="kpi"><span>${label}</span><strong>${value}</strong><p class="delta">${delta}</p></article>`
   )).join("");
+}
+
+// ---- PROMOTION ANALYTICS (STEP 5-C) -------------------------------------------------------------------------
+// Read-only dashboard over GET /api/promotion-analytics/*. Campaigns come from the API (no ID, coupon number or
+// customer count is hard-coded). Campaign selection reads only the stored detail and history; the live observation
+// (Cafe24 GET on the server) runs only on REFRESH PERFORMANCE, one at a time, and its result is kept in this page's
+// memory only (never localStorage). Every value is escaped; null is never shown as 0.
+const PA_API = "/api/promotion-analytics/campaigns";
+const PA_TIMEOUT_MS = 15000;
+// The server may take about 110 s (90 s limit plus one in-flight call); the observation waits a little longer.
+const PA_OBSERVATION_TIMEOUT_MS = 125000;
+const PA_STATUS_LABELS = {
+  COMPLETE: "검증된 결과", STORED: "검증된 결과", PARTIAL: "일부 조회", UNVERIFIED: "확인 필요", INCONSISTENT: "불일치",
+  UNAVAILABLE: "조회 불가", NOT_COLLECTED: "미수집", NOT_APPLICABLE: "산출 대상 없음",
+  SAME: "쿠폰·CRM 원장 일치", DIFFERENT: "쿠폰·CRM 원장 불일치", UNKNOWN: "쿠폰·CRM 원장 비교 불가"
+};
+const PA_STATUS_TONE = {
+  COMPLETE: "good", STORED: "good", SAME: "good", PARTIAL: "warn", UNVERIFIED: "warn", UNKNOWN: "warn",
+  INCONSISTENT: "bad", DIFFERENT: "bad", UNAVAILABLE: "bad", NOT_COLLECTED: "muted", NOT_APPLICABLE: "muted"
+};
+const PA_ERROR_LABELS = {
+  UNAUTHORIZED: "운영자 인증이 필요합니다. 다시 로그인한 뒤 시도하세요.",
+  STORE_UNAVAILABLE: "분석 원장을 찾을 수 없습니다.",
+  STORE_SCHEMA_MISMATCH: "분석 원장 구조가 현재 코드와 맞지 않습니다.",
+  CAMPAIGN_NOT_FOUND: "캠페인을 찾을 수 없습니다.",
+  OBSERVATION_BUSY: "다른 캠페인의 성과를 조회하는 중입니다. 잠시 후 다시 시도하세요.",
+  CAMPAIGN_TOO_LARGE: "대상 고객이 많아 이 화면에서는 조회할 수 없습니다(STEP 6 예정).",
+  AUDIENCE_NOT_IMPORTED: "대상 고객이 아직 등록되지 않았습니다.",
+  BASELINE_NOT_STORED: "BASELINE이 저장되지 않아 성과를 조회할 수 없습니다.",
+  CAMPAIGN_END_NOT_SET: "캠페인 종료 시각이 없어 성과를 조회할 수 없습니다.",
+  CAMPAIGN_NOT_STARTED: "캠페인 시작 전입니다.",
+  FOLLOW_UP_WINDOW_ENDED: "후속 관측 기간이 끝났습니다.",
+  INTERNAL_ERROR: "서버 내부 오류가 발생했습니다.",
+  TIMEOUT: "응답 시간이 초과되었습니다.",
+  NETWORK: "서버에 연결하지 못했습니다.",
+  BAD_RESPONSE: "응답을 읽지 못했습니다."
+};
+
+const paState = {
+  campaigns: null, campaignsLoading: false, campaignsError: null, selectedId: null, tab: "Overview",
+  detail: new Map(), history: new Map(), loadErrors: new Map(), loadSeq: 0,
+  observations: new Map(), observationErrors: new Map(), observing: null, bound: false
+};
+
+async function paRequest(path, timeoutMs = PA_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchWithOperatorSession(path, { cache: "no-store", signal: controller.signal });
+    let body = null;
+    try { body = await response.json(); } catch { return { ok: false, error: "BAD_RESPONSE", status: response.status }; }
+    if (!response.ok || body?.ok !== true) return { ok: false, error: typeof body?.error === "string" ? body.error : `HTTP_${response.status}`, status: response.status };
+    return { ok: true, data: body.data ?? null, meta: body.meta ?? null };
+  } catch (error) {
+    return { ok: false, error: error?.name === "AbortError" || error?.name === "TimeoutError" ? "TIMEOUT" : "NETWORK" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Server reasons are English codes; the known ones are shown in Korean, any other one as the original text.
+const PA_REASON_LABELS = {
+  "BASELINE not stored": "BASELINE이 저장되지 않았습니다.",
+  "BASELINE member statuses not stored": "BASELINE 회원 분류가 저장되지 않았습니다.",
+  "some customers have an UNVERIFIED initial BASELINE classification": "초기 분류가 UNVERIFIED인 고객이 있습니다.",
+  "BASELINE snapshot and stored member statuses differ": "BASELINE 집계와 회원별 초기 분류가 다릅니다.",
+  "BASELINE uniqueCustomerCount differs from the initial classifications": "BASELINE 고객 수와 초기 분류 합계가 다릅니다.",
+  "initial classifications do not match the campaign customers": "실제 대상 고객과 초기 분류가 일치하지 않습니다.",
+  "initial BASELINE snapshot is PARTIAL": "최초 BASELINE이 일부 조회 상태(PARTIAL)입니다.",
+  "initial BASELINE snapshot is UNVERIFIED": "최초 BASELINE이 확인 필요 상태(UNVERIFIED)입니다.",
+  "initial BASELINE snapshot is INCONSISTENT": "최초 BASELINE이 불일치 상태(INCONSISTENT)입니다.",
+  "initial BASELINE snapshot read is PARTIAL": "최초 BASELINE 조회가 일부만 완료되었습니다.",
+  "audience not imported": "대상 고객이 등록되지 않았습니다.",
+  "coupon terms not stored for a campaign coupon": "쿠폰 조건이 저장되지 않았습니다.",
+  "observation read budget reached: figures are not final": "조회 호출 한도에 도달했습니다. 확정값이 아닙니다.",
+  "observation time limit exceeded: figures are not final": "조회 시간 제한을 넘었습니다. 확정값이 아닙니다.",
+  "coupon ledger differed between the coupon and CRM reads": "쿠폰과 CRM이 읽은 쿠폰 원장이 서로 다릅니다.",
+  "coupon ledger reads of the coupon and CRM engines could not be compared": "쿠폰과 CRM의 쿠폰 원장을 비교하지 못했습니다.",
+  "coupon issue ledger not read": "쿠폰 발급 원장을 읽지 못했습니다."
+};
+function paReasonText(reason) {
+  return PA_REASON_LABELS[reason] || `원문 사유: ${reason}`;
+}
+
+function paErrorText(code) {
+  return PA_ERROR_LABELS[code] || `요청이 실패했습니다 (${code}).`;
+}
+
+// ---- Formatting: null stays visibly empty, never 0 ----
+const paNumberFormat = new Intl.NumberFormat("ko-KR");
+function paCount(value, unit = "") { return Number.isFinite(value) ? `${paNumberFormat.format(value)}${unit}` : null; }
+function paRate(value) { return Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : null; }
+function paWon(value) { return Number.isFinite(value) ? `${paNumberFormat.format(Math.round(value))}원` : null; }
+function paDays(value) { return Number.isFinite(value) ? `${value.toFixed(1)}일` : null; }
+function paKst(iso) {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return null;
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(t).map((p) => [p.type, p.value]));
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} KST`;
+}
+// text: formatted value or null. missing: label shown for null (미수집 / 미확정 / 산출 대상 없음).
+function paShow(text, missing = "미확정") {
+  return text === null || text === undefined ? `<span class="pa-null">${esc(missing)}</span>` : esc(text);
+}
+function paBadge(state) {
+  const key = String(state ?? "NOT_COLLECTED");
+  return `<span class="pa-status pa-tone-${PA_STATUS_TONE[key] || "muted"}">${esc(key)}<small>${esc(PA_STATUS_LABELS[key] || "")}</small></span>`;
+}
+function paKpi(label, valueHtml, note = "") {
+  return `<article class="kpi pa-kpi"><span>${esc(label)}</span><strong>${valueHtml}</strong>${note ? `<small class="pa-note">${esc(note)}</small>` : ""}</article>`;
+}
+function paFlag(text) { return `<em class="pa-flag">${esc(text)}</em>`; }
+function paNotice(tone, title, lines = []) {
+  return `<div class="pa-notice pa-tone-${esc(tone)}"><strong>${esc(title)}</strong>${lines.map((line) => `<p>${esc(line)}</p>`).join("")}</div>`;
+}
+function paTable(headers, rows) {
+  return `<div class="table-wrap pa-table-wrap"><table><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((cells) => `<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+
+// Overall verdict of one observation: meta.completeness, the call/time budget and the ledger agreement together.
+// combinedConfirmed: coupon x CRM figures (attribution) may be shown as final only with the same verified ledger.
+function paObservationVerdict(obs) {
+  if (!obs) return { state: "NOT_COLLECTED", confirmed: false, combinedConfirmed: false, reasons: [] };
+  const meta = obs.meta || {};
+  const load = obs.data?.load || {};
+  const reasons = [];
+  let state = meta.completeness || "UNAVAILABLE";
+  const raise = (to) => { const order = ["COMPLETE", "UNVERIFIED", "PARTIAL", "INCONSISTENT", "UNAVAILABLE"]; if (order.indexOf(to) > order.indexOf(state)) state = to; };
+  if (load.timeExceeded) { reasons.push("조회 시간 제한(90초)을 넘었습니다. 확정값이 아닙니다."); raise("PARTIAL"); }
+  if (load.budgetReached && !load.timeExceeded) { reasons.push("조회 호출 한도에 도달했습니다. 확정값이 아닙니다."); raise("PARTIAL"); }
+  if (meta.ledgerAgreement === "DIFFERENT") { reasons.push("쿠폰과 CRM이 각각 읽은 쿠폰 원장이 서로 다릅니다. 쿠폰·CRM 결합 성과는 확정값이 아닙니다."); raise("INCONSISTENT"); }
+  else if (meta.ledgerAgreement !== "SAME") { reasons.push("쿠폰과 CRM의 쿠폰 원장을 비교하지 못했습니다. 쿠폰·CRM 결합 성과는 확정값이 아닙니다."); raise("UNVERIFIED"); }
+  return { state, confirmed: state === "COMPLETE", combinedConfirmed: state === "COMPLETE" && meta.ledgerAgreement === "SAME", reasons };
+}
+
+function paProgress(campaign, now = Date.now()) {
+  const start = Date.parse(campaign?.campaignStartAt), end = Date.parse(campaign?.campaignEndAt);
+  if (!Number.isFinite(start)) return "관측 기간 미확인";
+  if (now < start) return "관측 시작 전";
+  const day = Math.floor((now - start) / 86400000);
+  if (Number.isFinite(end) && now > end) return `캠페인 종료 · 후속 관측 D+${day}`;
+  return `관측 진행 중 · D+${day}`;
+}
+
+function paContext() {
+  const id = paState.selectedId;
+  const campaign = paState.campaigns?.find((c) => c.campaignId === id) || null;
+  return {
+    id, campaign,
+    detail: id ? paState.detail.get(id) || null : null,
+    history: id ? paState.history.get(id) || null : null,
+    loadError: id ? paState.loadErrors.get(id) || null : null,
+    obs: id ? paState.observations.get(id) || null : null,
+    obsError: id ? paState.observationErrors.get(id) || null : null,
+    observing: paState.observing
+  };
+}
+
+// ---- Panels (pure: context in, HTML out) ----
+function paHeaderHtml(ctx, now = Date.now()) {
+  const c = ctx.campaign;
+  if (!c) return "";
+  const verdict = paObservationVerdict(ctx.obs);
+  const observedAt = ctx.obs ? paKst(ctx.obs.meta?.collectedAt) : null;
+  const items = [
+    ["Type", esc(c.campaignType || "-")],
+    ["Registration", `${esc(c.campaignStatus || "-")} <small class="pa-note">등록 상태</small>`],
+    ["Period", `${paShow(paKst(c.campaignStartAt), "미확인")} ~ ${paShow(paKst(c.campaignEndAt), "종료 미정")}`],
+    ["Observation", `${esc(paProgress(c, now))} <small class="pa-note">실제 관측 기간</small>`],
+    ["Last observed", `${paShow(observedAt, "미수집")}${ctx.obs && ctx.obsError ? ` ${paFlag("과거 관측")}` : ""}`],
+    ["Data", paBadge(verdict.state)]
+  ];
+  return items.map(([label, value]) => `<div class="pa-meta-item"><span>${esc(label)}</span><strong>${value}</strong></div>`).join("");
+}
+
+function paBannerHtml(ctx) {
+  if (paState.campaignsError) return { tone: "error", html: `<span class="status-dot"></span><strong>캠페인 목록을 불러오지 못했습니다.</strong><span class="note">${esc(paErrorText(paState.campaignsError))}</span>` };
+  if (paState.campaignsLoading) return { tone: "loading", html: `<span class="status-dot"></span><strong>캠페인 목록을 불러오는 중입니다.</strong>` };
+  if (paState.campaigns && !paState.campaigns.length) return { tone: "warn", html: `<span class="status-dot"></span><strong>등록된 캠페인이 없습니다.</strong>` };
+  if (ctx.loadError) return { tone: "error", html: `<span class="status-dot"></span><strong>캠페인 정보를 불러오지 못했습니다.</strong><span class="note">${esc(paErrorText(ctx.loadError))}</span>` };
+  if (ctx.observing === ctx.id && ctx.id) return { tone: "loading", html: `<span class="status-dot"></span><strong>현재 성과를 조회하는 중입니다.</strong><span class="note">Cafe24 원장을 읽고 있습니다. 최대 2분 정도 걸릴 수 있습니다.</span>` };
+  if (ctx.obsError) {
+    const prior = ctx.obs ? ` 아래 값은 ${paKst(ctx.obs.meta?.collectedAt) || "이전"}에 관측한 과거 값입니다.` : "";
+    return { tone: "error", html: `<span class="status-dot"></span><strong>현재 성과 조회에 실패했습니다.</strong><span class="note">${esc(paErrorText(ctx.obsError.error) + prior)}</span>` };
+  }
+  if (ctx.id && !ctx.obs) return { tone: "warn", html: `<span class="status-dot"></span><strong>현재 성과는 아직 조회하지 않았습니다.</strong><span class="note">REFRESH PERFORMANCE를 누르면 Cafe24에서 현재 성과를 읽습니다. 저장된 BASELINE과 기록은 바로 확인할 수 있습니다.</span>` };
+  return null;
+}
+
+function paLimitsHtml(ctx) {
+  if (!ctx.obs) return "";
+  const meta = ctx.obs.meta || {};
+  const verdict = paObservationVerdict(ctx.obs);
+  const lines = [...verdict.reasons];
+  if (meta.collectionMode === "INDEPENDENT_LEDGER_READS_SAME_ASOF") lines.push("쿠폰 성과와 CRM 성과는 같은 기준 시각(asOf)에 각각 따로 읽은 쿠폰 원장으로 계산됩니다.");
+  const covered = /^(coupon ledger (differed|reads of)|observation (read budget|time limit))/;
+  if (Array.isArray(meta.unverified)) lines.push(...meta.unverified.filter((r) => !covered.test(r)).map(paReasonText));
+  const load = ctx.obs.data?.load || {};
+  const loadText = `조회 ${paCount(load.upstreamCalls) ?? "-"}회 / 한도 ${paCount(load.maxUpstreamCalls) ?? "-"}회 · 소요 ${Number.isFinite(load.elapsedMs) ? (load.elapsedMs / 1000).toFixed(1) : "-"}초 / 한도 ${Number.isFinite(load.maxDurationMs) ? load.maxDurationMs / 1000 : "-"}초`;
+  return `<div class="pa-status-row">${paBadge(verdict.state)}${paBadge(meta.ledgerAgreement || "UNKNOWN")}<span class="pa-status-label">BASELINE</span>${paBadge(meta.baselineStatus || "UNAVAILABLE")}<span class="pa-note">${esc(loadText)}</span></div>`
+    + (lines.length ? paNotice(verdict.confirmed ? "good" : "warn", verdict.confirmed ? "조회 상태" : "제한사항", lines) : "");
+}
+
+function paOverviewHtml(ctx) {
+  if (!ctx.campaign) return "";
+  const audience = ctx.detail?.data?.audienceSummary || ctx.campaign.audienceSummary || {};
+  const obs = ctx.obs;
+  const crm = obs?.data?.crm?.performance || null;
+  const coupons = obs?.data?.coupons || [];
+  const missing = obs ? "미확정" : "미수집";
+  const single = coupons.length === 1 ? coupons[0].performance : null;
+  const usage = !obs ? paShow(null, "미수집")
+    : coupons.length > 1 ? `<span class="pa-null">쿠폰별 확인</span>` : paShow(paRate(single?.couponUsageRate), missing);
+  const purchasers = crm ? (crm.purchasingCustomerCount ?? null) : null;
+  const paid = crm ? crm.campaignAudiencePaidAmount : null;
+  const repeatNa = crm && crm.repeatPurchaseRate === null && crm.firstCampaignPurchaseCustomerCount === 0;
+  const kpis = [
+    paKpi("Target customers", paShow(paCount(crm ? crm.eligibleCustomerCount : audience.uniqueCustomerCount, "명"), audience.audienceStatus === "NOT_IMPORTED" ? "미등록" : "미확정"),
+      crm ? "현재 조회 기준 실제 대상 고객(테스트 발급 제외)" : "저장된 대상 고객(테스트 발급 제외)"),
+    paKpi("Coupon usage rate", usage, coupons.length > 1 ? "여러 쿠폰은 합산하지 않습니다. Coupon 탭에서 쿠폰별로 확인하세요." : "고객 발급 건 기준"),
+    paKpi("Purchase conversion", paShow(paRate(crm?.purchaseConversionRate), missing), "쿠폰 사용 여부와 관계없는 구매 전환"),
+    paKpi("Purchasing customers", paShow(paCount(purchasers, "명"), missing),
+      crm && purchasers === null && Number.isFinite(crm.confirmedPurchasingCustomerCount) ? `확인된 구매 고객 ${crm.confirmedPurchasingCustomerCount}명(부분)` : ""),
+    paKpi("Audience paid amount", paShow(paWon(paid), missing),
+      crm && paid === null && Number.isFinite(crm.paidAmountConfirmedSubtotal) ? `확인된 부분합 ${paWon(crm.paidAmountConfirmedSubtotal)} (확정 아님)` : "캠페인 대상 고객의 전체 결제금액(쿠폰 귀속 매출과 다름)"),
+    paKpi("Repeat purchase rate", paShow(paRate(crm?.repeatPurchaseRate), repeatNa ? "산출 대상 없음" : missing), "최초 캠페인 구매 고객 기준")
+  ];
+  const couponUsers = !obs ? null : coupons.length === 1 ? single?.uniqueCouponUsers ?? null : undefined;
+  const counts = [
+    paKpi("Target", paShow(paCount(crm ? crm.eligibleCustomerCount : audience.uniqueCustomerCount, "명"), missing)),
+    paKpi("Coupon users", couponUsers === undefined ? `<span class="pa-null">쿠폰별 확인</span>` : paShow(paCount(couponUsers, "명"), missing)),
+    paKpi("Purchasers", paShow(paCount(purchasers, "명"), missing)),
+    paKpi("Repeat purchasers", paShow(paCount(crm?.repeatPurchasingCustomerCount ?? null, "명"), repeatNa ? "산출 대상 없음" : missing))
+  ];
+  return paLimitsHtml(ctx)
+    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Key Metrics</p><h3>Overview</h3></div></div><div class="kpi-grid pa-kpi-grid">${kpis.join("")}</div></div>`
+    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Customers</p><h3>Customer Counts</h3></div></div><div class="kpi-grid pa-kpi-grid pa-count-grid">${counts.join("")}</div>`
+    + `<p class="pa-note">쿠폰 사용과 구매는 순차 퍼널이 아닙니다. 쿠폰을 쓰지 않고 구매한 고객도 구매 고객에 포함됩니다.</p></div>`;
+}
+
+function paCouponHtml(ctx) {
+  if (!ctx.campaign) return "";
+  const stored = ctx.detail?.data?.coupons || [];
+  const audience = ctx.detail?.data?.audienceSummary || {};
+  const live = new Map((ctx.obs?.data?.coupons || []).map((k) => [String(k.couponNo), k]));
+  const missing = ctx.obs ? "미확정" : "미수집";
+  const cards = stored.map((k) => {
+    const t = k.terms || {};
+    const benefit = t.benefit || {};
+    // The stored max-discount value is shown as stored; what 0 means in Cafe24 is not interpreted here.
+    const benefitText = benefit.percent ? `${benefit.percent}% 할인${benefit.maxDiscount != null ? ` · 최대 할인 설정값 ${benefit.maxDiscount}` : ""}` : benefit.amount ? `${benefit.amount}원 할인` : null;
+    const r = live.get(String(k.couponNo));
+    const p = r?.performance || null;
+    const rows = [
+      ["고객 발급 건수", paShow(paCount(p?.issuedCouponCount, "건"), missing)],
+      ["고유 고객 수", paShow(paCount(p?.uniqueCustomerCount, "명"), missing)],
+      ["사용 / 미사용 / 미확인", `${paShow(paCount(p?.usedCouponCount, "건"), missing)} / ${paShow(paCount(p?.unusedCouponCount, "건"), missing)} / ${paShow(paCount(p?.unknownUsageCount, "건"), missing)}`],
+      ["쿠폰 사용률", paShow(paRate(p?.couponUsageRate), p && p.issuedCouponCount === 0 ? "산출 대상 없음" : missing)],
+      ["사용 주문 수", paShow(paCount(p?.validCouponOrderCount, "건"), missing)],
+      ["쿠폰 주문 결제금액", paShow(paWon(p?.couponOrderPaidAmount), missing)],
+      ["실제 할인비용", `${paShow(paWon(p?.actualCouponDiscountAmount), missing)}${p ? ` ${String(p.financialMethod || "").startsWith("UNVERIFIED") ? paFlag("할인비용 검증 전") : ""} <small class="pa-note">검증 방식 ${esc(p.financialMethod || "-")}</small>` : ""}`]
+    ];
+    return `<article class="pa-card"><div class="pa-card-head"><h4>${esc(t.name || "쿠폰명 미저장")}</h4>${paBadge(r ? r.completeness : "NOT_COLLECTED")}</div>`
+      + `<p class="pa-note">쿠폰 번호 ${esc(k.couponNo)} · ${paShow(benefitText, "조건 미저장")}${t.period?.end ? ` · 사용 기한 ${esc(t.period.end)}` : ""}</p>`
+      + paTable(["항목", "값"], rows.map(([a, b]) => [esc(a), b]))
+      + (r?.unverified?.length ? paNotice("warn", "확인 필요", r.unverified.map(paReasonText)) : "")
+      + `</article>`;
+  });
+  return paLimitsHtml(ctx)
+    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Coupons</p><h3>Coupon Performance</h3></div></div>`
+    + (cards.length ? `<div class="pa-card-grid">${cards.join("")}</div>` : paNotice("warn", "등록된 쿠폰이 없습니다."))
+    + `<p class="pa-note">테스트 발급 ${paShow(paCount(audience.testIssueCount, "건"), "미확인")} · 제외 발급 ${paShow(paCount(audience.excludedIssueCount, "건"), "미확인")}는 성과에서 제외됩니다. 쿠폰별 고객 수와 사용률은 서로 더하지 않습니다.</p>`
+    + `<p class="pa-note">공헌이익과 증분 매출은 확정 지표가 아닙니다(비교 집단이 없어 causalLift를 산출하지 않음).</p></div>`;
+}
+
+function paCrmHtml(ctx) {
+  if (!ctx.campaign) return "";
+  const baseline = ctx.detail?.data?.baseline || null;
+  const verdict = paObservationVerdict(ctx.obs);
+  const crm = ctx.obs?.data?.crm || null;
+  const p = crm?.performance || null;
+  const missing = ctx.obs ? "미확정" : "미수집";
+  const counts = baseline?.initialMemberStatus || null;
+  const period = baseline?.payload?.period;
+  const baselineOk = baseline?.status === "STORED";
+  const baselineBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Initial Baseline</p><h3>BASELINE</h3></div>${paBadge(baseline?.status || "UNAVAILABLE")}</div>`
+    + paTable(["Revision", "기준 기간(KST)", "BUYER", "NON_BUYER", "UNVERIFIED"], [[
+      paShow(paCount(baseline?.revision), "미저장"), paShow(period ? `${period.since} ~ ${period.until}` : null, "미저장"),
+      paShow(paCount(counts?.BUYER, "명"), "미저장"), paShow(paCount(counts?.NON_BUYER, "명"), "미저장"), paShow(paCount(counts?.UNVERIFIED, "명"), "미저장")]])
+    + `<p class="pa-note">BUYER / NON_BUYER는 쿠폰 발급 전 기준 기간의 온라인 구매 여부입니다. 생애 최초 구매나 휴면 고객을 뜻하지 않습니다.</p>`
+    + (!baselineOk ? paNotice("warn", "BASELINE이 검증 완료 상태가 아닙니다.", ["기존 구매 여부별 그룹 분석은 확정값이 아닙니다.", ...(baseline?.unverified || []).map(paReasonText)]) : "")
+    + `</div>`;
+  const group = (key) => p?.byBaseline?.[key] || null;
+  const groupRows = ["BUYER", "NON_BUYER", "UNVERIFIED"].map((key) => {
+    const g = group(key);
+    return [esc(key), paShow(paCount(g?.customers, "명"), missing), paShow(paCount(g?.purchasingCustomers, "명"), missing),
+      paShow(paRate(g?.conversionRate), g && g.customers === 0 ? "산출 대상 없음" : missing),
+      `${paShow(paWon(g?.paidAmount), missing)}${g && g.paidAmount === null && Number.isFinite(g.paidAmountConfirmedSubtotal) ? ` <small class="pa-note">확인된 부분합 ${esc(paWon(g.paidAmountConfirmedSubtotal))}</small>` : ""}`];
+  });
+  const groupBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">By Baseline Group</p><h3>Conversion by Prior Purchase</h3></div>${baselineOk ? "" : paFlag("BASELINE 미확정")}</div>`
+    + paTable(["기존 구매 여부", "대상 고객", "구매 고객", "구매 전환율", "결제금액"], groupRows)
+    + (ctx.obs && !baselineOk ? `<p class="pa-note">현재 구매 성과가 검증되어도 BASELINE 상태는 확정으로 바뀌지 않습니다.</p>` : "") + `</div>`;
+  const combined = (text) => (ctx.obs && !verdict.combinedConfirmed && text !== null ? `${esc(text)} ${paFlag("미확정")}` : paShow(text, missing));
+  const typeRows = [["COUPON_ONLY", "couponOnlyCustomerCount", "캠페인 쿠폰으로만 구매"], ["NON_COUPON_ONLY", "nonCouponOnlyCustomerCount", "캠페인 쿠폰 없이만 구매"],
+    ["MIXED", "mixedCustomerCount", "두 경우 모두 구매"], ["NO_PURCHASE", "noPurchaseCustomerCount", "구매 없음"], ["UNVERIFIED", "attributionUnverifiedCustomerCount", "확인 필요"]]
+    .map(([key, field, note]) => [esc(key), combined(paCount(p?.[field] ?? null, "명")), esc(note)]);
+  const typeBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Customer Types</p><h3>Coupon Attribution</h3></div>${paBadge(p?.attributionStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
+    + paTable(["유형", "고객 수", "설명"], typeRows)
+    + `<p class="pa-note">유형은 서로 겹치지 않으며 합계는 대상 고객 수와 같습니다. 쿠폰 구매 고객과 비쿠폰 구매 고객 수는 MIXED가 양쪽에 포함되므로 더하지 않습니다.</p></div>`;
+  const repeatNa = p && p.firstCampaignPurchaseCustomerCount === 0;
+  const naOr = (label) => (repeatNa ? "산출 대상 없음" : label);
+  const repeatKpis = [
+    paKpi("First campaign purchasers", paShow(paCount(p?.firstCampaignPurchaseCustomerCount ?? null, "명"), missing)),
+    paKpi("Repeat purchasers", paShow(paCount(p?.repeatPurchasingCustomerCount ?? null, "명"), naOr(missing))),
+    paKpi("Repeat purchase rate", paShow(paRate(p?.repeatPurchaseRate), naOr(missing))),
+    paKpi("Days to first purchase", paShow(paDays(p?.averageDaysToFirstPurchase), naOr(missing)), Number.isFinite(p?.medianDaysToFirstPurchase) ? `중앙값 ${paDays(p.medianDaysToFirstPurchase)}` : ""),
+    paKpi("Days to repeat", paShow(paDays(p?.averageDaysToRepeatPurchase), repeatNa || p?.repeatPurchasingCustomerCount === 0 ? "산출 대상 없음" : missing))
+  ];
+  const windows = p?.repeatWithinDays || {};
+  const windowRows = [7, 14, 30, 60, 90].map((d) => {
+    const w = windows[d] || null;
+    return [esc(`${d}일`), paShow(paRate(w?.repeatRate), w && w.maturedCustomers === 0 ? "산출 대상 없음" : naOr(missing)),
+      paShow(paCount(w?.maturedCustomers ?? null, "명"), naOr(missing)), paShow(paCount(w?.repeatedCustomers ?? null, "명"), naOr(missing)),
+      paShow(paCount(w?.observingCustomers ?? null, "명"), naOr(missing)), paShow(paCount(w?.truncatedCustomers ?? null, "명"), naOr(missing)),
+      paShow(paCount(w?.undecidedCustomers ?? null, "명"), naOr(missing))];
+  });
+  const repeatBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">After Purchase</p><h3>Repeat Purchase</h3></div>${paBadge(p?.repeatStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
+    + `<div class="kpi-grid pa-kpi-grid">${repeatKpis.join("")}</div>`
+    + paTable(["기간", "재구매율", "관측 완료", "재구매", "관측 중", "관측 불가", "미확정"], windowRows)
+    + `<p class="pa-note">관측 중 고객은 기간이 끝나지 않아 재구매율에 넣지 않습니다. 관측 불가는 후속 관측 한도를 넘는 고객입니다.</p></div>`;
+  const statusRow = p ? `<div class="pa-status-row"><span class="pa-status-label">Purchase</span>${paBadge(p.purchaseStatus)}<span class="pa-status-label">Order history</span>${paBadge(p.orderHistoryStatus)}<span class="pa-status-label">Financial</span>${paBadge(p.financialStatus)}<span class="pa-status-label">CRM</span>${paBadge(crm.completeness)}</div>` : "";
+  return paLimitsHtml(ctx) + statusRow + baselineBlock + groupBlock + typeBlock + repeatBlock;
+}
+
+function paHistoryHtml(ctx) {
+  if (!ctx.campaign) return "";
+  const h = ctx.history?.data || null;
+  if (!h) return paNotice("muted", ctx.loadError ? "기록을 불러오지 못했습니다." : "기록을 불러오는 중입니다.");
+  const snaps = Array.isArray(h.snapshots) ? h.snapshots : [];
+  const baselineSnaps = snaps.filter((s) => s.point === "BASELINE");
+  const perf = snaps.filter((s) => s.point !== "BASELINE");
+  const row = (s) => [esc(s.point), esc(s.calcVersion), paShow(paCount(s.revision), "-"), paShow(paKst(s.asOf), "-"), paShow(paKst(s.collectedAt), "-"), paBadge(s.completeness)];
+  const head = ["Point", "calcVersion", "Revision", "asOf", "collectedAt", "Completeness"];
+  const versions = [...new Set(perf.map((s) => s.calcVersion))];
+  const points = (Array.isArray(h.reportingPoints) ? h.reportingPoints : []).map((p) => [esc(p.point), paShow(paKst(p.asOf), "-"),
+    p.stored ? `<span class="pa-status pa-tone-good">저장됨</span>` : `<span class="pa-null">${p.reached ? "미수집" : "수집 예정"}</span>`]);
+  return `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Stored</p><h3>Initial Baseline</h3></div></div>`
+    + (baselineSnaps.length ? paTable(head, baselineSnaps.map(row)) : paNotice("warn", "저장된 BASELINE이 없습니다.")) + `</div>`
+    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Stored</p><h3>Performance Snapshots</h3></div></div>`
+    + (perf.length ? paTable(head, perf.map(row)) + (versions.length > 1 ? `<p class="pa-note">계산 버전 ${versions.length}종: ${esc(versions.join(", "))}. 버전이 다른 스냅샷은 서로 비교하지 않습니다.</p>` : "")
+      : paNotice("muted", "저장된 성과 스냅샷 0건", ["아직 저장된 성과 스냅샷이 없습니다. 정상 상태입니다."]))
+    + `<p class="pa-note">REFRESH PERFORMANCE로 조회한 현재 성과는 저장되지 않으며 이 기록에 나타나지 않습니다.</p></div>`
+    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Schedule</p><h3>Reporting Points</h3></div></div>`
+    + paTable(["Point", "기준 시각", "상태"], points) + `</div>`;
+}
+
+function paRender() {
+  const ctx = paContext();
+  const select = $("#paCampaignSelect");
+  if (select) {
+    const list = paState.campaigns || [];
+    select.innerHTML = list.map((c) => `<option value="${esc(c.campaignId)}"${c.campaignId === ctx.id ? " selected" : ""}>${esc(c.campaignName || c.campaignId)} · ${esc(c.campaignStatus || "")}</option>`).join("");
+    select.disabled = !list.length;
+  }
+  const name = $("#paCampaignName");
+  if (name) name.textContent = ctx.campaign ? ctx.campaign.campaignName || ctx.campaign.campaignId : paState.campaignsLoading ? "캠페인을 불러오는 중입니다" : "캠페인 없음";
+  const meta = $("#paHeaderMeta");
+  if (meta) meta.innerHTML = paHeaderHtml(ctx);
+  const banner = $("#paStatusBanner");
+  const b = paBannerHtml(ctx);
+  if (banner) {
+    banner.hidden = !b;
+    banner.className = `ad-status-banner ${b ? b.tone : ""}`.trim();
+    banner.innerHTML = b ? b.html : "";
+  }
+  const button = $("#paRefreshButton");
+  if (button) {
+    button.disabled = !ctx.id || Boolean(paState.observing) || !ctx.detail;
+    button.textContent = paState.observing ? "조회 중…" : "REFRESH PERFORMANCE";
+    button.setAttribute("aria-busy", paState.observing ? "true" : "false");
+  }
+  $$("[data-pa-tab]").forEach((node) => {
+    const active = node.dataset.paTab === paState.tab;
+    node.classList.toggle("active", active);
+    node.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const panels = { Overview: paOverviewHtml, Coupon: paCouponHtml, CRM: paCrmHtml, History: paHistoryHtml };
+  $$("[data-pa-panel]").forEach((node) => {
+    const key = node.dataset.paPanel;
+    node.hidden = key !== paState.tab;
+    if (key === paState.tab) node.innerHTML = panels[key](ctx);
+  });
+}
+
+async function paLoadCampaigns() {
+  paState.campaignsLoading = true;
+  paState.campaignsError = null;
+  paRender();
+  const result = await paRequest(PA_API);
+  paState.campaignsLoading = false;
+  if (!result.ok) { paState.campaignsError = result.error; paRender(); return; }
+  paState.campaigns = Array.isArray(result.data?.campaigns) ? result.data.campaigns : [];
+  const first = paState.campaigns.find((c) => c.campaignStatus === "ACTIVE") || paState.campaigns[0];
+  if (first) await paSelectCampaign(first.campaignId);
+  else paRender();
+}
+
+// Detail and history only (stored data, no Cafe24 call). A response for an earlier selection is dropped.
+async function paSelectCampaign(id) {
+  if (!paState.campaigns?.some((c) => c.campaignId === id)) return;
+  paState.selectedId = id;
+  const seq = ++paState.loadSeq;
+  paState.loadErrors.delete(id);
+  paState.detail.delete(id);
+  paState.history.delete(id);
+  paRender();
+  const path = `${PA_API}/${encodeURIComponent(id)}`;
+  const [detail, history] = await Promise.all([paRequest(path), paRequest(`${path}/history`)]);
+  if (seq !== paState.loadSeq || paState.selectedId !== id) return;
+  if (detail.ok) paState.detail.set(id, detail); else paState.loadErrors.set(id, detail.error);
+  if (history.ok) paState.history.set(id, history); else if (!paState.loadErrors.has(id)) paState.loadErrors.set(id, history.error);
+  paRender();
+}
+
+// The only live read. One at a time; the result is kept under the campaign it was requested for, so a late answer
+// never appears under another campaign. A failure keeps the earlier success, shown as a past observation.
+async function paRefreshObservation() {
+  const id = paState.selectedId;
+  if (!id || paState.observing) return;
+  paState.observing = id;
+  paState.observationErrors.delete(id);
+  paRender();
+  const result = await paRequest(`${PA_API}/${encodeURIComponent(id)}/observation`, PA_OBSERVATION_TIMEOUT_MS);
+  paState.observing = null;
+  if (result.ok && result.data?.campaignId === id) paState.observations.set(id, { data: result.data, meta: result.meta });
+  else paState.observationErrors.set(id, { error: result.ok ? "BAD_RESPONSE" : result.error, at: Date.now() });
+  paRender();
+}
+
+function paBind() {
+  if (paState.bound) return;
+  paState.bound = true;
+  $("#paCampaignSelect")?.addEventListener("change", (event) => { paSelectCampaign(event.target.value); });
+  $("#paRefreshButton")?.addEventListener("click", () => { paRefreshObservation(); });
+  $$("[data-pa-tab]").forEach((node) => node.addEventListener("click", () => { paState.tab = node.dataset.paTab; paRender(); }));
+}
+
+async function renderPromotionAnalyticsView() {
+  paBind();
+  if (!paState.campaigns && !paState.campaignsLoading) await paLoadCampaigns();
+  else paRender();
 }
 
 // STEP65-3/STEP65-4: Promotion Intelligence. GET /api/promotion/:categoryNo/summary

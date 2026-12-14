@@ -45,6 +45,31 @@ node scripts/run-new-collection-sync.mjs rollback "$backup_json" <승인 SHA>  #
 
 원래 분기만 남긴 필터로, 백업된 구성원과 정확히 같아질 때만 성공이다.
 
+## 일일 자동 실행
+
+`scripts/run-new-collection-daily.mjs`가 하루 한 번 원천을 모으고 기존 실행기(`daily` 모드)를 부른다. 새 쓰기 경로는 없다.
+
+1. Render GET만 사용: `/api/pending-brands`(ECOUNT 운영 스냅샷 시각), `/api/inventory/overview`(ECOUNT 상품·재고), `/api/cafe24/products/full-catalog`(전체 페이지), `/api/brand-master`, `/api/intelligence/commercial-policy`. 개러지는 공개 매장 목록.
+2. ECOUNT 운영 스냅샷이 오늘(KST)이 아니면 `ECOUNT_STALE`로 즉시 중단한다(Render 쓰기 경로와 같은 조건).
+3. `prepareSources`로 `rootDir/runs/<시각>/snapshot`을 만들고 `run-new-collection-sync.mjs daily <snapshot> rootDir/backups [--apply]`를 실행한다. 결과는 같은 폴더 `result.txt`.
+
+```sh
+node scripts/run-new-collection-daily.mjs "$config_json"           # 계획만
+NEW_COLLECTION_AUTOSYNC=on node scripts/run-new-collection-daily.mjs "$config_json" --apply
+```
+
+설정 JSON(저장소 밖, 0600): `rootDir`, `discountWorkbook`, `approvedCarnetFile`, `reviewedBrandsFile`, `brandListFile`, `brandAliasesFile`. `rootDir/backups`는 최초 적용과 같은 폴더여야 한다(최초 검증 기록과 일일 1회 기록이 여기에 있다).
+
+쓰기 조건은 모두 기존 것 그대로다: 최초 검증 기록, `NEW_COLLECTION_AUTOSYNC=on`, 50개 초과 시 승인 SHA, Render `NEW_COLLECTION_META_WRITES=on`, 하루 1회 기록, 사후 재조회와 자동 롤백.
+
+macOS LaunchAgent 예시(설치는 별도 승인):
+
+```xml
+<key>ProgramArguments</key><array><string>/usr/local/bin/node</string><string>REPO/scripts/run-new-collection-daily.mjs</string><string>CONFIG_JSON</string><string>--apply</string></array>
+<key>EnvironmentVariables</key><dict><key>NEW_COLLECTION_AUTOSYNC</key><string>on</string></dict>
+<key>StartCalendarInterval</key><dict><key>Hour</key><integer>12</integer><key>Minute</key><integer>0</integer></dict>
+```
+
 ## 운영 주의
 
 - 추가 분기의 `in stock`은 Meta 동적 조건이라 품절·재입고에 따라 옵션 포함 여부가 달라진다.

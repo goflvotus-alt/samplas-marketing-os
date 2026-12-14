@@ -61,6 +61,10 @@ import { generateWeeklyInstagramReport } from "./scripts/instagram-weekly-report
 import { createGraphClient, toTagCafe24View, SAMPLAS_META } from "./scripts/instagram-product-tags.mjs";
 import { createFeedDropbox, createPostStore, createProductTagService } from "./scripts/instagram-product-tag-runner.mjs";
 import { publishStatus } from "./scripts/instagram-publish-status.mjs";
+import { telegramAlerts, tagAlertFor } from "./scripts/publication-alerts.mjs";
+import { marketingOsPublication } from "./scripts/marketing-os-publication.mjs";
+import { publicationInputs } from "./scripts/new-arrivals-publication-input.mjs";
+import { NEW_FEED } from "./scripts/feed-path-policy.mjs";
 import { getDropboxAccessToken } from "./scripts/dropbox-report-uploader.mjs";
 import { getVeilFoundStatus, runVeilFoundPublisher, fetchInstagramFeed, veilFoundConfig } from "./scripts/veil-found-publisher.mjs";
 import { runVeilSoldOutAudit } from "./scripts/veil-found-soldout-audit.mjs";
@@ -131,10 +135,12 @@ import { resolveCrossBrandPeriodCutoff } from "./scripts/cross-brand-period-cuto
 import { COUPON_READ_PREFIX, handleCouponReadRequest } from "./scripts/coupon-read-api.mjs";
 import { MEMBER_READ_PREFIX, handleMemberReadRequest } from "./scripts/member-read-api.mjs";
 import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } from "./scripts/coupon-write-api.mjs";
-import { claimDispatch, openStore as openCouponWriteStore } from "./scripts/coupon-write-flow.mjs";
+import { claimDispatch, openStore as openCouponWriteStore, parseTestReleaseMembers } from "./scripts/coupon-write-flow.mjs";
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
+import { createWeeklyWorkReportScheduler } from "./scripts/weekly-work-scheduler.mjs";
+import { createWeeklyPerformanceScheduler } from "./scripts/weekly-performance-scheduler.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
 
@@ -175,6 +181,18 @@ function loadMcpRoute() {
   return mcpRoutePromise;
 }
 const operatorSessions = new Set();
+// PROMOTION ANALYTICS STEP 5-B dashboard reads, loaded on first use (server start loads neither the analytics store
+// nor the MCP upstream). Own route-level gate: real loopback, operator session or the configured internal Basic
+// credential, so API_READ_AUTH=off never opens it. The coupon and member read credentials stay inside the server.
+// The gate runs here before the module is loaded, so an unauthorized request loads nothing and opens no store.
+let promotionDashboardPromise = null;
+const isPromotionDashboardAuthorized = (req) => isLocalRequest(req) || hasOperatorSession(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req));
+function loadPromotionDashboard() {
+  promotionDashboardPromise ||= import("./scripts/promotion-dashboard-api.mjs").then((m) => m.promotionDashboardFromEnv({ env, port, workDir,
+    authorized: isPromotionDashboardAuthorized,
+    log: (entry) => console.warn(`[promotion-dashboard] ${JSON.stringify(entry)}`) })).catch((error) => { promotionDashboardPromise = null; throw error; });
+  return promotionDashboardPromise;
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -196,13 +214,44 @@ const veilControl=createVeilControl({env,workDir,soldOutAudit:({number})=>{
 // The 10-minute autorun is off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on.
 const productTagGraph = createGraphClient({ getToken: () => resolveMetaAccessToken(), onResult: (error, token) => noteMetaTokenResult(error, token) });
 const productTagDropbox = createFeedDropbox({ getToken: () => getDropboxAccessToken({ env }) });
+const productTagPreflightStore = createPostStore(join(workDir, "instagram-product-tags", "preflight"));
 const productTags = createProductTagService({
   graph: productTagGraph,
   dropbox: productTagDropbox,
-  getCafe24Product: (productNo) => fetchTagCafe24View(productNo),
+  getCafe24Product: (productNo, options) => fetchTagCafe24View(productNo, options),
   store: createPostStore(join(workDir, "instagram-product-tags", "posts")),
-  preflightStore: createPostStore(join(workDir, "instagram-product-tags", "preflight")),
+  preflightStore: productTagPreflightStore,
   env
+});
+const apiReadyRoot = NEW_FEED + "/READY";
+// Telegram alerts sent by this server (independent of the Mac); off unless both settings exist.
+const newArrivalsAlert = telegramAlerts({ token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, dir: join(workDir, "new-arrivals-api", "alerts") });
+const apiPublication = marketingOsPublication({
+  workDir, version: graphVersion, readyRoot: apiReadyRoot, expected: SAMPLAS_META, tagService: productTags,
+  enabled: () => env.NEW_ARRIVALS_API_PUBLISH === "on" && !metaGraphProxyMode() &&
+    env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO === "on",
+  authorize: req => Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req),
+  getPageToken: async () => {
+    const response = await graphGet("me/accounts", {fields:"id,access_token,tasks,instagram_business_account",limit:100});
+    const page = response.data?.find(row => String(row.id) === String(env.FACEBOOK_PAGE_ID));
+    if (!page?.access_token || String(page.instagram_business_account?.id) !== SAMPLAS_META.igUserId ||
+        !page.tasks?.some(task => task === "MANAGE" || task === "CREATE_CONTENT")) throw Error("PUBLISH_PAGE_UNAVAILABLE");
+    return page.access_token;
+  },
+  getDropboxToken: () => getDropboxAccessToken({env}),
+  readAttestation: folderName => productTagPreflightStore.get(folderName),
+  alert: newArrivalsAlert,
+  validateChromeClaim: async ({folderName,slotIso,captionSha256}) => {
+    if(!/^NEW-ARRIVALS-\d{8}$/.test(folderName??'')||!Number.isFinite(Date.parse(slotIso)))return false;
+    const att=await productTagPreflightStore.get(folderName);
+    const age=Date.now()-Date.parse(att?.checkedAt);
+    return att?.ok===true && att.slotIso===new Date(slotIso).toISOString() &&
+      att.captionSha256===captionSha256 && age>=0 && age<60*60_000 &&
+      !await productTags.get(folderName);
+  },
+
+  ...publicationInputs({dropbox:productTagDropbox,preflightStore:productTagPreflightStore,
+    productTags,graph:productTagGraph,expected:SAMPLAS_META,readyRoot:apiReadyRoot})
 });
 const veilFoundPublisherScheduler = {
   intervalMs: 5 * 60 * 1000,
@@ -273,7 +322,8 @@ const server = isMainModule ? createServer(async (req, res) => {
       enabled: env.COUPON_WRITES === "on" && !env.CAFE24_PROXY_BASE_URL,
       downloadWritesEnabled: env.COUPON_DOWNLOAD_WRITES === "on",
       claim: (key, hash, downloadWritesEnabled) =>
-        claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash, Date.now(), downloadWritesEnabled),
+        claimDispatch(couponWriteStore ||= openCouponWriteStore(couponWriteDb), key, hash, Date.now(), downloadWritesEnabled,
+          parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS), env.COUPON_NATIVE_BULK_CUSTOMERS === "on"),
       cafe24Write: cafe24CouponWrite });
     // STEP 07-G approval page: personal passkeys (WebAuthn, Touch ID) enrolled with a one-time shell invite
     // (scripts/coupon-passkey-admin.mjs). Loopback, Basic/Bearer credentials and the MCP bearer never approve.
@@ -288,6 +338,10 @@ const server = isMainModule ? createServer(async (req, res) => {
     // loopback request, internal Basic auth or an operator session; route-level checks still apply.
     if (url.pathname.startsWith("/api/") && !isApiRequestAllowed(req, url.pathname)) {
       return json(res, { ok: false, error: "Unauthorized" }, 401);
+    }
+    if (url.pathname.startsWith("/api/promotion-analytics/")) {
+      if (!isPromotionDashboardAuthorized(req)) return json(res, { ok: false, error: "UNAUTHORIZED", data: null }, 401);
+      return (await loadPromotionDashboard())(req, res, url);
     }
     if (url.pathname === "/") {
       return serveFile(res, join(outputDir, "samplas-marketing-os.html"));
@@ -730,6 +784,9 @@ const server = isMainModule ? createServer(async (req, res) => {
         return json(res, { error: safeErrorMessage(error) }, error.status === 502 ? 502 : 500);
       }
     }
+    if (url.pathname === "/api/new-arrivals/publications") return apiPublication.handle({
+      req, url, readBody: () => readJsonBody(req), reply: (status, body) => json(res, body, status)
+    });
     // Read-only publish check of one registered folder for the Mac archive runner (READY -> UPLOADED).
     // Internal auth or the publish-status credential (GET of this path only). Never writes the record.
     if (url.pathname === "/api/instagram-product-tags/publish-status") {
@@ -761,6 +818,9 @@ const server = isMainModule ? createServer(async (req, res) => {
           const body = await readJsonBody(req);
           const { mode, planIdentity, writeRuns, targets, approvalId } = body ?? {};
           if (mode === "preflight") {
+            // A claimed API episode cannot acquire a second Chrome-path attestation; a Picker re-approval supersedes it.
+            const blocked = await apiPublication.preflightGate(body);
+            if (blocked) return json(res, {error:blocked}, 409);
             const out = await productTags.preflight({ proposal: body?.proposal, manifest: body?.manifest, attest: body?.attest === true, schedule: body?.schedule });
             return json(res, out, !out.ok && !out.items?.length ? 400 : 200);
           }
@@ -965,7 +1025,7 @@ const server = isMainModule ? createServer(async (req, res) => {
       if (!isValidMonthKey(refreshMonth)) return json(res, { error: "Invalid month" }, 400);
       // autoApprove is NEW-only (enforced in refreshPendingBrands); reassignment goes through /review.
       const data = await refreshPendingBrands(workDir, () => loadCurrentPendingBrandSources(payload.recentReview ?? null, refreshMonth),
-        { dryRun: url.searchParams.get("dryRun") === "1", autoApprove: payload.autoApprove === true, buildCompatibility: buildIntelligenceBrandRegistry });
+        { dryRun: url.searchParams.get("dryRun") === "1", autoApprove: payload.autoApprove === true || (payload.autoApprove === "reviewed-aliases" && "reviewed-aliases"), buildCompatibility: buildIntelligenceBrandRegistry });
       return json(res, { ok: true, ...data });
     }
     if (url.pathname === "/api/ecount/product-sync") {
@@ -1892,6 +1952,9 @@ const server = isMainModule ? createServer(async (req, res) => {
   // Poll every five minutes; durable slot state prevents duplicate publication.
   runVeilFoundScheduledCheck();
   setInterval(runVeilFoundScheduledCheck, veilFoundPublisherScheduler.intervalMs);
+  if (env.NEW_ARRIVALS_API_PUBLISH === "on") setInterval(() => {
+    apiPublication.check().catch(() => console.error("[NEW_ARRIVALS_API] scheduler failed"));
+  }, 15_000);
   // One-time uploads are separately opt-in; existing Friday automation is unchanged.
   if(env.VEIL_FOUND_ONCE_ENABLED === "true") setInterval(()=>veilControl.tick().catch(()=>console.error("[VEIL_FOUND_ONCE] check failed; inspect history")),60000);
   // Shopping tags autorun: off unless INSTAGRAM_PRODUCT_TAG_AUTORUN=on (writes have their own gate).
@@ -1899,6 +1962,8 @@ const server = isMainModule ? createServer(async (req, res) => {
   // NEW ARRIVALS automatic tags: off unless INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO=on. Pre-schedule-checked records only.
   if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO === "on") setInterval(() => productTags.newArrivalsTick().then((runs) => {
     for (const r of runs) {
+      const tagAlert = newArrivalsAlert && tagAlertFor(r);
+      if (tagAlert) Promise.resolve(newArrivalsAlert(tagAlert)).catch(() => console.error(`[PRODUCT_TAGS] alert failed ${r.folderName}`));
       const t = r.record?.tags;
       if (r.record?.publish?.state === "MISMATCH") console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} publish MISMATCH ${r.record.publish.reason}`);
       else if (r.step?.startsWith("new_arrivals_")) console.error(`[PRODUCT_TAGS] new-arrivals ${r.folderName} ${r.step}`);
@@ -1909,6 +1974,14 @@ const server = isMainModule ? createServer(async (req, res) => {
   // One-off tracking test: armed only by WORK_DIR/tracking-test/schedule.json, runs as a child process.
   const trackingTestTick = createTrackingTestScheduler({ env });
   setInterval(() => trackingTestTick().catch(() => console.error("[TRACKING_TEST] check failed")), 60000);
+  // Weekly work report draft (Sunday 18:00 KST, retries until Monday 12:00): armed only by WORK_DIR/weekly-work-report/config.json.
+  const weeklyWorkReportTick = createWeeklyWorkReportScheduler({ workDir, env });
+  setInterval(() => weeklyWorkReportTick().catch(() => console.error("[WEEKLY_WORK_REPORT] check failed")), 60000);
+  // Weekly performance PDF (Meta, NAVER, Instagram; Sunday 18:00 KST): separate state, armed only by WORK_DIR/weekly-performance-report/config.json.
+  const weeklyPerformanceTick = createWeeklyPerformanceScheduler({ workDir, env, fetchers: {
+    meta: { fetchByLevel: buildMetaAdsSummaryForWeeklyReport, fetchActualOrders: fetchCafe24ActualOrdersForWeeklyReport, fetchActualAnalytics: fetchCafe24AnalyticsForWeeklyReport },
+    naver: fetchNaverAdsPerformanceForWeeklyReport, instagram: buildInstagramRangeDataForWeeklyReport } });
+  setInterval(() => weeklyPerformanceTick().catch(() => console.error("[WEEKLY_PERFORMANCE_PDF] check failed")), 60000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
@@ -3819,11 +3892,11 @@ async function fetchCafe24ManufacturerList() {
   return manufacturers;
 }
 
-async function fetchCafe24ProductDetail(productNo) {
+async function fetchCafe24ProductDetail(productNo, options = {}) {
   if (env.CAFE24_PROXY_BASE_URL) {
     const base = env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "");
     const url = new URL(`${base}/api/cafe24/products/${encodeURIComponent(productNo)}`);
-    const response = await fetch(url, { headers: cafe24ProxyHeaders() });
+    const response = await fetch(url, { headers: cafe24ProxyHeaders(), signal: options.signal });
     const text = await response.text();
     let body;
     try {
@@ -3842,7 +3915,7 @@ async function fetchCafe24ProductDetail(productNo) {
     return body.product || {};
   }
   const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin/products/${productNo}`);
-  const body = await cafe24FetchJson(url);
+  const body = await cafe24FetchJson(url, options);
   if (body.error) throw body.error;
   return body.product || {};
 }
@@ -3850,15 +3923,17 @@ async function fetchCafe24ProductDetail(productNo) {
 // Shopping tags: per-option sellability of one product (see toTagCafe24View). Raw detail + variants, not
 // fetchCafe24ProductCatalogRow: its row reads display_soldout as sold out and swallows read errors.
 // Proxy mode (local runner): the Render service owns the Cafe24 token, so ask its same route.
-async function fetchTagCafe24View(productNo) {
+// Bounded wait (stock checks run right before a scheduled publish): 20 s per product, 429 back-off included.
+async function fetchTagCafe24View(productNo, options = {}) {
+  const signal = options.signal ? AbortSignal.any([AbortSignal.timeout(20_000), options.signal]) : AbortSignal.timeout(20_000);
   if (env.CAFE24_PROXY_BASE_URL) {
-    const response = await fetch(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/instagram-product-tags/cafe24/${encodeURIComponent(productNo)}`, { headers: cafe24ProxyHeaders() });
+    const response = await fetch(`${env.CAFE24_PROXY_BASE_URL.replace(/\/$/, "")}/api/instagram-product-tags/cafe24/${encodeURIComponent(productNo)}`, { headers: cafe24ProxyHeaders(), signal });
     const body = await response.json().catch(() => null);
     // Only a tag view for this product passes; anything else (non-OK, non-JSON, null, error body) is a 502.
     if (response.ok && body && Number(body.productNo) === Number(productNo) && Array.isArray(body.options)) return body;
     throw Object.assign(new Error(typeof body?.error === "string" ? body.error : `Cafe24 proxy error ${response.status}`), { status: 502 });
   }
-  const [detail, variants] = await Promise.all([fetchCafe24ProductDetail(Number(productNo)), fetchCafe24ProductVariantsWithInventory(Number(productNo))]);
+  const [detail, variants] = await Promise.all([fetchCafe24ProductDetail(Number(productNo), { signal }), fetchCafe24ProductVariantsWithInventory(Number(productNo), { signal })]);
   return toTagCafe24View(detail, variants);
 }
 
@@ -3892,11 +3967,11 @@ async function fetchCafe24ProductDiscountPrice(productNo) {
 }
 
 
-async function fetchCafe24ProductVariantsWithInventory(productNo) {
+async function fetchCafe24ProductVariantsWithInventory(productNo, options = {}) {
   const url = new URL(`https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin/products/${productNo}/variants`);
   url.searchParams.set("limit", "100");
   url.searchParams.set("embed", "inventories");
-  const body = await cafe24FetchJson(url);
+  const body = await cafe24FetchJson(url, options);
   if (body.error) throw body.error;
   return body.variants || [];
 }
@@ -10547,10 +10622,10 @@ const runEcountRunner = async (options) => {
 };
 
 // Unattended 04:00 run: products, stock and upload as before; new brands are detected and stay PENDING
-// until a person reviews their sourcing type and policy (no unattended approval).
+// until a person reviews them. Only brands named by a reviewed ECOUNT alias row (#110) still onboard unattended.
 const ecountAutoSync = createProductionEcountAutoSync({
   workDir,
-  runPublish: () => runEcountRunner({ autoApprove: false, log: (line) => console.log(`[ECOUNT_AUTO_SYNC] ${line}`) }),
+  runPublish: () => runEcountRunner({ autoApprove: "reviewed-aliases", log: (line) => console.log(`[ECOUNT_AUTO_SYNC] ${line}`) }),
   refreshSourcing: () => refreshBrandSourcingMaster(workDir)
 });
 

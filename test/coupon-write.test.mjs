@@ -1804,3 +1804,709 @@ test("test-mode release setting: exact IDs from the server env only, off when un
   assert.deepEqual(mcpConfigFromEnv({}, 8787).couponTestReleaseMembers(), []);
   assert.deepEqual(mcpConfigFromEnv({ COUPON_TEST_RELEASE_MEMBERS: "test12345" }, 8787).couponTestReleaseMembers(), ["test12345"]);
 });
+
+// ---- STEP 4-E Native Bulk: one POST with a member_id array, TEST coupon, exactly test1234 + test12345 ----
+const BULK = ["test1234", "test12345"];
+const BULK_MEMBERS = batchMembers([...BULK, "goflvotus", "customer01"]);
+// Fake Cafe24 + gateway: the gateway claim runs first (as server.mjs does), then Cafe24 issues `issue` members after 400 ms
+// and answers after 700 ms. lag keeps the rows out of every ledger until s.reflect().
+const TEST12 = Array.from({ length: 12 }, (_, i) => `tester${String(i + 1).padStart(2, "0")}`);
+function bulkSetup(t, { flowOptions = {}, issue = BULK, count, lag = false, answer, test = true, members } = {}) {
+  const lagged = [];
+  const s = setup(t, { members: members ? batchMembers(members) : BULK_MEMBERS, onDispatch: async (item, state) => {
+    s.claims.push(claimDispatch(s.flow.db, item.key, payloadHash(item.method, item.path, item.body), s.clock.now, false, (flowOptions.testReleaseMembers ?? (() => TEST_MEMBERS))(),
+      (flowOptions.customerNativeBulk ?? (() => false))() === true));
+    if (!s.claims.at(-1)) return { outcome: "rejected", httpStatus: 409, error: "No matching reservation, or it was already dispatched" };
+    if (answer) return answer(item, state);
+    s.tick(400);
+    for (const m of issue) {
+      const no = String(9100 + Object.keys(state.issued).length);
+      state.issued[no] = s.clock.now;
+      if (lag) lagged.push([m, no]); else (state.ledger[`${COUPON}:${m}`] ||= []).push(no);
+    }
+    s.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: count === undefined ? { [COUPON]: issue.length } : count };
+  } }, { testReleaseMembers: () => TEST_MEMBERS, ...flowOptions });
+  s.claims = [];
+  s.reflect = () => { for (const [m, no] of lagged.splice(0)) (s.fake.state.ledger[`${COUPON}:${m}`] ||= []).push(no); };
+  if (test) markTestCoupon(s);
+  return s;
+}
+const bulkInput = (extra = {}) => issueInput({ campaignId: "test-native-bulk", memberIds: BULK, nativeBulk: true, ...extra });
+const statusOf = report => Object.fromEntries(report.items.map(i => [i.target.memberId, i.status]));
+
+test("native bulk: count 2 and both ledgers agree -> one POST with the approved array, VERIFIED; no second claim or execute", async t => {
+  const s = bulkSetup(t);
+  const p = await s.flow.preview("issue", bulkInput(), ALL);
+  assert.equal(p.approvable, true, JSON.stringify(p.blocked));
+  assert.deepEqual([p.terms.nativeBulk, p.terms.nativeBulkPosts, p.terms.memberIds, p.terms.issueCount], [true, 1, BULK, 2]);
+  operatorApproves(s, p.actionId);
+  const report = await s.flow.execute(p.actionId, ALL);
+  assert.equal(s.fake.state.dispatched.length, 1);
+  assert.deepEqual(s.fake.state.dispatched[0].body, { member_id: BULK });
+  assert.deepEqual([report.outcome, statusOf(report)], ["VERIFIED", { test1234: "verified", test12345: "verified" }]);
+  assert.deepEqual(report.items.map(i => i.result.verification.issueNo), ["9100", "9101"]);
+  assert.equal(report.items[0].result.verification.fullLedger.issuedCount, 2);
+  await assert.rejects(s.flow.execute(p.actionId, ALL), { code: "CONFLICT" });
+  const lead = s.flow.db.prepare("SELECT key, method, path, body FROM items WHERE action_id = ? ORDER BY seq").get(p.actionId);
+  assert.equal(claimDispatch(s.flow.db, lead.key, payloadHash(lead.method, lead.path, JSON.parse(lead.body)), s.clock.now), false);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("native bulk preview: non-TEST coupon, unlisted members, setting off, one or twelve members, duplicates are never approvable", async t => {
+  const cases = [
+    ["non-TEST coupon", { test: false }, {}],
+    ["setting off (default)", { flowOptions: { testReleaseMembers: () => [] } }, {}],
+    ["setting lists only one", { flowOptions: { testReleaseMembers: () => ["test1234"] } }, {}],
+    ["customer", {}, { memberIds: ["customer01", "test1234"] }],
+    ["one member", {}, { memberIds: ["test1234"] }],
+    ["duplicate member", {}, { memberIds: ["test1234", "test1234", "test12345"] }],
+    ["twelve members", { flowOptions: { testReleaseMembers: () => TEST12 }, members: TEST12 }, { memberIds: TEST12 }]
+  ];
+  for (const [name, setupOptions, input] of cases) {
+    const s = bulkSetup(t, setupOptions);
+    const p = await s.flow.preview("issue", bulkInput(input), ALL);
+    assert.equal(p.approvable, false, name);
+    assert.match(p.blocked.join("; "), /native bulk/, name);
+  }
+  const s = bulkSetup(t);
+  await assert.rejects(s.flow.preview("issue", bulkInput({ nativeBulk: "yes" }), ALL), { code: "VALIDATION_FAILED" });
+});
+
+test("native bulk: a setting or TEST-classification change after approval blocks execute; nothing sent", async t => {
+  let members = TEST_MEMBERS;
+  const s = bulkSetup(t, { flowOptions: { testReleaseMembers: () => members } });
+  const id = await approved(s, "issue", bulkInput());
+  members = ["goflvotus", "test1234"];
+  await assert.rejects(s.flow.execute(id, ALL), e => e.code === "CONFLICT" && /COUPON_TEST_RELEASE_MEMBERS/.test(e.message));
+  const s2 = bulkSetup(t);
+  const id2 = await approved(s2, "issue", bulkInput());
+  s2.flow.db.prepare("DELETE FROM items WHERE key LIKE 'create:%'").run();
+  await assert.rejects(s2.flow.execute(id2, ALL), e => e.code === "CONFLICT" && /TEST coupon/.test(e.message));
+  assert.equal(s.fake.state.dispatched.length + s2.fake.state.dispatched.length, 0);
+});
+
+test("native bulk claim: a changed array, a non-lead item or a second claim never reaches Cafe24; the gateway takes 2-11 unique IDs", async t => {
+  const s = bulkSetup(t, { answer: async () => ({ outcome: "submitted", httpStatus: 201, count: { [COUPON]: 2 } }) });
+  const id = await approved(s, "issue", bulkInput());
+  const tries = [];
+  s.fake.adapter.dispatch = async item => {
+    const claim = (key, body, list = TEST_MEMBERS) => claimDispatch(s.flow.db, key, payloadHash(item.method, item.path, body), s.clock.now, false, list);
+    // A stored reservation rewritten to another array (body and hash together) still differs from the approved terms.
+    const forged = { member_id: ["goflvotus", "test1234"] };
+    const setLead = body => s.flow.db.prepare("UPDATE items SET body = ?, payload_hash = ? WHERE key = ?").run(JSON.stringify(body), payloadHash(item.method, item.path, body), item.key);
+    setLead(forged);
+    tries.push(claim(item.key, forged));
+    setLead(item.body);
+    tries.push(claim(item.key, { member_id: [...BULK].reverse() }), claim(item.key, { member_id: [...BULK, "goflvotus"] }),
+      claim(`issue:${COUPON}:test12345`, { member_id: "test12345", bulkOf: item.key }),
+      // STEP 6: the claim reads the server allowlist itself; a member missing from it (or no list) refuses the POST.
+      claim(item.key, item.body, ["test1234"]), claim(item.key, item.body, []), claimDispatch(s.flow.db, item.key, payloadHash(item.method, item.path, item.body), s.clock.now),
+      claim(item.key, item.body), claim(item.key, item.body));
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: 2 } };
+  };
+  await s.flow.execute(id, ALL);
+  assert.deepEqual(tries, [false, false, false, false, false, false, false, true, false]);
+  // Gateway: the array passes unchanged with scope M; anything but two unique valid IDs is refused before the claim.
+  const calls = [];
+  const gw = async b => {
+    const req = { method: "POST", headers: { authorization: `Basic ${Buffer.from("w:0123456789abcdef-strong").toString("base64")}`, "x-coupon-action-key": "k" },
+      [Symbol.asyncIterator]: async function* () { yield Buffer.from(JSON.stringify(b)); } };
+    const res = { writeHead(st) { this.status = st; }, end(text) { this.body = JSON.parse(text); } };
+    await handleCouponWriteRequest(req, res, new URL(`/api/coupon-writer/coupons/${COUPON}/issues`, "http://x"), { credential: "w:0123456789abcdef-strong",
+      otherCredentials: [], enabled: true, claim: () => true, cafe24Write: async (...args) => { calls.push(args); return { status: 201, body: { issues: { count: { [COUPON]: 2 } } } }; } });
+    return res.status;
+  };
+  assert.deepEqual(await Promise.all([gw({ member_id: BULK }), gw({ member_id: TEST12.slice(0, 11) }), gw({ member_id: TEST12 }),
+    gw({ member_id: ["test1234", "test1234"] }), gw({ member_id: ["test1234"] }), gw({ member_id: ["test1234", "bad id"] })]), [200, 200, 400, 400, 400, 400]);
+  assert.deepEqual(calls.map(c => c[2].request.member_id.length), [2, 11]);
+  assert.deepEqual(calls[0], ["POST", `/coupons/${COUPON}/issues`, { shop_no: 1, request: { issued_member_scope: "M", member_id: BULK,
+    send_sms_for_issue: "F", allow_duplication: "F", single_issue_per_once: "T" } }]);
+});
+
+test("native bulk: parallel executes send once", async t => {
+  const s = bulkSetup(t);
+  const id = await approved(s, "issue", bulkInput());
+  const results = await Promise.allSettled([s.flow.execute(id, ALL), s.flow.execute(id, ALL)]);
+  assert.deepEqual(results.map(r => r.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("native bulk: crash after the claim (answer lost) or before it never sends again; verify only reads", async t => {
+  // Cafe24 issued both, but the answer is lost: uncertain, then a restart cannot execute or claim again.
+  const s = bulkSetup(t, { answer: async (item, state) => {
+    for (const m of BULK) { const no = String(9200 + BULK.indexOf(m)); state.issued[no] = s.clock.now; (state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    throw new Error("socket hang up");
+  } });
+  const id = await approved(s, "issue", bulkInput());
+  const report = await s.flow.execute(id, ALL);
+  assert.equal(report.outcome, "UNVERIFIED");
+  assert.deepEqual(statusOf(report), { test1234: "mismatch", test12345: "mismatch" }, "issued but no confirming count: held, not success");
+  assert.deepEqual(report.items.map(i => i.result.verification.issueNo), ["9200", "9201"]);
+  const restarted = openCouponWriteFlow({ path: s.path, adapter: s.fake.adapter, now: () => s.clock.now, testReleaseMembers: () => TEST_MEMBERS });
+  t.after(() => restarted.close());
+  await assert.rejects(restarted.execute(id, ALL), { code: "CONFLICT" });
+  await restarted.verify(id, ALL);
+  assert.equal(s.fake.state.dispatched.length, 1);
+  // The confirmed issue blocks a release of its hold.
+  const rel = await restarted.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL);
+  assert.match(rel.blocked.join("; "), /test1234: recorded evidence shows issue_no 9200/);
+
+  // Crash before the claim: reserved and consumed. No execute; after the approval expires verify marks them not sent.
+  const s2 = bulkSetup(t);
+  const id2 = await approved(s2, "issue", bulkInput());
+  s2.fake.adapter.dispatch = () => new Promise(() => {});
+  s2.flow.execute(id2, ALL);
+  await new Promise(r => setImmediate(r));
+  while (s2.flow.db.prepare("SELECT COUNT(*) AS n FROM items WHERE action_id = ? AND status = 'reserved'").get(id2).n < 2) await new Promise(r => setTimeout(r, 1));
+  const again = openCouponWriteFlow({ path: s2.path, adapter: s2.fake.adapter, now: () => s2.clock.now, testReleaseMembers: () => TEST_MEMBERS });
+  t.after(() => again.close());
+  await assert.rejects(again.execute(id2, ALL), { code: "CONFLICT" });
+  s2.tick(11 * MIN);
+  assert.deepEqual(statusOf(await again.verify(id2, ALL)), { test1234: "not_sent", test12345: "not_sent" });
+  const lead = s2.flow.db.prepare("SELECT key, method, path, body FROM items WHERE action_id = ? ORDER BY seq").get(id2);
+  assert.equal(claimDispatch(s2.flow.db, lead.key, payloadHash(lead.method, lead.path, JSON.parse(lead.body)), s2.clock.now), false);
+});
+
+test("native bulk: count 1 (partial) is never success; the issued member keeps its number and its hold", async t => {
+  const s = bulkSetup(t, { issue: ["test1234"] });
+  const report = await s.flow.execute(await approved(s, "issue", bulkInput()), ALL);
+  assert.equal(report.outcome, "UNVERIFIED");
+  assert.deepEqual(statusOf(report), { test1234: "mismatch", test12345: "submitted" });
+  assert.equal(report.items[0].result.verification.issueNo, "9100");
+  assert.match(report.items[1].result.verification.reason, /not yet reflected/);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("native bulk: ledger lag stays SUBMITTED_UNVERIFIED until a read-only verify sees both rows", async t => {
+  const s = bulkSetup(t, { lag: true });
+  const id = await approved(s, "issue", bulkInput());
+  const first = await s.flow.execute(id, ALL);
+  assert.deepEqual([first.outcome, first.counts.submittedUnverified], ["UNVERIFIED", 2]);
+  s.reflect();
+  const later = await s.flow.verify(id, ALL);
+  assert.deepEqual([later.outcome, statusOf(later)], ["VERIFIED", { test1234: "verified", test12345: "verified" }]);
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("native bulk: 4xx is failed, 5xx and a lost answer are uncertain; all held, never resent", async t => {
+  for (const [answer, want] of [[{ outcome: "rejected", httpStatus: 422 }, "failed"], [{ outcome: "uncertain", httpStatus: 500 }, "uncertain"],
+    [{ outcome: "uncertain", httpStatus: null }, "uncertain"]]) {
+    const s = bulkSetup(t, { answer: async () => answer });
+    const id = await approved(s, "issue", bulkInput());
+    const report = await s.flow.execute(id, ALL);
+    assert.deepEqual(statusOf(report), { test1234: want, test12345: want });
+    await s.flow.verify(id, ALL);
+    assert.equal(s.fake.state.dispatched.length, 1);
+    assert.match((await s.flow.preview("issue", bulkInput({ campaignId: "test-native-bulk-2" }), ALL)).blocked.join(), /server record exists/);
+  }
+});
+
+test("native bulk release: a member-ledger lag never frees a hold whose issue a read has seen or the whole ledger shows", async t => {
+  // Partial: test1234 issued (seen by both ledgers), then the member filter lags and later reads see nothing at all.
+  const s = bulkSetup(t, { issue: ["test1234"] });
+  const id = await approved(s, "issue", bulkInput());
+  await s.flow.execute(id, ALL);
+  const realIssues = s.fake.adapter.readIssues, realAll = s.fake.adapter.readAllIssues;
+  s.fake.adapter.readIssues = async (no, m) => ({ complete: true, rows: [] });
+  s.fake.adapter.readAllIssues = async () => ({ complete: true, rows: [] });
+  s.fake.state.coupon.issued_count = "0";
+  const again = await s.flow.verify(id, ALL);
+  assert.deepEqual(again.items[0].result.verification.seenIssueNos, ["9100"], "earlier evidence survives a lagging re-read");
+  s.tick(MIN);
+  const rel = await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL);
+  assert.match(rel.blocked.join("; "), new RegExp(`issue:${COUPON}:test1234: recorded evidence shows issue_no 9100`));
+  assert.deepEqual(rel.terms.keys, [`issue:${COUPON}:test12345`]);
+
+  // No recorded evidence (a 4xx answer is never verified), but the whole ledger shows an issue the member filter misses.
+  const s2 = bulkSetup(t, { answer: async (item, state) => {
+    state.issued["9300"] = s2.clock.now;
+    (state.ledger[`${COUPON}:test12345`] ||= []).push("9300");
+    return { outcome: "rejected", httpStatus: 422 };
+  } });
+  const id2 = await approved(s2, "issue", bulkInput());
+  await s2.flow.execute(id2, ALL);
+  s2.fake.adapter.readIssues = async () => ({ complete: true, rows: [] });
+  s2.tick(MIN);
+  const rel2 = await s2.flow.preview("release", { campaignId: "test-bulk-free", actionId: id2 }, ALL);
+  assert.match(rel2.blocked.join("; "), /test12345: whole coupon ledger shows issue_no 9300/);
+  s.fake.adapter.readIssues = realIssues; s.fake.adapter.readAllIssues = realAll;
+});
+
+test("direct gateway claim: an array body on a non-native-bulk reservation is refused", async t => {
+  const s = setup(t, { members: BULK_MEMBERS });
+  // A single-member reservation has no batch body check; the array guard alone refuses it.
+  const id = await approved(s, "issue", issueInput({ campaignId: "plain-single", memberIds: ["goflvotus"] }));
+  s.fake.adapter.dispatch = async item => {
+    const body = { member_id: ["customer01", "goflvotus"] };
+    const path = item.path;
+    s.flow.db.prepare("UPDATE items SET body = ?, payload_hash = ? WHERE key = ?").run(JSON.stringify(body), payloadHash("POST", path, body), item.key);
+    s.forged = claimDispatch(s.flow.db, item.key, payloadHash("POST", path, body), s.clock.now);
+    return { outcome: "rejected", httpStatus: 409 };
+  };
+  await s.flow.execute(id, ALL);
+  assert.equal(s.forged, false);
+});
+
+test("native bulk: parallel verifies merge issue evidence; a later empty read never drops it", async t => {
+  const s = bulkSetup(t, { lag: true });
+  const id = await approved(s, "issue", bulkInput());
+  await s.flow.execute(id, ALL);
+  // Verify B reads empty ledgers, then stalls; verify A then sees the issues in the whole ledger only (member filter lags),
+  // which leaves both records submitted and stores their numbers; B finishes last from its older read.
+  let stall = true, resume;
+  const gate = new Promise(r => { resume = r; });
+  s.fake.adapter.readMemberCoupons = async () => { if (stall) { stall = false; await gate; } return { complete: true, rows: [] }; };
+  const b = s.flow.verify(id, ALL);
+  await new Promise(r => setTimeout(r, 5));
+  s.fake.adapter.readIssues = async () => ({ complete: true, rows: [] });
+  s.reflect();
+  await s.flow.verify(id, ALL);
+  resume();
+  const report = await b;
+  assert.deepEqual(statusOf(report), { test1234: "submitted", test12345: "submitted" });
+  assert.deepEqual(report.items.map(i => i.result.verification.seenIssueNos), [["9100"], ["9101"]]);
+  s.tick(MIN);
+  assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /recorded evidence shows issue_no 9100/);
+});
+
+test("native bulk: issue evidence saved after the release checks blocks the approved release; an in-flight POST cannot be released", async t => {
+  // A 4xx leaves both held with no evidence and empty ledgers: releasable at once under the TEST-mode rule.
+  const s = bulkSetup(t, { answer: async () => ({ outcome: "rejected", httpStatus: 422 }) });
+  const id = await approved(s, "issue", bulkInput());
+  await s.flow.execute(id, ALL);
+  s.tick(MIN);
+  const rel = await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL);
+  assert.equal(rel.approvable, true, JSON.stringify(rel.blocked));
+  operatorApproves(s, rel.actionId, "samplas-operator", adminEvidence(s));
+  // While the execute re-checks, a verify stores an issue number on the first record (status and updated unchanged).
+  const real = s.fake.adapter.readIssues;
+  s.fake.adapter.readIssues = async (no, m) => {
+    const key = `issue:${COUPON}:test1234`;
+    const row = s.flow.db.prepare("SELECT result FROM items WHERE key = ?").get(key);
+    const r = JSON.parse(row.result);
+    s.flow.db.prepare("UPDATE items SET result = ? WHERE key = ?").run(JSON.stringify({ ...r, verification: { seenIssueNos: ["9400"] } }), key);
+    return real(no, m);
+  };
+  await assert.rejects(s.flow.execute(rel.actionId, ALL), e => e.code === "CONFLICT" && /changed after the release checks/.test(e.message));
+  assert.equal(s.flow.db.prepare("SELECT COUNT(*) AS n FROM items WHERE action_id = ? AND status = 'released'").get(id).n, 0);
+
+  // POST in flight (claimed, no answer yet): a release preview gets no test-mode shortcut.
+  const s2 = bulkSetup(t);
+  const id2 = await approved(s2, "issue", bulkInput());
+  let answer;
+  s2.fake.adapter.dispatch = async item => {
+    claimDispatch(s2.flow.db, item.key, payloadHash(item.method, item.path, item.body), s2.clock.now);
+    return new Promise(r => { answer = r; });
+  };
+  const running = s2.flow.execute(id2, ALL);
+  while (!answer) await new Promise(r => setTimeout(r, 1));
+  s2.tick(MIN);
+  const inflight = await s2.flow.preview("release", { campaignId: "test-bulk-free", actionId: id2 }, ALL);
+  assert.equal(inflight.approvable, false);
+  assert.match(inflight.blocked.join("; "), /dispatching|changed less than 24 hours/);
+  answer({ outcome: "rejected", httpStatus: 422 });
+  await running;
+});
+
+test("MCP: nativeBulk true passes argument validation as a boolean and reaches the native bulk preview; strings and numbers are refused", async t => {
+  const s = bulkSetup(t);
+  const ctx = { ...ALL, writeFlow: () => s.flow };
+  const preview = await runReadTool("preview_coupon_issue", bulkInput(), {}, ctx);
+  assert.equal(preview.ok, true, JSON.stringify(preview));
+  assert.deepEqual([preview.data.approvable, preview.data.terms.nativeBulk, preview.data.terms.memberIds], [true, true, BULK]);
+  const off = await runReadTool("preview_coupon_issue", bulkInput({ nativeBulk: false, campaignId: "test-native-bulk-off" }), {}, ctx);
+  assert.equal(off.ok, true, JSON.stringify(off));
+  assert.equal(off.data.terms.nativeBulk, undefined, "false keeps the sequential batch");
+  for (const bad of ["true", "false", 1, 0, null, {}]) {
+    const r = await runReadTool("preview_coupon_issue", bulkInput({ nativeBulk: bad }), {}, ctx);
+    assert.deepEqual([r.ok, r.error?.code], [false, "VALIDATION_FAILED"], JSON.stringify(bad));
+    assert.match(r.error.message, /nativeBulk: must be a boolean/);
+  }
+});
+
+// ---- STEP 5: Native Bulk for 2-11 allowlisted test members ----
+const allow = ids => ({ flowOptions: { testReleaseMembers: () => ids }, members: ids, issue: ids });
+
+test("native bulk 3, 10 and 11 members: one POST with the exact sorted array, count n, VERIFIED n/n", async t => {
+  for (const n of [3, 10, 11]) {
+    const ids = TEST12.slice(0, n);
+    const s = bulkSetup(t, allow(ids));
+    const p = await s.flow.preview("issue", bulkInput({ memberIds: [...ids].reverse() }), ALL);
+    assert.equal(p.approvable, true, JSON.stringify(p.blocked));
+    assert.deepEqual([p.terms.memberIds, p.terms.issueCount], [ids, n]);
+    operatorApproves(s, p.actionId);
+    const report = await s.flow.execute(p.actionId, ALL);
+    assert.equal(s.fake.state.dispatched.length, 1, `n=${n}`);
+    assert.deepEqual(s.fake.state.dispatched[0].body, { member_id: ids });
+    assert.deepEqual([report.outcome, report.counts.verified], ["VERIFIED", n], `n=${n}`);
+    assert.equal(new Set(report.items.map(i => i.result.verification.issueNo)).size, n);
+    assert.equal(report.items[0].result.verification.fullLedger.issuedCount, n);
+  }
+});
+
+test("native bulk 10 members, count 9 (partial): never VERIFIED; issued members keep their numbers, the missing one stays unverified", async t => {
+  const ids = TEST12.slice(0, 10);
+  const s = bulkSetup(t, { ...allow(ids), issue: ids.slice(0, 9) });
+  const report = await s.flow.execute(await approved(s, "issue", bulkInput({ memberIds: ids })), ALL);
+  assert.equal(report.outcome, "UNVERIFIED");
+  assert.deepEqual([report.counts.mismatch, report.counts.submittedUnverified, report.counts.verified], [9, 1, 0]);
+  assert.ok(report.items.slice(0, 9).every(i => i.result.verification.seenIssueNos.length === 1));
+  assert.equal(s.fake.state.dispatched.length, 1);
+});
+
+test("native bulk 11 members with ledger lag: SUBMITTED_UNVERIFIED, then VERIFIED 11/11 by a read-only verify", async t => {
+  const ids = TEST12.slice(0, 11);
+  const s = bulkSetup(t, { ...allow(ids), lag: true });
+  const id = await approved(s, "issue", bulkInput({ memberIds: ids }));
+  assert.deepEqual([(await s.flow.execute(id, ALL)).counts.submittedUnverified], [11]);
+  s.reflect();
+  assert.deepEqual([(await s.flow.verify(id, ALL)).counts.verified, s.fake.state.dispatched.length], [11, 1]);
+});
+
+test("native bulk: issue evidence a verify stores while the POST is under way survives the saved answer", async t => {
+  let id;
+  const s = bulkSetup(t, { answer: async (item, state) => {
+    for (const [i, m] of BULK.entries()) { const no = String(9500 + i); state.issued[no] = s.clock.now; (state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    // Member filter lags; a parallel verify sees the issues in the whole ledger only and stores their numbers.
+    s.fake.adapter.readIssues = async () => ({ complete: true, rows: [] });
+    await s.flow.verify(id, ALL);
+    // Then the whole ledger lags too, so the post-answer verify reads nothing new.
+    s.fake.adapter.readAllIssues = async () => ({ complete: true, rows: [] });
+    s.fake.state.coupon.issued_count = "0";
+    s.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: 2 } };
+  } });
+  id = await approved(s, "issue", bulkInput());
+  const report = await s.flow.execute(id, ALL);
+  assert.deepEqual(statusOf(report), { test1234: "submitted", test12345: "submitted" });
+  assert.deepEqual(report.items.map(i => i.result.verification.seenIssueNos), [["9500"], ["9501"]]);
+  assert.deepEqual(report.items.map(i => [i.result.httpStatus, i.result.count[COUPON]]), [[201, 2], [201, 2]]);
+  s.tick(MIN);
+  assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /recorded evidence shows issue_no 9500/);
+});
+
+// ---- STEP 6: same-second issue times (Cafe24 stamps whole seconds) ----
+// Live case 2026-12-08 (action 871a7feb): POST 21:47:11.190, answer 21:47:11.508 (318 ms), Cafe24 issued_date 21:47:11.000.
+const SEC3 = ["goflvotus", "test1234", "test12345"];
+function secondSetup(t, { members = SEC3, stamp = sent => Math.floor(sent / 1000) * 1000, count, issue = members, answerMs = 318, customer = false } = {}) {
+  let sent;
+  const s = bulkSetup(t, { flowOptions: customer ? { customerNativeBulk: () => true } : { testReleaseMembers: () => members }, members, test: !customer, answer: async (item, state) => {
+    sent = s.clock.now;
+    s.tick(answerMs);
+    for (const [i, m] of issue.entries()) {
+      const no = String(6086983483101831368n + BigInt(i));
+      state.issued[no] = typeof stamp === "function" ? stamp(sent, m) : stamp;
+      (state.ledger[`${COUPON}:${m}`] ||= []).push(no);
+    }
+    return { outcome: "submitted", httpStatus: 201, count: count ?? { [COUPON]: issue.length } };
+  } });
+  s.run = async (beforeExecute = () => {}) => {
+    const id = await approved(s, "issue", bulkInput({ memberIds: members }));
+    beforeExecute();
+    s.tick((1190 - (s.clock.now % 1000)) % 1000);
+    assert.equal(s.clock.now % 1000, 190);
+    return [id, await s.flow.execute(id, ALL)];
+  };
+  return s;
+}
+const statuses = report => report.items.map(i => i.status);
+
+test("STEP 6 live replay: 3 members, POST .190, answer .508, issued .000 of the same second -> VERIFIED 3/3 by the batch rule", async t => {
+  const s = secondSetup(t);
+  const [, report] = await s.run();
+  assert.deepEqual([report.outcome, report.counts.verified, s.fake.state.dispatched.length], ["VERIFIED", 3, 1]);
+  assert.ok(report.items.every(i => i.result.verification.windowRule === "same-second batch"));
+  assert.deepEqual(report.items.map(i => i.result.verification.issueNo), ["6086983483101831368", "6086983483101831369", "6086983483101831370"]);
+});
+
+test("STEP 6: the 2-member next-second case still verifies by the strict rule", async t => {
+  const s = secondSetup(t, { members: BULK, answerMs: 900, stamp: sent => Math.floor(sent / 1000) * 1000 + 1000 });
+  const [, report] = await s.run();
+  assert.deepEqual([report.outcome, report.counts.verified], ["VERIFIED", 2]);
+  assert.ok(report.items.every(i => i.result.verification.windowRule === undefined));
+});
+
+test("STEP 6: an earlier second, a time after the answer, a split second or a short count never verifies", async t => {
+  const cases = [
+    ["previous second", { stamp: sent => Math.floor(sent / 1000) * 1000 - 1000 }, ["submitted", "submitted", "submitted"]],
+    ["after the answer", { stamp: sent => Math.floor(sent / 1000) * 1000 + 1000 }, ["submitted", "submitted", "submitted"]],
+    ["one member in another second", { stamp: (sent, m) => Math.floor(sent / 1000) * 1000 - (m === "test12345" ? 1000 : 0) }, ["submitted", "submitted", "submitted"]],
+    ["count 2 for 3 members", { count: { [COUPON]: 2 } }, ["mismatch", "mismatch", "mismatch"]],
+    ["count 3 but only 2 issued", { issue: SEC3.slice(0, 2), count: { [COUPON]: 3 } }, ["submitted", "submitted", "submitted"]]
+  ];
+  for (const [name, options, want] of cases) {
+    const s = secondSetup(t, options);
+    const [id, report] = await s.run();
+    assert.deepEqual(statuses(report), want, name);
+    assert.equal(report.counts.verified, 0, name);
+    assert.equal(s.fake.state.dispatched.length, 1, name);
+    // Evidence of every issue seen is kept and blocks release.
+    s.tick(MIN);
+    if (report.items.some(i => i.result.verification.seenIssueNos?.length)) {
+      assert.match((await s.flow.preview("release", { campaignId: "test-bulk-free", actionId: id }, ALL)).blocked.join("; "), /issue_no|evidence|ledger/, name);
+    }
+  }
+});
+
+test("STEP 6: a same-second batch with a member issued twice or a lost answer stays unresolved", async t => {
+  const dup = secondSetup(t);
+  await assert.rejects(dup.run(() => {
+    dup.fake.state.ledger[`${COUPON}:test1234`] = ["6086983483101830001"];
+    dup.fake.state.issued["6086983483101830001"] = NOW;
+  }), /already issued \(issue_no 6086983483101830001\)/, "a pre-existing issue stops the POST");
+  assert.equal(dup.fake.state.dispatched.length, 0);
+  const lost = secondSetup(t);
+  const answer = lost.fake.adapter.dispatch;
+  lost.fake.adapter.dispatch = async item => { await answer(item); throw new Error("socket hang up"); };
+  const [, report] = await lost.run();
+  assert.deepEqual([report.counts.verified, report.items.every(i => i.status === "uncertain")], [0, true]);
+});
+
+test("STEP 6: the whole ledger must show the batch in the same second the member ledger shows", async t => {
+  const s = secondSetup(t);
+  const real = s.fake.adapter.readAllIssues;
+  const [, report] = await s.run(() => {
+    // After the POST the whole ledger stamps every row one second earlier than the member ledgers do.
+    s.fake.adapter.readAllIssues = async (...args) => {
+      const out = await real(...args);
+      if (!s.fake.state.dispatched.length) return out;
+      return { ...out, rows: out.rows.map(r => ({ ...r, issued_date: new Date(Date.parse(r.issued_date) - 1000).toISOString() })) };
+    };
+  });
+  assert.deepEqual([report.counts.verified, statuses(report)], [0, ["submitted", "submitted", "submitted"]]);
+});
+
+test("STEP 6 recovery: a same-second batch left SUBMITTED_UNVERIFIED by the old rule verifies by a read-only verify, no new POST", async t => {
+  const s = secondSetup(t);
+  // The record as the old rule left it in production: submitted, reason "not strictly inside".
+  const realVerify = s.fake.adapter.readAllIssues;
+  const [id, first] = await s.run(() => {
+    // Whole ledger lags only after the pre-dispatch check, so the first verify cannot decide.
+    s.fake.adapter.readAllIssues = async (...args) => (s.fake.state.dispatched.length ? { complete: false, rows: [] } : realVerify(...args));
+  });
+  assert.deepEqual(statuses(first), ["submitted", "submitted", "submitted"]);
+  s.flow.db.prepare("UPDATE items SET result = json_set(result, '$.verification.reason', ?) WHERE action_id = ?")
+    .run("issue time not strictly inside this POST's window; stays unverified", id);
+  s.fake.adapter.readAllIssues = realVerify;
+  s.tick(MIN);
+  const report = await s.flow.verify(id, ALL);
+  assert.deepEqual([report.outcome, report.counts.verified, s.fake.state.dispatched.length], ["VERIFIED", 3, 1]);
+});
+
+// ---- STEP 8: customer Native Bulk (COUPON_NATIVE_BULK_CUSTOMERS=on), 2-11 members, never the test-mode exemption ----
+const CUSTOMERS = Array.from({ length: 12 }, (_, i) => `customer${String(i + 1).padStart(2, "0")}`);
+const customerSetup = (t, { on = true, members = CUSTOMERS, ...rest } = {}) =>
+  bulkSetup(t, { flowOptions: { customerNativeBulk: () => on }, members, test: false, ...rest });
+const customerInput = (ids, extra = {}) => bulkInput({ campaignId: "garage-receipt", memberIds: ids, ...extra });
+
+test("STEP 8 customer native bulk is off by default and never opens through the test path", async t => {
+  const off = customerSetup(t, { on: false });
+  const p = await off.flow.preview("issue", customerInput(CUSTOMERS.slice(0, 2)), ALL);
+  assert.equal(p.approvable, false);
+  assert.match(p.blocked.join("; "), /customer native bulk is off \(COUPON_NATIVE_BULK_CUSTOMERS is not on\)/);
+  // A TEST coupon with a customer in the array is customer mode and is refused even with the setting on.
+  const mixed = bulkSetup(t, { flowOptions: { customerNativeBulk: () => true }, members: [...BULK, "customer01"] });
+  const q = await mixed.flow.preview("issue", customerInput(["customer01", "test1234"]), ALL);
+  assert.equal(q.approvable, false);
+  assert.match(q.blocked.join("; "), /customer native bulk refuses a TEST coupon/);
+  assert.equal(off.fake.state.dispatched.length + mixed.fake.state.dispatched.length, 0);
+  // The server setting: only the exact value "on" enables it.
+  const { mcpConfigFromEnv } = await import("../scripts/mcp/mcp-route.mjs");
+  assert.deepEqual(["", "true", "ON", "on"].map(v => mcpConfigFromEnv({ COUPON_NATIVE_BULK_CUSTOMERS: v }, 8787).couponCustomerNativeBulk()), [false, false, false, true]);
+  assert.equal(mcpConfigFromEnv({}, 8787).couponCustomerNativeBulk(), false);
+});
+
+test("STEP 8 customer native bulk 2, 3 and 11 members: mode bound in terms, one POST, VERIFIED n/n; twelve refused", async t => {
+  for (const n of [2, 3, 11]) {
+    const ids = CUSTOMERS.slice(0, n);
+    const s = customerSetup(t, { issue: ids });
+    const p = await s.flow.preview("issue", customerInput(ids), ALL);
+    assert.equal(p.approvable, true, JSON.stringify(p.blocked));
+    assert.deepEqual([p.terms.nativeBulkMode, p.terms.memberIds, p.terms.issueSms], ["customer", ids, false]);
+    operatorApproves(s, p.actionId);
+    const report = await s.flow.execute(p.actionId, ALL);
+    assert.deepEqual([report.outcome, report.counts.verified, s.fake.state.dispatched.length], ["VERIFIED", n, 1], `n=${n}`);
+    assert.deepEqual(s.fake.state.dispatched[0].body, { member_id: ids });
+  }
+  const s12 = customerSetup(t);
+  assert.match((await s12.flow.preview("issue", customerInput(CUSTOMERS), ALL)).blocked.join("; "), /needs 2-11 unique members/);
+});
+
+test("STEP 8 customer coupon must be ACTIVE exact M/M with issue email OFF; any ineligible member blocks the whole approval", async t => {
+  const coupons = [["paused", { issue_status: "stopped" }, /not ACTIVE/], ["auto issue", { issue_sub_type: "A" }, /exact M\/M coupon/],
+    ["email on", { send_email_for_issue: "T" }, /issue email OFF/]];
+  for (const [name, extra, reason] of coupons) {
+    const s = customerSetup(t);
+    Object.assign(s.fake.state.coupon, extra);
+    const p = await s.flow.preview("issue", customerInput(CUSTOMERS.slice(0, 2)), ALL);
+    assert.equal(p.approvable, false, name);
+    assert.match(p.blocked.join("; "), reason, name);
+  }
+  const ids = CUSTOMERS.slice(0, 3);
+  const cases = [
+    ["blacklisted", null, { ...batchMembers(ids), customer02: { member_id: "customer02", use_blacklist: "T" } }, /customer02: .*blacklist/i],
+    ["missing member", null, batchMembers(ids.slice(0, 2)), /customer03/],
+    ["already issued", s => { s.fake.state.ledger[`${COUPON}:customer03`] = ["5001"]; }, batchMembers(ids), /already issued \(issue_no 5001\)/],
+    ["duplicate ID", null, batchMembers(ids), /refuses excluded members: customer01/, [...ids, "customer01"]]
+  ];
+  for (const [name, prep, members, reason, input = ids] of cases) {
+    const s = bulkSetup(t, { flowOptions: { customerNativeBulk: () => true }, test: false });
+    s.fake.adapter.readMember = async id => members[id] ? { status: "FOUND", row: members[id] } : { status: "NOT_FOUND", row: null };
+    prep?.(s);
+    const p = await s.flow.preview("issue", customerInput(input), ALL);
+    assert.equal(p.approvable, false, name);
+    assert.match(p.blocked.join("; "), reason, name);
+  }
+});
+
+test("STEP 8 customer: setting off after approval, at claim, or a mode rewrite never reaches Cafe24", async t => {
+  const ids = CUSTOMERS.slice(0, 2);
+  let on = true;
+  const s = bulkSetup(t, { flowOptions: { customerNativeBulk: () => on }, members: ids, issue: ids, test: false });
+  const id = await approved(s, "issue", customerInput(ids));
+  on = false;
+  await assert.rejects(s.flow.execute(id, ALL), /customer native bulk is off/);
+  assert.equal(s.fake.state.dispatched.length, 0);
+  // Claim time: the flow still sees "on", the gateway's setting is off.
+  const g = customerSetup(t, { members: ids, issue: ids });
+  g.fake.adapter.dispatch = async item => {
+    const hash = payloadHash(item.method, item.path, item.body);
+    g.claims.push(claimDispatch(g.flow.db, item.key, hash, g.clock.now, false, [], false));
+    // Rewriting the approved mode to "test" does not help: this coupon is not a TEST coupon.
+    g.flow.db.prepare("UPDATE actions SET terms = json_set(terms, '$.nativeBulkMode', 'test') WHERE id = ?").run(g.id);
+    g.claims.push(claimDispatch(g.flow.db, item.key, hash, g.clock.now, false, ids, true));
+    g.flow.db.prepare("UPDATE actions SET terms = json_set(terms, '$.nativeBulkMode', 'other') WHERE id = ?").run(g.id);
+    g.claims.push(claimDispatch(g.flow.db, item.key, hash, g.clock.now, false, ids, true));
+    return { outcome: "rejected", httpStatus: 409, error: "No matching reservation, or it was already dispatched" };
+  };
+  g.id = await approved(g, "issue", customerInput(ids));
+  await g.flow.execute(g.id, ALL);
+  assert.deepEqual(g.claims, [false, false, false]);
+});
+
+test("STEP 8 customer: partial count, lost answer, ledger lag and same-second issue keep the TEST-mode safety rules", async t => {
+  const ids = CUSTOMERS.slice(0, 3);
+  const partial = customerSetup(t, { issue: ids, count: { [COUPON]: 2 } });
+  const r1 = await partial.flow.execute(await approved(partial, "issue", customerInput(ids)), ALL);
+  assert.deepEqual([r1.counts.verified, r1.counts.mismatch], [0, 3]);
+  const lost = customerSetup(t, { answer: async () => { throw new Error("socket hang up"); } });
+  const r2 = await lost.flow.execute(await approved(lost, "issue", customerInput(ids)), ALL);
+  assert.deepEqual([r2.counts.verified, statuses(r2)], [0, ["uncertain", "uncertain", "uncertain"]]);
+  const lag = customerSetup(t, { issue: ids, lag: true });
+  const id = await approved(lag, "issue", customerInput(ids));
+  assert.equal((await lag.flow.execute(id, ALL)).counts.submittedUnverified, 3);
+  lag.reflect();
+  assert.deepEqual([(await lag.flow.verify(id, ALL)).counts.verified, lag.fake.state.dispatched.length], [3, 1]);
+  const same = secondSetup(t, { members: ids, customer: true });
+  const [, r3] = await same.run();
+  assert.deepEqual([r3.counts.verified, r3.items[0].result.verification.windowRule], [3, "same-second batch"]);
+  const before = secondSetup(t, { members: ids, customer: true, stamp: sent => Math.floor(sent / 1000) * 1000 - 1000 });
+  assert.equal((await before.run())[1].counts.verified, 0);
+});
+
+test("STEP 8 customer holds keep the 24-hour release wait, even for IDs on the test list", async t => {
+  // Test-listed IDs on a non-TEST coupon are customer mode: no exemption.
+  const s = bulkSetup(t, { flowOptions: { customerNativeBulk: () => true }, test: false,
+    answer: async () => ({ outcome: "rejected", httpStatus: 422, error: "refused" }) });
+  const id = await approved(s, "issue", customerInput(BULK));
+  assert.equal(JSON.parse(s.flow.db.prepare("SELECT terms FROM actions WHERE id = ?").get(id).terms).nativeBulkMode, "customer");
+  await s.flow.execute(id, ALL);
+  s.tick(MIN);
+  const early = await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL);
+  assert.equal(early.approvable, false);
+  assert.match(early.blocked.join("; "), /changed less than 24 hours ago/);
+  assert.equal(early.terms.testWaitExempt, undefined);
+  s.tick(24 * 60 * MIN);
+  assert.equal((await s.flow.preview("release", { campaignId: "garage-release", actionId: id }, ALL)).approvable, true);
+});
+
+test("STEP 8 native bulk refuses before the POST when existing issues plus the batch pass the 299-issue verify cap", async t => {
+  for (const [existing, n, ok] of [[288, 11, true], [289, 11, false], [297, 2, true], [298, 2, false]]) {
+    const ids = CUSTOMERS.slice(0, n);
+    const s = customerSetup(t, { issue: ids });
+    for (let i = 0; i < existing; i++) (s.fake.state.ledger[`${COUPON}:other${String(i).padStart(4, "0")}`] ||= []).push(String(700000 + i));
+    const p = await s.flow.preview("issue", customerInput(ids), ALL);
+    assert.equal(p.approvable, ok, `${existing}+${n}: ${p.blocked.join("; ")}`);
+    if (!ok) assert.match(p.blocked.join("; "), new RegExp(`to ${existing + n} issues, past the 299-issue verify cap`));
+    assert.equal(s.fake.state.dispatched.length, 0);
+  }
+});
+
+// ---- STEP 8-B: the ledger cap is re-checked right before the POST, against parallel server actions too ----
+const fillLedger = (s, count, from = 0) => {
+  for (let i = from; i < from + count; i++) (s.fake.state.ledger[`${COUPON}:other${String(i).padStart(4, "0")}`] ||= []).push(String(700000 + i));
+};
+test("STEP 8-B cap: growth after preview, during the member checks, or an incomplete final read sends nothing; 288+11 still verifies", async t => {
+  const ids = CUSTOMERS.slice(0, 11);
+  // Preview at 288+11, one more issue before execute: the execute re-check refuses.
+  const a = customerSetup(t, { issue: ids });
+  fillLedger(a, 288);
+  const idA = await approved(a, "issue", customerInput(ids));
+  fillLedger(a, 1, 288);
+  await assert.rejects(a.flow.execute(idA, ALL), /to 300 issues, past the 299-issue verify cap/);
+  assert.equal(a.fake.state.dispatched.length, 0);
+  // One more issue lands while the per-member pre-dispatch checks run: the final check refuses.
+  const b = customerSetup(t, { issue: ids });
+  fillLedger(b, 288);
+  const idB = await approved(b, "issue", customerInput(ids));
+  const readMember = b.fake.adapter.readMember;
+  let calls = 0;
+  b.fake.adapter.readMember = async id => { if (++calls === ids.length + 2) fillLedger(b, 1, 288); return readMember(id); };
+  const rB = await b.flow.execute(idB, ALL);
+  assert.deepEqual([b.fake.state.dispatched.length, statuses(rB).every(st => st === "not_sent")], [0, true]);
+  assert.match(rB.items[0].result.reason, /300 issues \(289 issued, 0 pending on this server, 11 in this POST\)/);
+  // The final whole-ledger read is incomplete: nothing is sent.
+  const c = customerSetup(t, { issue: ids });
+  fillLedger(c, 10);
+  const idC = await approved(c, "issue", customerInput(ids));
+  const readAll = c.fake.adapter.readAllIssues;
+  let reads = 0;
+  c.fake.adapter.readAllIssues = async no => (++reads === ids.length + 2 ? { complete: false, rows: [] } : readAll(no));
+  const rC = await c.flow.execute(idC, ALL);
+  assert.equal(c.fake.state.dispatched.length, 0);
+  assert.match(rC.items[0].result.reason, /final pre-dispatch whole coupon ledger/);
+  // 288 + 11 = 299 is inside the cap and verifies.
+  const d = customerSetup(t, { issue: ids });
+  fillLedger(d, 288);
+  const rD = await d.flow.execute(await approved(d, "issue", customerInput(ids)), ALL);
+  assert.deepEqual([rD.outcome, rD.counts.verified, d.fake.state.dispatched.length], ["VERIFIED", 11, 1]);
+});
+
+test("STEP 8-B cap: two server actions on one coupon never send past the cap together", async t => {
+  const first = CUSTOMERS.slice(0, 11);
+  const second = [...CUSTOMERS.slice(11), ...Array.from({ length: 10 }, (_, i) => `buyer${i}`)];
+  const s = customerSetup(t, { members: [...first, ...second] });
+  s.fake.adapter.dispatch = async item => {
+    const hash = payloadHash(item.method, item.path, item.body);
+    if (!claimDispatch(s.flow.db, item.key, hash, s.clock.now, false, [], true)) return { outcome: "rejected", httpStatus: 409 };
+    s.fake.state.dispatched.push(item);
+    for (const m of item.body.member_id) { const no = String(800000 + Object.keys(s.fake.state.issued).length); s.fake.state.issued[no] = s.clock.now; (s.fake.state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    s.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: item.body.member_id.length } };
+  };
+  fillLedger(s, 280);
+  const idA = await approved(s, "issue", customerInput(first));
+  const idB = await approved(s, "issue", customerInput(second));
+  // Both previews fit alone (280 + 11); together they would be 302.
+  const results = await Promise.allSettled([s.flow.execute(idA, ALL), s.flow.execute(idB, ALL)]);
+  const issued = Object.values(s.fake.state.ledger).flat().length;
+  assert.ok(issued <= 299, `ledger ${issued}`);
+  assert.ok(s.fake.state.dispatched.length <= 1);
+  assert.ok(results.some(r => r.status === "rejected" || r.value.items.every(i => i.status === "not_sent")));
+  // In sequence the second action is refused at its execute re-check.
+  const t2 = customerSetup(t, { members: [...first, ...second] });
+  fillLedger(t2, 280);
+  const a2 = await approved(t2, "issue", customerInput(first));
+  const b2 = await approved(t2, "issue", customerInput(second));
+  t2.fake.adapter.dispatch = async item => {
+    assert.ok(claimDispatch(t2.flow.db, item.key, payloadHash(item.method, item.path, item.body), t2.clock.now, false, [], true));
+    t2.fake.state.dispatched.push(item);
+    for (const m of item.body.member_id) { const no = String(810000 + Object.keys(t2.fake.state.issued).length); t2.fake.state.issued[no] = t2.clock.now; (t2.fake.state.ledger[`${COUPON}:${m}`] ||= []).push(no); }
+    t2.tick(300);
+    return { outcome: "submitted", httpStatus: 201, count: { [COUPON]: item.body.member_id.length } };
+  };
+  assert.equal((await t2.flow.execute(a2, ALL)).counts.verified, 11);
+  await assert.rejects(t2.flow.execute(b2, ALL), /to 302 issues, past the 299-issue verify cap/);
+  assert.equal(t2.fake.state.dispatched.length, 1);
+});

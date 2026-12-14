@@ -97,7 +97,7 @@ export async function listDropboxFolder(path, { accessToken, fetchImpl = fetch }
   return entries;
 }
 
-async function getDropboxTemporaryLink(path, { accessToken, fetchImpl = fetch } = {}) {
+export async function getDropboxTemporaryLink(path, { accessToken, fetchImpl = fetch } = {}) {
   const body = await dropboxJson(DROPBOX_TEMP_LINK_URL, { path }, { accessToken, fetchImpl });
   if (!body.link) throw new Error("Dropbox temporary link response had no link.");
   return body.link;

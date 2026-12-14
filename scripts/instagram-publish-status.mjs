@@ -13,6 +13,7 @@ export async function publishStatus({ record, graph, now = Date.now(), expected 
     account: expected.username,
     folderName: record.folderName,
     state: found.state,
+    ...(record.apiPublication?.mediaId ? { publicationSource: "new-arrivals-api" } : {}),
     reason: found.reason ?? null,
     slotIso: record.slotIso,
     captionSha256: record.captionSha256,

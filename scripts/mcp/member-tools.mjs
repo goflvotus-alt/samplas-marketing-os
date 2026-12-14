@@ -99,7 +99,7 @@ function segmentRoster(rows) {
 
 // Pages /orders inside one window. Every row must belong to the requested member when one is given:
 // if Cafe24 ignored the member_id filter the read is refused rather than mixing other customers in.
-async function ordersIn(up, { since, until, member, maxPages }) {
+export async function ordersIn(up, { since, until, member, maxPages }) {
   const rows = [];
   for (let page = 0; page < maxPages; page++) {
     const body = await up.getMemberJson("/api/member-director/orders",

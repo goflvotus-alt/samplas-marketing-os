@@ -1,0 +1,156 @@
+--- a/public/new-arrivals.js
++++ b/public/new-arrivals.js
+@@ -642,8 +642,7 @@
+   sel = sel.map((s, i) => ({ ...s, ed: d.items[i].ed || null }));
+   pv = 0;
+   savedAt = d.updatedAt ? kstTime(d.updatedAt).slice(11) : null;
+-  const slot = kstTime(d.slotIso || `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6)}T20:00:00+09:00`);
+-  $('moveDate').value = slot.slice(0, 10); $('moveTime').value = slot.slice(11, 16);
++  showSchedule(d);
+   stockFiltered = false;
+   setDirty(false);
+   renderAll();
+@@ -754,6 +753,27 @@
+   finally { $('reviewBtn').disabled = !sel.length; }
+ });
+ 
++// Schedule panel: the selected episode, its READY folder, the API approval target and the slot all come from one draft.
++// The review panel carries the same values (data-episode / data-slot / data-pending) for the API approval gate.
++function showSchedule(d) {
++  const slotIso = d.slotIso || `${d.id.slice(0, 4)}-${d.id.slice(4, 6)}-${d.id.slice(6)}T20:00:00+09:00`, slot = kstTime(slotIso);
++  const folder = `NEW-ARRIVALS-${d.id}`;
++  setHtml($('moveCurrent'), `<dt>선택 회차</dt><dd>${md(d.id)} ${weekday(d.id)}</dd><dt>게시 시각</dt><dd>${esc(slot)} KST</dd>
++    <dt>READY 경로</dt><dd>READY/${esc(folder)}${d.savedFolder === folder ? '' : ' (아직 저장 안 됨)'}</dd><dt>API 승인 대상</dt><dd>${esc(folder)}</dd>
++    ${d.movedFrom ? `<dt>원래 회차</dt><dd>${md(d.movedFrom.id)} ${esc(kstTime(d.movedFrom.slotIso))} (보존)</dd>` : ''}`);
++  $('moveDate').value = slot.slice(0, 10); $('moveTime').value = slot.slice(11, 16);
++  Object.assign($('review').dataset, { episode: d.id, slot: slotIso, pending: '0' });
++}
++function movePending() {
++  const slot = kstTime($('review').dataset.slot || '');
++  const pending = Boolean(slot) && `${$('moveDate').value} ${$('moveTime').value}` !== slot;
++  $('review').dataset.pending = pending ? '1' : '0';
++  setMoveResult(pending ? '입력한 일정이 아직 적용되지 않았습니다. 게시 일정 변경을 누르기 전에는 자동 게시 승인을 할 수 없습니다.' : '', 'pending');
++}
++function setMoveResult(text, state = '') { $('moveResult').textContent = text; $('moveResult').dataset.state = state; }
++$('moveDate').addEventListener('input', movePending);
++$('moveTime').addEventListener('input', movePending);
++
+ // Exception date/time: the server copies this episode (products, order, cover, caption) to the chosen slot, then the
+ // READY folder for that date is saved. The original episode and its READY folder stay. Approved or scheduled
+ // episodes are refused by the server so nothing can post twice; a time change on the same date needs re-approval.
+@@ -777,9 +797,13 @@
+     delete $('moveBtn').dataset.confirm; $('moveBtn').textContent = '게시 일정 변경';
+     await loadCatalog();
+     await loadDraft(r.id);
++    setMoveResult(`${md(r.id)} ${time} 회차로 옮김. READY/${r.folder} 저장 중…`, 'pending');
+     setStatus(`${md(from)} 회차 구성을 ${md(r.id)} ${time} 회차로 옮겼습니다. READY/${r.folder} 저장 중…`);
+     const s = await api(`/api/new-arrivals/drafts/${r.id}/save`, { method: 'POST' });
+     await loadCatalog();
++    if (draftId === r.id) showSchedule(await api(`/api/new-arrivals/drafts/${r.id}`));
++    setMoveResult(s.ok ? `일정 변경 완료: ${md(from)} → ${md(r.id)} ${time} · READY/${s.folder} 저장 (${s.slides}장) · 승인 대상 ${s.folder}`
++      : `일정은 바뀌었지만 READY 저장 검증 불일치: ${s.mismatches.join(', ')}`, s.ok ? 'ok' : 'error');
+     setStatus(!s.ok ? `일정 변경 후 저장 검증 불일치: ${s.mismatches.join(', ')}`
+       : `READY/${s.folder} 저장 완료 (${md(r.id)} ${time}, ${s.slides}장). 원래 ${md(from)} 회차와 READY는 그대로 있습니다. 최종 검수에서 API 자동 게시를 승인하세요.`, s.ok ? '' : 'error');
+   } catch (err) {
+@@ -787,6 +811,7 @@
+       target_api_approved: '바꿀 날짜 회차가 이미 승인됨', slot_too_soon: '게시 시각이 15분 이내 또는 지난 시각', bad_date_or_time: '날짜·시간 형식 오류' };
+     const key = Object.keys(why).find((k) => err.message.includes(k));
+     setStatus(`게시 일정 변경 실패: ${key ? why[key] : err.message}`, 'error');
++    setMoveResult(`일정 변경 실패: ${key ? why[key] : err.message}. 승인 대상은 바뀌지 않았습니다 (${$('review').dataset.episode ? `NEW-ARRIVALS-${$('review').dataset.episode}` : '-'}).`, 'error');
+   } finally { $('moveBtn').disabled = false; }
+ });
+ 
+--- a/public/new-arrivals.html
++++ b/public/new-arrivals.html
+@@ -135,11 +135,16 @@
+           <button id="reviewDraft" type="button">임시 저장</button>
+           <button id="saveBtn" type="button" class="primary">READY 폴더 저장</button>
+         </div>
+-        <form id="moveForm" class="tray-actions move-form" title="예외 회차: 같은 상품·순서·표지·캡션으로 게시 날짜와 시간을 바꿉니다">
+-          <input id="moveDate" type="date" required aria-label="게시 날짜" />
+-          <input id="moveTime" type="time" required step="60" aria-label="게시 시간" />
+-          <button id="moveBtn" type="submit">게시 일정 변경</button>
+-        </form>
++        <section id="movePanel" class="move-panel" aria-label="게시 일정">
++          <strong>게시 일정</strong>
++          <dl id="moveCurrent" class="move-current"></dl>
++          <form id="moveForm" class="move-form" title="예외 회차: 같은 상품·순서·표지·캡션으로 게시 날짜와 시간을 바꿉니다">
++            <input id="moveDate" type="date" required aria-label="게시 날짜" />
++            <input id="moveTime" type="time" required step="60" aria-label="게시 시간" />
++            <button id="moveBtn" type="submit">게시 일정 변경</button>
++          </form>
++          <output id="moveResult" class="move-result" aria-live="polite"></output>
++        </section>
+       </aside>
+     </div>
+     <div id="status" class="toast" role="status" hidden></div>
+--- a/public/new-arrivals.css
++++ b/public/new-arrivals.css
+@@ -117,9 +117,16 @@
+ .tray-actions { display: flex; gap: 6px; margin-top: auto; }
+ .tray-actions button { flex: 1; }
+ .tray-actions .ghost { flex: none; }
+-.move-form { margin-top: 6px; }
++.review-side { padding-bottom: 96px; } /* room for the launcher's floating button at the bottom right */
++.move-panel { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
++.move-current { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin: 0; font-size: 12px; }
++.move-current dt { color: var(--muted); } .move-current dd { margin: 0; overflow-wrap: anywhere; }
++.move-form { display: flex; gap: 6px; }
+ .move-form input { flex: 1; min-width: 0; }
+ .move-form button { flex: none; }
++.move-result { font-size: 12px; }
++.move-result[data-state="ok"] { font-weight: 600; }
++.move-result[data-state="pending"], .move-result[data-state="error"] { color: var(--danger); }
+ 
+ /* final review */
+ .review { position: fixed; inset: 0; z-index: 30; display: grid; grid-template-columns: minmax(0, 1fr) 380px; background: rgba(5,5,5,.97); }
+--- a/public/picker-publication-review.mjs
++++ b/public/picker-publication-review.mjs
+@@ -12,7 +12,8 @@
+   button.disabled=status.disabled=true;
+   output.setAttribute('aria-live','polite');
+   group.append(summary,identity,caption,button,status,output);
+-  (save.closest('.tray-actions')||save).after(group);
++  // Below the READY save row and the schedule panel, so the schedule is set before approval.
++  (document.getElementById('movePanel')||save.closest('.tray-actions')||save).after(group);
+   let plan=null, revision=0;
+   async function load() {
+     const current=++revision, id=review.dataset.episode;
+@@ -26,13 +27,34 @@
+       if(current!==revision)return;
+       if(!response.ok||data.folderName!==folder||!data.caption)throw Error('APPROVED_CAPTION_UNAVAILABLE');
+       plan=data;
++      identity.textContent=folder+' · 게시 '+kst(data.slotIso)+' KST · READY/'+folder;
+       caption.textContent=(data.captionSource==='template'?'[기본 캡션] ':'')+data.caption;
+-      button.disabled=status.disabled=false;
++      status.disabled=false;
++      gate();
+     }catch{
+       if(current===revision)output.textContent='이 회차의 READY 확정 캡션을 확인할 수 없습니다.';
+     }
+   }
+-  new MutationObserver(load).observe(review,{attributes:true,attributeFilter:['data-episode']});
++  const kst=iso=>new Date(Date.parse(iso)+9*3600e3).toISOString().slice(0,16).replace('T',' ');
++  // Approval only for the episode and slot on screen: an unapplied schedule input, a READY slot that differs from
++  // the episode's schedule, or a slot that has passed (or is under 5 minutes away) keeps the button disabled.
++  function gate() {
++    const why=!plan?'':review.dataset.pending==='1'?'입력한 게시 일정이 아직 적용되지 않아 승인할 수 없습니다.'
++      :review.dataset.episode!==plan.folderName.slice(-8)?'승인 대상이 선택 회차와 다릅니다.'
++      :review.dataset.slot&&Date.parse(review.dataset.slot)!==Date.parse(plan.slotIso)?'READY 게시 시각이 회차 일정과 다릅니다. READY를 다시 저장하세요.'
++      :!(Date.parse(plan.slotIso)>Date.now()+5*60e3)?'게시 시각이 지났거나 5분 이내라 승인할 수 없습니다.':'';
++    button.disabled=!plan||Boolean(why);
++    if(why&&output.textContent!==why)output.textContent=why;
++    if(!why&&output.dataset.gate==='1')output.textContent='';
++    output.dataset.gate=why?'1':'0';
++    return Boolean(plan)&&!why;
++  }
++  new MutationObserver(records=>{
++    if(records.some(r=>r.attributeName==='data-episode'))load(); else gate();
++  }).observe(review,{attributes:true,attributeFilter:['data-episode','data-slot','data-pending']});
++  setInterval(gate,30000);
++  // The approval helper re-enables the button when a request ends: re-apply the gate whenever it reports.
++  new MutationObserver(()=>gate()).observe(output,{childList:true,characterData:true,subtree:true});
+   group.addEventListener('toggle',()=>{if(group.open)load();});
+-  bindPublicationApproval(button,status,output,()=>plan,plan=>confirm(`${plan.folderName}, ${plan.slotIso} API 게시를 승인합니다. 이미 게시되거나 예약되지 않았음을 확인했습니다.`));
++  bindPublicationApproval(button,status,output,()=>gate()?plan:null,plan=>gate()&&confirm(`${plan.folderName}, ${plan.slotIso} API 게시를 승인합니다. 이미 게시되거나 예약되지 않았음을 확인했습니다.`));
+ }

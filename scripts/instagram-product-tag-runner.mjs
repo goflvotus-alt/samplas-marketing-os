@@ -91,7 +91,8 @@ export async function findPublishedMedia(graph, record, { now = Date.now(), expe
   const found = { mediaId: String(m.id), permalink: m.permalink, timestamp: m.timestamp };
   if (!(Date.parse(m.timestamp) >= slot - SLOT_EARLY_MS)) return { state: "MISMATCH", reason: "published_before_slot", ...found };
   if (slides !== record.slideCount) return { state: "MISMATCH", reason: `slide_count:${slides}!=${record.slideCount}`, ...found };
-  return { state: "PUBLISHED", ...found };
+  return { state: "PUBLISHED", ...found,
+    ...(pinned && record.apiPublication?.mediaId === pinned && NEW_ARRIVALS_RE.test(record.folderName ?? '') ? {childIds:list(m.children?.data).map(child=>String(child.id))} : {}) };
 }
 
 const mappingExclusions = (mapping) => list(mapping?.slides).flatMap((slide) => {
@@ -234,6 +235,10 @@ export async function runTagJob({ record, graph, readFeedFolder, getCafe24Produc
       const previous = rec.tags;
       const writeRuns = previous?.writeRuns || 0;
       let plan = await buildTagPlan({ graph, mapping, manifest, mediaId: rec.publish.mediaId, getCafe24Product, expected });
+      if (rec.apiPublication?.childIds && JSON.stringify(plan.slides.map(slide=>String(slide.mediaId))) !==
+          JSON.stringify(rec.apiPublication.childIds)) {
+        return { record:rec, step:"new_arrivals_published_child_order_changed" };
+      }
       if (scopedAttestation) {
         const tags = summarize(plan).tags;
         if (tags.length !== scopedAttestation.targets.length || !scopedAttestation.targets.every((target) =>
@@ -337,7 +342,7 @@ export function createFeedDropbox({ getToken, fetchImpl = fetch, feedDir = FEED_
   const owners = legacyFolders instanceof Set ? legacyFolders : legacyOwners(legacyFolders);
   const auth = async () => ({ Authorization: `Bearer ${await getToken()}` });
   const download = async (path) => {
-    const response = await fetchImpl("https://content.dropboxapi.com/2/files/download", { method: "POST", headers: { ...(await auth()), "Dropbox-API-Arg": asciiSafeJson({ path }) } });
+    const response = await fetchImpl("https://content.dropboxapi.com/2/files/download", { method: "POST", signal: AbortSignal.timeout(30000), headers: { ...(await auth()), "Dropbox-API-Arg": asciiSafeJson({ path }) } });
     const text = await response.text();
     if (response.status === 409 && /not_found/.test(text)) return null;
     if (!response.ok) throw new Error(`Dropbox download failed (${response.status})`);
@@ -347,7 +352,7 @@ export function createFeedDropbox({ getToken, fetchImpl = fetch, feedDir = FEED_
     const names = [];
     let url = "https://api.dropboxapi.com/2/files/list_folder", body = { path, recursive: false, include_deleted: false };
     for (;;) {
-      const response = await fetchImpl(url, { method: "POST", headers: { ...(await auth()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const response = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(30000), headers: { ...(await auth()), "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (response.status === 409) {
         const error = await response.text();
         if (/not_found/.test(error)) return [];
@@ -648,6 +653,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     const catalogReads = new Map();
     const request = async (method, args) => {
       if (now() < graphCooldownUntil) throw Object.assign(new Error("graph_rate_limited"), { status: 429, requestDispatched: false });
+      if (args[2]?.signal?.aborted) throw Object.assign(new Error("check_deadline_exceeded"), { requestDispatched: false });
       try { return await graph[method](...args); }
       catch (error) {
         if (isRateLimited(error)) {
@@ -658,19 +664,19 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       }
     };
     return {
-      get: (path, params) => {
+      get: (path, params, options) => {
         // Media ownership, feed and product-tag reads must always be fresh.
         const catalogPath = path.endsWith("/catalog_product_search") || path.endsWith("/products") || params?.fields === "product_group{id,retailer_id}";
-        if (!catalogPath) return request("get", [path, params]);
+        if (!catalogPath) return request("get", [path, params, options]);
         const key = JSON.stringify([path, params]);
-        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params]));
+        if (!catalogReads.has(key)) catalogReads.set(key, request("get", [path, params, options]));
         return catalogReads.get(key);
       },
       post: (...args) => request("post", args)
     };
   };
-  const preflightCheck = async ({ proposal, manifest, attest = false, schedule } = {}) => {
-    const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now() });
+  const preflightCheck = async ({ proposal, manifest, attest = false, schedule, deadline } = {}) => {
+    const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now(), ...(deadline ? { deadline } : {}) });
     if (!attest) return check();
     if (!NEW_ARRIVALS_RE.test(String(proposal?.folderName))) return { ok: false, problems: ["attestation_folder_invalid"], items: [] };
     return serial(proposal.folderName, async () => {
@@ -722,6 +728,28 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     retryExcluded,
     preflight: preflightCheck,
     newArrivalsTick,
+    createOrMatch(record) {
+      return serial(record.folderName, async () => {
+        if (!NEW_ARRIVALS_RE.test(record.folderName) ||
+            !/^\d+$/.test(record.apiPublication?.mediaId || "") ||
+            record.publish?.state !== "PUBLISHED" ||
+            record.publish.mediaId !== record.apiPublication.mediaId) throw new Error("invalid_api_publication");
+        const existing = await store.get(record.folderName);
+        if (existing) {
+          const identity = r => JSON.stringify([r.folderName, r.slotIso, r.captionSha256, r.slideCount,
+            r.mappingProposal, r.apiPublication?.mediaId]);
+          if (identity(existing) !== identity(record)) throw new Error("registration_conflict");
+          return existing;
+        }
+        for (const otherName of await store.list()) {
+          if (otherName === record.folderName) continue;
+          const other = await store.get(otherName);
+          if (other?.publish?.mediaId === record.apiPublication.mediaId) throw new Error("api_media_already_bound");
+        }
+        await store.put(record);
+        return record;
+      }, true);
+    },
     register(input) {
       const made = newPostRecord(input);
       if (!made.ok) return Promise.resolve(made);

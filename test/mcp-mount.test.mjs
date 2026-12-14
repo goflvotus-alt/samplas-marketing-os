@@ -32,12 +32,16 @@ test("MCP runtime does not load the MCP SDK or a schema library (memory gate)", 
   }
   const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   // STEP 07-G: @simplewebauthn/server is allowed only as a lazy import for the coupon approval page (never at start-up).
-  assert.deepEqual(Object.keys(pkg.dependencies).sort(), ["@simplewebauthn/server", "exceljs", "jose"]);
+  // Weekly performance PDF: pdfkit is allowed only as a lazy import inside the Sunday renderer (never at start-up).
+  assert.deepEqual(Object.keys(pkg.dependencies).sort(), ["@simplewebauthn/server", "exceljs", "jose", "pdfkit"]);
   assert.match(pkg.dependencies["@simplewebauthn/server"], /^\d+\.\d+\.\d+$/, "pinned exactly");
+  assert.match(pkg.dependencies.pdfkit, /^\d+\.\d+\.\d+$/, "pinned exactly");
   for (const file of (await readdir(new URL("../scripts/", import.meta.url), { recursive: true })).filter((f) => f.endsWith(".mjs"))) {
     const source = await readFile(new URL(`../scripts/${file}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /from "@simplewebauthn\//, `${file}: static import of the WebAuthn library`);
+    assert.doesNotMatch(source, /from "pdfkit"/, `${file}: static import of the PDF library`);
   }
   const server = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(server, /from "@simplewebauthn\//);
+  assert.doesNotMatch(server, /from "pdfkit"/);
 });

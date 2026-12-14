@@ -213,7 +213,7 @@ test("--no-auto-approve: sync, upload and pending detection run; the refresh ask
 test("wiring: the shared runner (auto 04:00, button, .command) mirrors with the same Production reader", async () => {
   const source = await readFile(new URL("../scripts/run-ecount-product-sync-and-publish.mjs", import.meta.url), "utf8");
   assert.match(source, /mirror: \(\) => mirrorProductionBrandPolicy\(\{ workDir, production \}\)/);
-  assert.match(await readFile(new URL("../server.mjs", import.meta.url), "utf8"), /runPublish: \(\) => runEcountRunner\(\{ autoApprove: false, log: \(line\) => console\.log\(`\[ECOUNT_AUTO_SYNC\] \$\{line\}`\) \}\)/);
+  assert.match(await readFile(new URL("../server.mjs", import.meta.url), "utf8"), /runPublish: \(\) => runEcountRunner\(\{ autoApprove: "reviewed-aliases", log: \(line\) => console\.log\(`\[ECOUNT_AUTO_SYNC\] \$\{line\}`\) \}\)/);
 });
 
 test("--mirror-only: Production GETs only, no ECOUNT/upload/refresh; failures keep local files; lock shared", async () => {
