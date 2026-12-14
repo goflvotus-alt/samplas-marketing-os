@@ -46,13 +46,19 @@ async function localWork() {
 
 // Production canonical: AZVA and a brand the extension has never seen were onboarded there.
 // /api/brand-master answers like the real route (brand list + sourcing_type from Production's sourcing).
-async function fakeProduction(local, { brands = [brand("B0000EXP", "EXPLICIT ONE"), brand("B0000BEL", "AZVA"), brand("B0000FUT", "FUTURE BRAND")], tweak = (x) => x, fail = null } = {}) {
+// sales: Production's monthly offline sales snapshots by month (uploaded there only); other months answer 404.
+async function fakeProduction(local, { brands = [brand("B0000EXP", "EXPLICIT ONE"), brand("B0000BEL", "AZVA"), brand("B0000FUT", "FUTURE BRAND")], tweak = (x) => x, fail = null, sales = {} } = {}) {
   const master = { updatedAt: "2026-10-09T10:09:55.000Z", brands };
-  const sourcing = new Map(buildBrandSourcingMaster({ ...(await loadInputs(local)), brandMaster: master }).brands.map((b) => [b.brand_code, b.sourcing_type]));
+  const sourcing = new Map(buildBrandSourcingMaster({ ...(await loadInputs(local)), salesSnapshots: Object.values(sales), brandMaster: master }).brands.map((b) => [b.brand_code, b.sourcing_type]));
   const calls = [];
   const production = async (method, path) => {
     calls.push(`${method} ${path}`);
     if (fail === path) throw Object.assign(new Error(`GET ${path} → HTTP 502`), { status: 502 });
+    const salesMonth = path.match(/^\/api\/ecount-sales\/monthly\?month=(\d{4}-\d{2})$/)?.[1];
+    if (salesMonth) {
+      if (sales[salesMonth]) return sales[salesMonth];
+      throw Object.assign(new Error(`GET ${path} → HTTP 404`), { status: 404 });
+    }
     if (path === "/api/brand-master") return tweak({ ok: true, updatedAt: master.updatedAt, source: "brand-master", brandCount: brands.length, brands: brands.map((b) => ({ ...b, sourcing_type: sourcing.get(b.brand_code) || null })) });
     if (path === "/api/intelligence/commercial-policy") return tweak({ ok: true, count: 1, summary: { total: 1, resolved: 1 }, policies: [explicitPolicy] });
     throw new Error(`unexpected ${method} ${path}`);
@@ -102,7 +108,8 @@ test("Production-only brands (AZVA, any new brand) resolve locally after the mir
       assert.equal(extensionView(await policy("FUTURE BRAND")), "브랜드 정책 확인 필요");
       const mirrored = await mirrorProductionBrandPolicy({ workDir: local, production: prod.production });
       assert.deepEqual(mirrored, { files: [...MIRROR_FILES], brands: 3, policies: 1 });
-      assert.deepEqual(prod.calls, ["GET /api/brand-master", "GET /api/intelligence/commercial-policy"], "read-only Production calls");
+      assert.deepEqual(prod.calls.filter((c) => !c.startsWith("GET /api/ecount-sales/monthly?month=")), ["GET /api/brand-master", "GET /api/intelligence/commercial-policy"], "read-only Production calls");
+      assert.ok(prod.calls.every((c) => c.startsWith("GET ")));
       const azva = await policy("AZVA", "Rest Stop Hoodie - Vintage Black");
       assert.equal(azva.brand.brandId, "B0000BEL");
       assert.equal(azva.fallback.sourcing_type, "WHOLESALE");
@@ -139,6 +146,31 @@ test("fail closed: Production error, malformed snapshot or sourcing mismatch lea
     assert.deepEqual(await leftovers(local), []);
   }
   await rm(local, { recursive: true, force: true });
+});
+
+// 2026-12-14 RACE JEWELRY (B0000BFM): CO-group store sales were uploaded to Production only, so Production
+// sources the brand as HYBRID while the local ecount-sales (stale) gives WHOLESALE. The mirror rebuilds
+// with Production's sales snapshots and passes; a sales read error still fails closed.
+test("sourcing uses Production sales snapshots: a CO sale only Production has gives HYBRID on both sides", async () => {
+  const local = await localWork();
+  const coSale = { month: "2026-12", importedAt: "2026-12-13T11:17:30.000Z", salesLines: [{ productName: "AZVA / Rest Stop Hoodie - Vintage Black", brandGroup: "AZV CO", quantity: 1 }] };
+  try {
+    const prod = await fakeProduction(local, { sales: { "2026-12": coSale } });
+    const now = new Date("2026-12-14T03:00:00.000Z");
+    await mirrorProductionBrandPolicy({ workDir: local, production: prod.production, now });
+    assert.deepEqual(prod.calls.filter((c) => c.includes("ecount-sales")), ["GET /api/ecount-sales/monthly?month=2026-12"], "first local month (none here) to current KST month");
+    const mirrored = JSON.parse(await readFile(join(local, "brand-sourcing-master.json"), "utf8"));
+    assert.equal(mirrored.brands.find((b) => b.brand_code === "B0000BEL").sourcing_type, "HYBRID");
+    assert.deepEqual(mirrored.sources.sales_months, ["2026-12"]);
+
+    const before = await snapshot(local);
+    const broken = await fakeProduction(local, { sales: { "2026-12": coSale }, fail: "/api/ecount-sales/monthly?month=2026-12" });
+    await assert.rejects(mirrorProductionBrandPolicy({ workDir: local, production: broken.production, now }), /HTTP 502/);
+    assert.deepEqual(await snapshot(local), before);
+    assert.deepEqual(await leftovers(local), []);
+  } finally {
+    await rm(local, { recursive: true, force: true });
+  }
 });
 
 test("multi-file replace is all-or-nothing: a failed second rename restores the first file", async () => {
@@ -231,7 +263,8 @@ test("--mirror-only: Production GETs only, no ECOUNT/upload/refresh; failures ke
   const result = await runMirrorOnly({ workDir: local, production: prod.production });
   assert.equal(result.ok, true);
   assert.deepEqual(result.mirror, { ok: true, files: [...MIRROR_FILES], brands: 3, policies: 1 });
-  assert.deepEqual(prod.calls, ["GET /api/brand-master", "GET /api/intelligence/commercial-policy"], "no refresh, no upload, no write");
+  assert.deepEqual(prod.calls.filter((c) => !c.startsWith("GET /api/ecount-sales/monthly?month=")), ["GET /api/brand-master", "GET /api/intelligence/commercial-policy"], "no refresh, no upload, no write");
+  assert.ok(prod.calls.every((c) => c.startsWith("GET ")));
   assert.ok(JSON.parse(await readFile(join(local, "brand-master.json"), "utf8")).brands.some((b) => b.brand_code === "B0000BEL"));
   // The same file lock as a full run: a held lock refuses the mirror.
   await writeFile(join(local, "ecount-inventory", ".sync-publish.lock"), JSON.stringify({ pid: process.pid, startedAt: "now" }));
