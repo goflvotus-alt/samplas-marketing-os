@@ -14,7 +14,8 @@
   "dependencies": {
     "@simplewebauthn/server": "14.1.0",
     "exceljs": "^4.4.0",
-    "jose": "6.2.12"
+    "jose": "6.2.12",
+    "pdfkit": "0.21.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

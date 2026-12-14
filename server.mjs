@@ -140,6 +140,7 @@ import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/c
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createWeeklyWorkReportScheduler } from "./scripts/weekly-work-scheduler.mjs";
+import { createWeeklyPerformanceScheduler } from "./scripts/weekly-performance-scheduler.mjs";
 import { createCrmAnalyticsCollector } from "./scripts/crm-analytics-collect.mjs";
 import { createNaverAttributionService, naverReportQuery, previousNaverReportDefault } from "./scripts/naver-attribution-service.mjs";
 
@@ -1964,6 +1965,11 @@ const server = isMainModule ? createServer(async (req, res) => {
   // Weekly work report draft (Sunday 18:00 KST, retries until Monday 12:00): armed only by WORK_DIR/weekly-work-report/config.json.
   const weeklyWorkReportTick = createWeeklyWorkReportScheduler({ workDir, env });
   setInterval(() => weeklyWorkReportTick().catch(() => console.error("[WEEKLY_WORK_REPORT] check failed")), 60000);
+  // Weekly performance PDF (Meta, NAVER, Instagram; Sunday 18:00 KST): separate state, armed only by WORK_DIR/weekly-performance-report/config.json.
+  const weeklyPerformanceTick = createWeeklyPerformanceScheduler({ workDir, env, fetchers: {
+    meta: { fetchByLevel: buildMetaAdsSummaryForWeeklyReport, fetchActualOrders: fetchCafe24ActualOrdersForWeeklyReport, fetchActualAnalytics: fetchCafe24AnalyticsForWeeklyReport },
+    naver: fetchNaverAdsPerformanceForWeeklyReport, instagram: buildInstagramRangeDataForWeeklyReport } });
+  setInterval(() => weeklyPerformanceTick().catch(() => console.error("[WEEKLY_PERFORMANCE_PDF] check failed")), 60000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
