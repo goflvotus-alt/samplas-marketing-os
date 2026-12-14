@@ -3,23 +3,24 @@ import { test } from "node:test";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
+import { activeSeasons, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
 
 const filter = JSON.stringify({ and: [
   { retailer_product_group_id: { is_any: ["1", "2"] } },
   { not: { or: [{ brand: { eq: "carnet archive" } }] } }
 ] });
 const option = (id, n, availability = "in stock") => ({
-  id, retailer_product_group_id: n, productNo: n, availability
+  id, retailer_product_group_id: n, productNo: n, availability, eligible: availability === "in stock"
 });
 
 function fixture() {
   const at = new Date().toISOString();
+  const season = activeSeasons(kstDate(new Date(at)))[0];
   const source = rows => ({ at, completeness: "COMPLETE", rows });
   const items = [option("old", "1", "out of stock"), option("new", "2"), option("sold", "2", "out of stock")];
   return {
-    ecount: source([{ productNo: "2", code: "CAR263OT001", exact: true, consignment: false, stock: 1 }]),
-    cafe24: source([{ productNo: "2", brandCode: "B00000KU", identityKey: "a", display: true, selling: true, soldOut: false }]),
+    ecount: source([{ productNo: "2", code: `CAR${season}OT001`, barcode: `CAR${season}OT001`, exact: true, consignment: false, stock: 1 }]),
+    cafe24: source([{ productNo: "2", brandCode: "B00000KU", identityKey: "a", createdDate: at, display: true, selling: true, soldOut: false }]),
     policy: source([{ brandCode: "B00000KU", commercial: "CONSIGNMENT", master: "HYBRID",
       approvedProductNumbers: ["2"], conflict: false }]),
     garage: source([]), discount: source([]),
@@ -61,7 +62,7 @@ test("holds duplicate matches, POP, mixed season, garage, applied discount, poli
     d => { d.ecount.rows[0].code = "POP263OT001"; },
     d => d.ecount.rows.push({ ...d.ecount.rows[0], code: "CAR262OT001" }),
     d => d.garage.rows.push({ productNo: "2" }),
-    d => d.discount.rows.push({ code: "CAR263OT001", applied: true }),
+    d => d.discount.rows.push({ code: d.ecount.rows[0].code, applied: true }),
     d => { d.policy.rows[0].conflict = true; },
     d => { d.policy.rows[0].approvedProductNumbers = []; },
     d => { d.meta.rows[1].productNo = "20"; }
@@ -81,7 +82,7 @@ test("day limit permits 50 and requires approval for 51", () => {
   data.policy.rows[0].approvedProductNumbers = [];
   for (let i = 100; i < 151; i++) {
     const id = String(i);
-    data.ecount.rows.push({ ...data.ecount.rows[0], productNo: id, code: "CAR263OT" + id });
+    data.ecount.rows.push({ ...data.ecount.rows[0], productNo: id, code: data.ecount.rows[0].code.slice(0, 8) + id, barcode: data.ecount.rows[0].code.slice(0, 8) + id });
     data.cafe24.rows.push({ ...data.cafe24.rows[0], productNo: id, identityKey: id });
     data.meta.rows.push(option("option-" + id, id));
     data.policy.rows[0].approvedProductNumbers.push(id);
@@ -183,12 +184,12 @@ test("initial run applies only an exact match of the approved list and binds the
   const extra = planNewCollection(data, { mode: "initial", approvedProducts: ["2", "3"] });
   assert.equal(extra.status, "LIST_MISMATCH");
   assert.deepEqual(extra.listMismatch.notPlanned, [{ productNo: "3", reason: "NOT_A_CANDIDATE" }]);
-  data.ecount.rows[0].stock = 0;
+  data.meta.rows[1].eligible = false;
   const failed = planNewCollection(data, { mode: "initial", approvedProducts: ["2"] });
-  assert.deepEqual(failed.listMismatch.notPlanned, [{ productNo: "2", reason: "ECOUNT_STOCK" }]);
-  data.ecount.rows[0].stock = 1;
+  assert.equal(failed.listMismatch.notPlanned[0].reason, "META_AD_ELIGIBILITY");
+  data.meta.rows[1].eligible = true;
   data.policy.rows[0].approvedProductNumbers.push("4");
-  data.ecount.rows.push({ ...data.ecount.rows[0], productNo: "4", code: "CAR263OT004" });
+  data.ecount.rows.push({ ...data.ecount.rows[0], productNo: "4", code: data.ecount.rows[0].code.slice(0, 8) + "004", barcode: data.ecount.rows[0].code.slice(0, 8) + "004" });
   data.cafe24.rows.push({ ...data.cafe24.rows[0], productNo: "4", identityKey: "d" });
   data.meta.rows.push(option("four", "4"));
   assert.deepEqual(planNewCollection(data, { mode: "initial", approvedProducts: ["2"] }).listMismatch.notApproved, ["4"]);
@@ -207,25 +208,26 @@ test("initial run applies only an exact match of the approved list and binds the
   assert.equal(writes, 0);
 });
 
-test("daily and initial hold unreviewed policy-less brands and products without ECOUNT stock", () => {
+test("unreviewed brands still hold while ECOUNT stock does not gate an eligible option", () => {
   const wholesale = d => Object.assign(d.policy.rows[0], { brandCode: "B0000BFV", commercial: null, master: "WHOLESALE", approvedProductNumbers: [] });
   const cases = [
-    [d => { wholesale(d); d.cafe24.rows[0].brandCode = "B0000BFV"; }, "BRAND_UNREVIEWED"],
-    [d => { d.ecount.rows[0].stock = 0; }, "ECOUNT_STOCK"],
-    [d => { d.ecount.rows[0].stock = null; }, "ECOUNT_STOCK"]
+    [d => { wholesale(d); d.cafe24.rows[0].brandCode = "B0000BFV"; }, "BRAND_UNREVIEWED"]
   ];
   for (const [change, reason] of cases) {
     const data = fixture();
     change(data);
     const plan = planNewCollection(data);
     assert.deepEqual(plan.candidates, []);
-    assert.deepEqual(plan.holds, [{ productNo: "2", reason }]);
+    assert.equal(plan.holds.find(row => row.productNo === "2").reason, reason);
   }
   const reviewed = fixture();
   wholesale(reviewed);
   reviewed.cafe24.rows[0].brandCode = "B0000BFV";
   reviewed.policy.rows[0].reviewed = true;
-  assert.deepEqual(planNewCollection(reviewed).candidates, ["2"]);
+  for (const stock of [0, null]) {
+    reviewed.ecount.rows[0].stock = stock;
+    assert.deepEqual(planNewCollection(reviewed).candidates, ["2"]);
+  }
 });
 
 test("garage collector needs a stable stated total and the preparer checks it", async () => {
@@ -242,4 +244,34 @@ test("garage collector needs a stable stated total and the preparer checks it", 
   assert.equal((await prepareSources({ ...base, garage })).garage.completeness, "COMPLETE");
   assert.equal((await prepareSources({ ...base, garage: { ...garage, total: 4 } })).garage.completeness, "PARTIAL");
   await assert.rejects(prepareSources({ ...base, garage, reviewedBrands: undefined }), /reviewed brand list/);
+});
+
+test("season rollover, KST calendar boundary and month-end clamping", () => {
+  assert.deepEqual(activeSeasons("2026-12-31"), ["263", "261"]);
+  assert.deepEqual(activeSeasons("2027-01-01"), ["271", "263"]);
+  assert.deepEqual(activeSeasons("2027-07-01"), ["273", "271"]);
+  assert.deepEqual(registrationWindow("2026-08-31T01:00:00+09:00", "2027-02-28"),
+    { registered: "2026-08-31", expires: "2027-02-28" });
+  assert.equal(registrationWindow("2026-02-30T01:00:00+09:00", "2027-02-28"), null);
+});
+
+test("date-bound exclusion requires approval, preserves just-under-six-month members and holds uncertain dates", () => {
+  const d = fixture();
+  const now = new Date("2027-02-28T03:00:00Z");
+  const code = "CAR263OT001";
+  d.ecount.rows = [{ ...d.ecount.rows[0], productNo: "1", code, barcode: code }];
+  d.cafe24.rows = [{ ...d.cafe24.rows[0], productNo: "1", createdDate: "2026-08-31T12:00:00+09:00" }];
+  for (const source of Object.values(d)) source.at = now.toISOString();
+  const expired = planNewCollection(d, { now });
+  assert.deepEqual(expired.excludedOptions, ["old"]);
+  assert.deepEqual(expired.excludedProducts, ["1"]);
+  assert.equal(expired.status, "APPROVAL_REQUIRED");
+  assert.equal(expired.expected.size, 0);
+  d.cafe24.rows[0].createdDate = "2026-09-01T12:00:00+09:00";
+  assert.deepEqual([...planNewCollection(d, { now }).expected], ["old"]);
+  d.cafe24.rows[0].createdDate = null;
+  assert.equal(planNewCollection(d, { now }).holds[0].reason, "CAFE24_REGISTRATION_UNKNOWN");
+  d.cafe24.rows[0].createdDate = "2026-08-31T12:00:00+09:00";
+  d.ecount.rows.push({ ...d.ecount.rows[0], code: "CAR271OT001", barcode: "CAR271OT001" });
+  assert.deepEqual(planNewCollection(d, { now }).excludedProducts, []);
 });

@@ -57,11 +57,10 @@ export async function prepareSources({ ecount, cafe24, garage, brand, policy, ap
     })),
     brandSourcesOverride: { brandMaster: brand, brandList: brandList ?? [], aliases: brandAliases ?? [] }
   }) : null;
-  const stockByCode = new Map((ecount.items ?? []).map(row => [row.prodCd, row.stockQuantity]));
   const links = (matching?.results ?? []).filter(row => row.ecount && row.cafe24).map(row => ({
     code: row.ecount.productCode, productNo: row.cafe24.productNo,
     exact: row.classification.startsWith("exact_"), consignment: row.ecount.consignmentCandidate,
-    stock: Number.isFinite(stockByCode.get(row.ecount.productCode)) ? stockByCode.get(row.ecount.productCode) : null
+    barcode: row.ecount.barcode
   }));
   const policyByBrand = new Map((policy.policies ?? []).map(row => [row.brand_code, row]));
   const approved = approvedCarnet.map(String);
@@ -75,7 +74,8 @@ export async function prepareSources({ ecount, cafe24, garage, brand, policy, ap
   return {
     ecount: snapshot(ecount.generatedAt, completeEcount && !!matching, links),
     cafe24: snapshot(cafe24.at, completeCafe24, (cafe24.products ?? []).map(row => ({
-      productNo: String(row.product_no), brandCode: row.brand_code,
+      productNo: String(row.product_no), brandCode: row.brand_code, name: row.product_name, createdDate: row.created_date,
+      registrationConflict: Boolean(row.updated_date && Date.parse(row.updated_date) < Date.parse(row.created_date)),
       identityKey: normalizeName(row.product_name) ? row.brand_code + "|" + normalizeName(row.product_name) : "",
       display: row.display === "T", selling: row.selling === "T",
       soldOut: row.sold_out === "F" ? false : row.sold_out === "T" ? true : null

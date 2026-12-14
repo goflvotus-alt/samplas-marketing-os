@@ -19,11 +19,16 @@ function validate(body) {
   if (body.mode === "initial" && !hex(body.approvedSha256)) return "approvedSha256";
   if (!Array.isArray(body.expected) || !body.expected.length || body.expected.some(id => typeof id !== "string" || !/^\d+$/.test(id)) ||
       new Set(body.expected).size !== body.expected.length) return "expected";
+  for (const key of ["excludedProducts", "excludedOptions"]) {
+    const values = body[key];
+    if (values !== undefined && (!Array.isArray(values) || values.some(id => typeof id !== "string" || !/^[1-9]\d*$/.test(id)) ||
+        new Set(values).size !== values.length || (body.mode === "rollback" && values.length))) return key;
+  }
   return null;
 }
 
 // meta.readSet() → { filter, ids: Set }, meta.postFilter(filter) → Graph body; productMaster() → Render's ECOUNT product master.
-export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
+export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
   const invalid = validate(body);
   if (invalid) return refuse(400, "INVALID_REQUEST", invalid);
   if (busy) return refuse(409, "BUSY");
@@ -33,28 +38,54 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
     if (sha256(body.filter) !== body.filterSha256) return refuse(400, "FILTER_SHA_MISMATCH");
     if (body.runDate !== kstDate(now())) return refuse(409, "STALE_APPROVAL");
     if (!rollback) {
-      // ECOUNT is the stock evidence of the plan: Production must hold today's complete product master.
+      // ECOUNT identity and sourcing still require today's complete product master.
       const master = await productMaster().catch(() => null);
       if (master?.complete !== true || !master.fetchedAt || kstDate(new Date(master.fetchedAt)) !== body.runDate) return refuse(409, "ECOUNT_STALE");
     }
     const live = await meta.readSet();
     // A finished or concurrent run has already changed the live filter, so a repeat is refused here.
     if (sha256(live.filter) !== body.currentFilterSha256) return refuse(409, "FILTER_CHANGED");
+    const { excludedProducts = [], excludedOptions = [] } = body;
     let shapeOk;
     try {
-      shapeOk = rollback ? sameFilter(body.filter, JSON.stringify(filterParts(live.filter).original))
-        : appendVerifiedNumbers(live.filter, filterParts(body.filter).added) === body.filter;
+      if (rollback) {
+        filterParts(body.filter);
+        const saved = await findBackup?.(body.filterSha256, body.currentFilterSha256);
+        shapeOk = saved ? saved.productSetId === productSetId && saved.filter === body.filter &&
+          isDeepStrictEqual(new Set(saved.members), new Set(body.expected))
+          : !findBackup && !filterParts(live.filter).excluded.length &&
+            sameFilter(body.filter, JSON.stringify(filterParts(live.filter).original));
+      } else {
+        const { added } = filterParts(body.filter);
+        shapeOk = appendVerifiedNumbers(live.filter, added, excludedProducts) === body.filter;
+      }
     } catch { shapeOk = false; }
     if (!shapeOk) return refuse(409, "FILTER_SHAPE");
     const approval = approvalSha256({ mode: body.mode, runDate: body.runDate, currentFilter: live.filter, filter: body.filter, expected: body.expected,
-      approvedSha256: rollback ? null : body.approvedSha256 ?? null, sourcesSha256: rollback ? null : body.sourcesSha256 });
+      approvedSha256: rollback ? null : body.approvedSha256 ?? null, sourcesSha256: rollback ? null : body.sourcesSha256,
+      excludedProducts, excludedOptions });
     if (approval !== body.approval) return refuse(409, "APPROVAL_MISMATCH");
     const expected = new Set(body.expected);
-    // An apply never drops a current member; a rollback returns to exactly the backed-up members.
-    if (!rollback && [...live.ids].some(id => !expected.has(id))) return refuse(409, "WOULD_REMOVE_MEMBERS");
+    if (!rollback) {
+      const dropped = new Set(excludedProducts);
+      const approvedOptions = new Set(excludedOptions);
+      if (dropped.size) {
+        const groups = new Set();
+        const optionIds = new Set();
+        for (const [id, group] of live.groups ?? []) if (dropped.has(group) && live.ids.has(id)) {
+          groups.add(group);
+          optionIds.add(id);
+        }
+        if (!isDeepStrictEqual(groups, dropped) || !isDeepStrictEqual(optionIds, approvedOptions)) {
+          return refuse(409, "EXCLUSIONS_CHANGED");
+        }
+      }
+      const removed = new Set([...live.ids].filter(id => !expected.has(id)));
+      if (!isDeepStrictEqual(removed, approvedOptions)) return refuse(409, "WOULD_REMOVE_MEMBERS");
+    }
     const baseline = rollback ? expected : live.ids;
     const record = { at: now().toISOString(), productSetId, mode: body.mode, approval, filter: live.filter, sha256: sha256(live.filter),
-      members: [...live.ids].sort(), proposedSha256: body.filterSha256 };
+      members: [...live.ids].sort(), excludedProducts, excludedOptions, proposedSha256: body.filterSha256 };
     const backup = await saveBackup(record);
 
     const settle = async () => {
@@ -63,7 +94,7 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
         if (i) await wait(verifyDelayMs); // set membership follows a filter change with some delay
         last = await meta.readSet();
         if (!sameFilter(last.filter, body.filter)) return { ok: false, filterApplied: false, last };
-        const comparison = compareMembers(baseline, expected, last.ids);
+        const comparison = compareMembers(baseline, expected, last.ids, excludedOptions);
         if (comparison.ok) return { ok: true, comparison, last };
         last.comparison = comparison;
       }
@@ -74,10 +105,12 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       const reply = await meta.postFilter(body.filter);
       if (reply?.success !== true && reply?.id !== productSetId) throw new Error("Meta did not acknowledge the filter update");
     } catch (error) { writeError = error.message; }
-    if (!writeError) verified = await settle();
+    if (!writeError) {
+      try { verified = await settle(); } catch (error) { writeError = error.message; }
+    }
     if (verified?.ok) {
       const { removed, missing, unexpected } = verified.comparison;
-      return { ok: true, httpStatus: 200, status: "VERIFIED", backup, record, members: verified.last.ids.size, removed: removed.length, missing: missing.length, unexpected: unexpected.length };
+      return { ok: true, httpStatus: 200, status: "VERIFIED", backup, record, members: verified.last.ids.size, approvedRemoved: excludedOptions.length, removed: removed.length, missing: missing.length, unexpected: unexpected.length };
     }
     // Failure: put the backed-up filter back when Meta's filter is no longer the original, and prove the members returned.
     const current = await meta.readSet().catch(() => null);
