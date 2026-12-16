@@ -1,0 +1,77 @@
+# PROMOTION ANALYTICS STEP 6-A: D+n performance snapshot collection
+
+`scripts/promotion-snapshot-collect.mjs` → `collectPerformanceSnapshot({ storePath, upstream, gate, campaignId, point, now, limits })`.
+
+It collects one D+n reporting point of a campaign through the existing engines:
+- STEP 3 coupon: `collectCouponPerformance`;
+- STEP 4 CRM: `collectCrmConversion`.
+
+Both results are stored together as `coupon-usage-v1` and `crm-conversion-v1` snapshots, only when everything is verified.
+
+It is not a scheduler and not an HTTP route:
+- Nothing starts it: there is no server registration, timer or MCP tool. STEP 6-B will call it.
+- No caller value other than `campaignId` and `point` (`D+n`) is accepted.
+- The `asOf` is the point's own time from `reportingPoints(campaignStartAt, [n])`. It is never "now" and never a caller time.
+
+## Flow
+1. **Store read (read-only, closed before any network call).**
+   - Campaign, audience and initial BASELINE are read through `readObservationInput`, the same function the dashboard observation uses.
+   - A fingerprint is taken of everything the result depends on: the campaign row, its coupons, its audience rows and their changes, all `baseline_members` rows, the BASELINE snapshots, and this point's `coupon-usage-v1` / `crm-conversion-v1` rows.
+2. **Refusals before any Cafe24 read.**
+
+| Code | Cause |
+|---|---|
+| `INVALID_CAMPAIGN_ID` / `INVALID_POINT` | input format (`D+n` only: no BASELINE, no DAILY) |
+| `LIMITS_ABOVE_APPROVED` | limits above 20 customers / 300 calls / 90 s |
+| `ALREADY_COLLECTED` (status) | both rows exist, written by this collector, `COMPLETE`, revision 1 |
+| `EXISTING_SNAPSHOT_NEEDS_REVIEW` | any other existing row: one side only, another source, not `COMPLETE`, several revisions. Never repaired automatically |
+| `CAMPAIGN_STATUS_NOT_COLLECTABLE` | status other than `ACTIVE` / `ENDED` |
+| `POINT_NOT_A_REPORTING_POINT` / `POINT_AFTER_FOLLOW_UP_WINDOW` | point not in `reportingWindows`, or past campaign end + 90 days |
+| `NO_COUPON_CAMPAIGN` / `MULTI_COUPON_CAMPAIGN` / `AUDIENCE_OUTSIDE_CAMPAIGN_COUPON` | only single-coupon campaigns: the snapshot key holds one coupon result |
+| `AUDIENCE_NOT_IMPORTED` / `CAMPAIGN_TOO_LARGE` | no customers / more than 20 |
+| `BASELINE_NOT_VERIFIED` | initial BASELINE status is not `STORED` (the dashboard's `baselineOf`) |
+| `NOT_DUE` (status) | before the point's time |
+| `POINT_PASSED_GRACE` | more than `COLLECT_GRACE_MS` (1 h) after the point. A passed D+0 is never back-filled |
+
+3. **Live collection.**
+   - `collectLiveObservation` runs on the shared gate with key `snapshot:<campaign>:<point>`. It cannot be joined.
+   - It runs the STEP 3 and STEP 4 engines at the point's `asOf`, under the dashboard budget (300 calls, 90 s), with the two independent coupon ledger reads compared (`ledgerAgreement`).
+   - When the gate is busy (a dashboard observation or another collection is running), the result is `BUSY` and nothing is read. Runs are never merged, so two different `asOf` are never one run.
+4. **Save conditions.** All must hold, otherwise the result is `NOT_SAVED` with `reasons`:
+   - The run started and ended inside `[asOf, asOf + 1 h]`, and each engine's `readTiming` is `AT_POINT` or `WITHIN_GRACE` (`COLLECTION_LATE`, `*_READ_LATE`).
+   - Coupon and CRM `readCompleteness` and `completeness` are `COMPLETE`, and so are the overall ones. `PARTIAL`, `UNVERIFIED`, `INCONSISTENT` and `UNAVAILABLE` all block.
+   - `ledgerAgreement` is `SAME`. `DIFFERENT` and `UNKNOWN` block.
+   - Budget and time are not reached (`BUDGET_REACHED`, `TIME_EXCEEDED`).
+   - Required aggregates are present (`COUPON_FIGURES_MISSING`, `CRM_FIGURES_MISSING`):
+     - coupon: counts, usage rate, linked/valid order counts and amounts, with `unknownUsageCount` 0;
+     - CRM: eligible, observed and purchasing counts, conversion rate, order count, paid amount, first-purchase count, `unverifiedCustomerCount` 0, and every status `COMPLETE`.
+
+   Figures that are null for a normal reason keep that meaning. Examples: repeat windows not matured, average days to repeat, a group without customers, `causalLift`. Nothing unknown is turned into 0.
+5. **One write transaction.** The store is opened for writing, and inside one `BEGIN IMMEDIATE` (`tx`):
+   - The fingerprint is compared again (`STORE_CHANGED_DURING_COLLECTION`).
+   - The point's rows must still be empty.
+   - The save time must still be inside the grace.
+   - Then `savePerformanceSnapshot` (coupon) and `saveSnapshot` (CRM) join the same transaction, and both must be revision 1.
+   - Any failure rolls back both (`SAVE_FAILED_ROLLED_BACK`).
+   - No network call happens while the transaction is open.
+
+## Stored data
+- Only `performancePayload` / `crmPayload` aggregates are stored. `saveSnapshot` refuses member IDs, and an order ID pattern in either payload is refused before the write.
+- `as_of` is the point time. The row's `collected_at` is the save time. `payload.collectedAt` (and `collectionStartedAt` for CRM) is the read time.
+- The returned object carries fixed codes, times and revisions only: no ID, no raw response, no error text.
+- Campaign, coupons, audience, BASELINE and `baseline_members` are never written.
+
+## Duplicates and concurrency
+- A point is collected once. After a successful save, later calls get `ALREADY_COLLECTED` without any Cafe24 read. No new revision is added, even though the read time (and so the payload hash) would differ.
+- One gate per process, shared with `createPromotionDashboardApi({ gate })`. While either one runs, the other is refused (`BUSY` / 429).
+- The write transaction re-checks the point's rows, so a second process cannot add a second pair either.
+- Manual revision handling (`saveSnapshot`, `savePerformanceSnapshot`) is unchanged.
+
+## Not in STEP 6-A
+- No scheduler, no `server.mjs` wiring, no production run.
+- No multi-coupon campaigns, campaigns without a coupon, or campaigns with more than 20 customers.
+- No schema change.
+- STEP 6-B must:
+  - create one `createObservationGate()` in `server.mjs` and pass it to both the dashboard and the collector;
+  - call the collector inside each point's grace (for the first campaign, `garage-receipt-final`: D+7 2026-12-18 15:25:23 KST, D+14, D+30, D+60, D+90);
+  - define how `NOT_SAVED` / `BUSY` within the grace is retried, and what is reported when the grace passes.

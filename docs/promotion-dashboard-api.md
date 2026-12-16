@@ -61,7 +61,7 @@ Every response sends `Cache-Control: no-store`.
 | 400 | `QUERY_NOT_ACCEPTED`, `INVALID_CAMPAIGN_ID` | query parameter given, or invalid campaign ID |
 | 404 | `NOT_FOUND`, `CAMPAIGN_NOT_FOUND` | unknown route or campaign |
 | 422 | `AUDIENCE_NOT_IMPORTED`, `BASELINE_NOT_STORED`, `CAMPAIGN_END_NOT_SET`, `CAMPAIGN_NOT_STARTED`, `FOLLOW_UP_WINDOW_ENDED`, `CAMPAIGN_TOO_LARGE` | observation refused before any Cafe24 call |
-| 429 | `OBSERVATION_BUSY` | another campaign's observation is running |
+| 429 | `OBSERVATION_BUSY` | another campaign's observation, or a snapshot collection on the same gate, is running |
 | 503 | `STORE_UNAVAILABLE`, `STORE_SCHEMA_MISMATCH` | store missing, or its schema version or tables differ |
 | 500 | `INTERNAL_ERROR` | anything else (the log line names the error class only) |
 
@@ -145,6 +145,8 @@ The observation reads these figures:
   - The elapsed time is also checked when the observation ends. A last call that started before the deadline and ended after it sets `timeExceeded`. `meta` then adds `observation time limit exceeded: figures are not final` and is at least `PARTIAL`.
   - A refused call adds `observation read budget reached: figures are not final`. The engines report `PARTIAL` or null for what was not read.
 - One observation at a time. A second request for the same campaign joins the running read (same `asOf`). A request for another campaign gets 429.
+- STEP 6-A: the live part is `collectLiveObservation` and the store part is `readObservationInput`. Both are shared with the snapshot collector (`docs/promotion-snapshot-collect.md`).
+- A gate passed to `createPromotionDashboardApi({ gate })` is shared with that collector. While the collector runs, a dashboard observation gets 429 `OBSERVATION_BUSY`. Responses and routes are unchanged, and the observation still saves nothing.
 - `data.load` reports `customerCount`, `upstreamCalls`, `elapsedMs`, the limits, `timeExceeded` and `budgetReached` (a refused call or `timeExceeded`).
 - **BASELINE groups apart:** `data.baseline` (`status`, `completeness`, `unverified`, classification counts) and `meta.baselineStatus` give the state of the BASELINE groups (`crm.performance.byBaseline`). They do not change the purchase figures' own statuses or `meta.completeness`.
 
