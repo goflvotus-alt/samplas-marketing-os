@@ -47,14 +47,15 @@ class DiagnosticError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 
-function check(name, result, detail = {}) { return { name, result, ...detail }; }
+function check(name, result, detail = {}) { return { name, ...detail, result: result ?? detail.result }; }
 
 function summarize(checks) {
   const results = checks.map(c => c.result);
   const result = results.includes("FAIL") ? "FAIL" : results.includes("UNAVAILABLE") ? "UNAVAILABLE"
     : results.every(r => r === "SKIPPED") ? "SKIPPED" : "PASS";
-  // A SKIPPED check was read (e.g. a disabled scheduler); only UNAVAILABLE lowers completeness.
-  const missing = results.filter(r => r === "UNAVAILABLE").length;
+  // A SKIPPED check was read (e.g. a disabled scheduler). UNAVAILABLE lowers completeness, and so does an API check
+  // whose data was not verified (error, wrong shape, PARTIAL / UNVERIFIED / INCONSISTENT...), even when it is a FAIL.
+  const missing = checks.filter(c => c.result === "UNAVAILABLE" || (c.dataStatus !== undefined && c.dataStatus !== "VERIFIED")).length;
   const completeness = !missing ? "COMPLETE" : missing === results.length ? "UNAVAILABLE" : "PARTIAL";
   return { result, completeness };
 }
@@ -182,30 +183,48 @@ function compareRows(backup, store) {
   return removed ? { relation: "CHANGED", tables } : { relation: "SOURCE_AHEAD", tables, addedRowsVerified: false };
 }
 
-function backups({ workDir }, store = null) {
+// The backups folder must be a real folder inside the analytics folder (no symbolic link to elsewhere). Newest first.
+function listBackups(workDir) {
   const analyticsDir = join(workDir, "promotion-analytics");
   const dir = join(analyticsDir, "backups");
-  const checks = [];
   let dirStat;
-  try { dirStat = lstatSync(dir); } catch { return { checks: [check("backupFolder", "UNAVAILABLE", { status: "MISSING" })] }; }
-  // The folder itself must be a real folder inside the analytics folder (no symbolic link to elsewhere).
+  try { dirStat = lstatSync(dir); } catch { return { status: "MISSING" }; }
   let real = false;
   try { real = !lstatSync(analyticsDir).isSymbolicLink() && dirStat.isDirectory() && !dirStat.isSymbolicLink() && inside(realpathSync(dir), realpathSync(analyticsDir)); } catch { /* not real */ }
-  if (!real) return { checks: [check("backupFolder", "FAIL", { status: "NOT_A_REAL_FOLDER" })] };
+  if (!real) return { status: "NOT_A_REAL_FOLDER" };
   const names = readdirSync(dir);
-  const ignored = names.filter(n => !BACKUP_NAME.test(n)).length;
-  const candidates = names.filter(n => BACKUP_NAME.test(n)).sort().reverse();
+  return { status: "OK", dir, ignored: names.filter(n => !BACKUP_NAME.test(n)).length, candidates: names.filter(n => BACKUP_NAME.test(n)).sort().reverse() };
+}
+
+// One backup file: a regular file within the size limit is opened read-only through inspectStore; anything else is
+// reported with its status and never opened.
+function readBackup(dir, name) {
+  const path = join(dir, name);
+  let st;
+  try { st = lstatSync(path); } catch { return { entry: { name }, status: "MISSING" }; }
+  const createdAt = new Date(name.slice(20, 30) + "T" + name.slice(31, 43).replace(/^(\d{2})-(\d{2})-(\d{2})-(\d{3})$/, "$1:$2:$3.$4") + "Z").toISOString();
+  const entry = { name, createdAt, modifiedAt: new Date(st.mtimeMs).toISOString(), bytes: st.size };
+  if (st.isSymbolicLink() || !st.isFile()) return { entry, status: "NOT_A_REGULAR_FILE" };
+  if (st.size > LIMITS.maxBackupBytes) return { entry, status: "TOO_LARGE" };
+  const store = inspectStore(path);
+  return { entry, status: store.status, store };
+}
+
+function backups({ workDir }, store = null) {
+  const checks = [];
+  const folder = listBackups(workDir);
+  if (folder.status === "MISSING") return { checks: [check("backupFolder", "UNAVAILABLE", { status: "MISSING" })] };
+  if (folder.status !== "OK") return { checks: [check("backupFolder", "FAIL", { status: folder.status })] };
+  const { candidates, ignored } = folder;
   const source = store ?? database({ workDir }).store;
   const list = [];
   for (const name of candidates.slice(0, LIMITS.maxBackups)) {
-    const path = join(dir, name);
-    let st;
-    try { st = lstatSync(path); } catch { continue; }
-    const createdAt = new Date(name.slice(20, 30) + "T" + name.slice(31, 43).replace(/^(\d{2})-(\d{2})-(\d{2})-(\d{3})$/, "$1:$2:$3.$4") + "Z").toISOString();
-    const entry = { name, createdAt, modifiedAt: new Date(st.mtimeMs).toISOString(), bytes: st.size };
-    if (st.isSymbolicLink() || !st.isFile()) { list.push(check(name, "FAIL", { ...entry, status: "NOT_A_REGULAR_FILE" })); continue; }
-    if (st.size > LIMITS.maxBackupBytes) { list.push(check(name, "UNAVAILABLE", { ...entry, status: "TOO_LARGE" })); continue; }
-    const b = inspectStore(path);
+    const r = readBackup(folder.dir, name);
+    const entry = r.entry;
+    if (r.status === "MISSING") continue;
+    if (r.status === "NOT_A_REGULAR_FILE") { list.push(check(name, "FAIL", { ...entry, status: r.status })); continue; }
+    if (r.status === "TOO_LARGE") { list.push(check(name, "UNAVAILABLE", { ...entry, status: r.status })); continue; }
+    const b = r.store;
     if (b.status !== "OK") { list.push(check(name, b.status === "SCHEMA_MISMATCH" ? "FAIL" : "UNAVAILABLE", { ...entry, status: b.status })); continue; }
     const cmp = source.status === "OK" ? compareRows(b, source) : { relation: "STORE_UNAVAILABLE" };
     // FAIL only for a damaged backup or a different schema. The relation to the store is information: SOURCE_AHEAD is the
@@ -335,59 +354,123 @@ async function callApi(ctx, path, timeoutMs, runSignal) {
   } finally { clearTimeout(timer); runSignal?.removeEventListener("abort", stop); }
 }
 
-const callSummary = r => ({ httpStatus: r.status, ms: r.ms, ok: r.body?.ok === true, error: r.error ?? (typeof r.body?.error === "string" ? r.body.error.slice(0, 40) : null),
-  completeness: typeof r.body?.meta?.completeness === "string" ? r.body.meta.completeness : null });
+// API states as produced by promotion-dashboard-api (CALC_ORDER) and its ledgerAgreement values. Anything else is
+// reported as null, never passed through.
+const API_COMPLETENESS = ["COMPLETE", "UNVERIFIED", "PARTIAL", "INCONSISTENT", "UNAVAILABLE"];
+const LEDGER_AGREEMENT = ["SAME", "DIFFERENT", "UNKNOWN"];
+const BASELINE_STATUS = ["STORED", ...API_COMPLETENESS];
+const API_ERROR = /^[A-Z][A-Z0-9_]{2,39}$/;
+const oneOf = (list, v) => (list.includes(v) ? v : null);
+
+// Transport only. Error text from the API is kept only when it is an error code (e.g. BASELINE_NOT_STORED).
+const callSummary = r => ({ httpStatus: r.status, ms: r.ms, ok: r.body?.ok === true,
+  error: r.error ?? (typeof r.body?.error === "string" ? (API_ERROR.test(r.body.error) ? r.body.error : "OTHER") : null),
+  completeness: oneOf(API_COMPLETENESS, r.body?.meta?.completeness) });
+
+// HTTP 200 is not enough. PASS needs ok:true, the expected data shape and meta.completeness COMPLETE, and none of the
+// extra issues. INCONSISTENT (and any issue marked fail) is FAIL; PARTIAL, UNVERIFIED, UNAVAILABLE, a missing or
+// unknown completeness and every other issue are UNAVAILABLE (not verified), which keeps the diagnostic from COMPLETE.
+function apiResult(r, shapeOk, issues = []) {
+  if (r.status === null) return { result: "UNAVAILABLE", dataStatus: "NO_RESPONSE" };
+  if (r.status !== 200 || r.body?.ok !== true) return { result: "FAIL", dataStatus: "API_ERROR" };
+  if (!shapeOk) return { result: "FAIL", dataStatus: "SHAPE_INVALID" };
+  const completeness = oneOf(API_COMPLETENESS, r.body?.meta?.completeness);
+  const all = [...(completeness === "COMPLETE" ? [] : [{ code: completeness ? `API_${completeness}` : "API_COMPLETENESS_MISSING", fail: completeness === "INCONSISTENT" }]), ...issues];
+  if (!all.length) return { result: "PASS", dataStatus: "VERIFIED" };
+  return { result: all.some(i => i.fail) ? "FAIL" : "UNAVAILABLE", dataStatus: "NOT_VERIFIED", issues: all.map(i => i.code) };
+}
+const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// Store and backups before vs after the API calls, with one formula (schemaHash + logical-v1). PASS only when every
+// side was fully read and nothing differs; any difference is FAIL; anything unread is UNAVAILABLE (unknown).
+function dataUnchanged(beforeStore, beforeBackups, ctx) {
+  const after = database(ctx).store, afterBackups = backupDigest(ctx);
+  const read = s => s.status === "OK" && typeof s.logicalHash === "string" && typeof s.schemaHash === "string";
+  const storeSame = read(beforeStore) && read(after) ? beforeStore.logicalHash === after.logicalHash && beforeStore.schemaHash === after.schemaHash : null;
+  const backupsSame = sameBackups(beforeBackups, afterBackups);
+  const result = storeSame === false || backupsSame === false ? "FAIL" : storeSame === null || backupsSame === null ? "UNAVAILABLE" : "PASS";
+  return check("dataUnchanged", result, { storeUnchanged: storeSame, backupsUnchanged: backupsSame,
+    storeLogicalHashBefore: beforeStore.logicalHash ?? null, storeLogicalHashAfter: after.logicalHash ?? null,
+    backupsReadBefore: beforeBackups.status, backupsReadAfter: afterBackups.status, backupFilesCompared: backupsSame === null ? null : beforeBackups.files.length });
+}
 
 async function promotionApi(ctx, { campaignId, observe }, signal) {
   if (!Number.isInteger(ctx.port) || ctx.port < 1 || ctx.port > 65535) return { checks: [check("loopback", "UNAVAILABLE", { status: "PORT_NOT_SET" })] };
   const P = "/api/promotion-analytics/campaigns";
   const checks = [];
-  const before = database(ctx).store, beforeBackups = backupHashes(ctx);
+  const before = database(ctx), beforeBackups = backupDigest(ctx);
+  // The store's own state counts: an unchanged hash of a damaged or mismatched store is no PASS.
+  checks.push(...before.checks.filter(c => c.name !== "baseline").map(c => ({ ...c, name: `store.${c.name}` })));
   const list = await callApi(ctx, P, LIMITS.apiTimeoutMs, signal);
-  const campaigns = Array.isArray(list.body?.data?.campaigns) ? list.body.data.campaigns : null;
-  checks.push(check("campaigns", list.status === 200 && campaigns ? "PASS" : list.status === null ? "UNAVAILABLE" : "FAIL", { ...callSummary(list), campaignCount: campaigns?.length ?? null }));
+  const campaignsRaw = list.status === 200 && list.body?.ok === true && Array.isArray(list.body?.data?.campaigns) ? list.body.data.campaigns : null;
+  const campaigns = campaignsRaw?.every(c => isObj(c) && typeof c.campaignId === "string") ? campaignsRaw : null;
+  checks.push(check("campaigns", null, { ...apiResult(list, !!campaigns), ...callSummary(list), campaignCount: campaigns?.length ?? null }));
   if (!campaigns?.some(c => c.campaignId === campaignId)) {
     checks.push(check("campaign", campaigns ? "FAIL" : "UNAVAILABLE", { status: campaigns ? "NOT_REGISTERED" : "LIST_UNAVAILABLE" }));
     return { checks };
   }
   const base = `${P}/${encodeURIComponent(campaignId)}`;
   const detail = await callApi(ctx, base, LIMITS.apiTimeoutMs, signal);
-  const b = detail.body?.data?.baseline;
-  checks.push(check("detail", detail.status === 200 ? "PASS" : detail.status === null ? "UNAVAILABLE" : "FAIL", { ...callSummary(detail),
-    baselineStatus: typeof b?.status === "string" ? b.status : null, baselineRevision: intOrNull(b?.revision),
+  const b = isObj(detail.body?.data?.baseline) ? detail.body.data.baseline : null;
+  const baselineStatus = oneOf(BASELINE_STATUS, b?.status);
+  checks.push(check("detail", null, { ...apiResult(detail, isObj(detail.body?.data?.campaign) && !!baselineStatus,
+    baselineStatus && baselineStatus !== "STORED" ? [{ code: `BASELINE_${baselineStatus}`, fail: baselineStatus === "INCONSISTENT" }] : []), ...callSummary(detail),
+    baselineStatus, baselineRevision: intOrNull(b?.revision),
     initialMemberStatus: b?.initialMemberStatus ? { BUYER: intOrNull(b.initialMemberStatus.BUYER), NON_BUYER: intOrNull(b.initialMemberStatus.NON_BUYER), UNVERIFIED: intOrNull(b.initialMemberStatus.UNVERIFIED) } : null }));
   const history = await callApi(ctx, `${base}/history`, LIMITS.apiTimeoutMs, signal);
-  const snaps = Array.isArray(history.body?.data?.snapshots) ? history.body.data.snapshots : null;
-  checks.push(check("history", history.status === 200 ? "PASS" : history.status === null ? "UNAVAILABLE" : "FAIL", { ...callSummary(history),
-    snapshotCount: snaps?.length ?? null, performanceSnapshotCount: snaps ? snaps.filter(s => s.point !== "BASELINE").length : null }));
+  const snapsRaw = Array.isArray(history.body?.data?.snapshots) ? history.body.data.snapshots : null;
+  const snaps = snapsRaw?.every(x => isObj(x) && typeof x.point === "string") ? snapsRaw : null;
+  // Stored snapshots keep their own completeness; the count of non-COMPLETE ones is shown, the listing itself is judged.
+  checks.push(check("history", null, { ...apiResult(history, !!snaps), ...callSummary(history),
+    snapshotCount: snaps?.length ?? null, performanceSnapshotCount: snaps ? snaps.filter(x => x.point !== "BASELINE").length : null,
+    notCompleteSnapshotCount: snaps ? snaps.filter(x => x.completeness !== "COMPLETE").length : null }));
   if (observe !== true) checks.push(check("observation", "SKIPPED", { status: "NOT_REQUESTED" }));
   else {
     const obs = await callApi(ctx, `${base}/observation`, LIMITS.observationTimeoutMs, signal);
     const d = obs.body?.data, m = obs.body?.meta, crm = d?.crm?.performance;
-    checks.push(check("observation", obs.status === 200 ? "PASS" : obs.status === null ? "UNAVAILABLE" : "FAIL", { ...callSummary(obs),
-      ledgerAgreement: typeof m?.ledgerAgreement === "string" ? m.ledgerAgreement : null, baselineStatus: typeof m?.baselineStatus === "string" ? m.baselineStatus : null,
-      crm: crm ? { eligibleCustomerCount: intOrNull(crm.eligibleCustomerCount), purchasingCustomerCount: intOrNull(crm.purchasingCustomerCount),
+    const ledgerAgreement = oneOf(LEDGER_AGREEMENT, m?.ledgerAgreement), obsBaseline = oneOf(BASELINE_STATUS, m?.baselineStatus);
+    const load = isObj(d?.load) ? d.load : null;
+    const issues = [
+      ...(ledgerAgreement === "DIFFERENT" ? [{ code: "LEDGER_DIFFERENT", fail: true }] : ledgerAgreement === "UNKNOWN" ? [{ code: "LEDGER_UNKNOWN" }] : []),
+      ...(obsBaseline && obsBaseline !== "STORED" ? [{ code: `BASELINE_${obsBaseline}`, fail: obsBaseline === "INCONSISTENT" }] : []),
+      ...(load?.budgetReached === true ? [{ code: "BUDGET_REACHED" }] : []), ...(load?.timeExceeded === true ? [{ code: "TIME_EXCEEDED" }] : [])];
+    const verdict = apiResult(obs, isObj(d?.crm) && !!load && !!ledgerAgreement && !!obsBaseline, issues);
+    const crmCompleteness = oneOf(API_COMPLETENESS, d?.crm?.completeness);
+    checks.push(check("observation", null, { ...verdict, ...callSummary(obs), ledgerAgreement, baselineStatus: obsBaseline,
+      // Figures are verified only when the whole observation passed and the CRM part itself is COMPLETE.
+      crm: isObj(crm) ? { completeness: crmCompleteness, figuresVerified: verdict.result === "PASS" && crmCompleteness === "COMPLETE",
+        eligibleCustomerCount: intOrNull(crm.eligibleCustomerCount), purchasingCustomerCount: intOrNull(crm.purchasingCustomerCount),
         purchaseConversionRate: Number.isFinite(crm.purchaseConversionRate) ? crm.purchaseConversionRate : null } : null,
-      coupons: Array.isArray(d?.coupons) ? d.coupons.slice(0, 20).map(k => ({ couponNo: String(k.couponNo ?? "").slice(0, 20), completeness: typeof k.completeness === "string" ? k.completeness : null,
+      coupons: Array.isArray(d?.coupons) ? d.coupons.filter(isObj).slice(0, 20).map(k => ({ couponNo: String(k.couponNo ?? "").replace(/[^0-9]/g, "").slice(0, 20), completeness: oneOf(API_COMPLETENESS, k.completeness),
+        figuresVerified: verdict.result === "PASS" && k.completeness === "COMPLETE",
         couponUsageRate: Number.isFinite(k.performance?.couponUsageRate) ? k.performance.couponUsageRate : null })) : null,
-      load: d?.load ? { upstreamCalls: intOrNull(d.load.upstreamCalls), elapsedMs: intOrNull(d.load.elapsedMs), timeExceeded: d.load.timeExceeded === true, budgetReached: d.load.budgetReached === true } : null }));
+      load: load ? { upstreamCalls: intOrNull(load.upstreamCalls), elapsedMs: intOrNull(load.elapsedMs), timeExceeded: load.timeExceeded === true, budgetReached: load.budgetReached === true } : null }));
   }
-  const after = database(ctx).store, afterBackups = backupHashes(ctx);
-  const sameStore = before.status === "OK" && after.status === "OK" ? before.logicalHash === after.logicalHash : null;
-  const sameBackups = JSON.stringify(beforeBackups) === JSON.stringify(afterBackups);
-  checks.push(check("dataUnchanged", sameStore === null ? "UNAVAILABLE" : sameStore && sameBackups ? "PASS" : "FAIL",
-    { storeLogicalHashBefore: before.logicalHash ?? null, storeLogicalHashAfter: after.logicalHash ?? null, backupsUnchanged: sameBackups }));
+  checks.push(dataUnchanged(before.store, beforeBackups, ctx));
   return { checks };
 }
 
-function backupHashes(ctx) {
-  const dir = join(ctx.workDir, "promotion-analytics", "backups");
-  try {
-    return readdirSync(dir).filter(n => BACKUP_NAME.test(n)).sort().map(n => {
-      const st = lstatSync(join(dir, n));
-      return [n, st.size, st.mtimeMs];
-    });
-  } catch { return null; }
+// Before/after digest of the backups for check_promotion_api: per file the schemaHash and logical-v1 hash, read with
+// the same folder, symbolic-link, count and size rules as check_backup_integrity. comparable is false when any file
+// could not be read or the count limit was passed: then "unchanged" cannot be stated. Row sets are dropped at once.
+function backupDigest(ctx) {
+  const folder = listBackups(ctx.workDir);
+  // No backups folder is a known state (nothing to read), compared as such; a folder that is not real is unknown.
+  if (folder.status === "MISSING") return { comparable: true, status: "MISSING", files: [] };
+  if (folder.status !== "OK") return { comparable: false, status: folder.status };
+  if (folder.candidates.length > LIMITS.maxBackups) return { comparable: false, status: "NOT_ALL_READ" };
+  const files = folder.candidates.map(name => {
+    const r = readBackup(folder.dir, name);
+    return r.status === "OK" ? { name, schemaHash: r.store.schemaHash, logicalHash: r.store.logicalHash } : { name, status: r.status };
+  });
+  const comparable = files.every(f => typeof f.schemaHash === "string" && typeof f.logicalHash === "string");
+  return { comparable, status: comparable ? "OK" : "NOT_ALL_READ", files };
+}
+
+// true / false only when both sides were fully read; otherwise null (unknown), never "same" from two failures.
+function sameBackups(a, b) {
+  if (!a.comparable || !b.comparable) return null;
+  return a.status === b.status && JSON.stringify(a.files) === JSON.stringify(b.files);
 }
 
 // ---- engine ------------------------------------------------------------------------------------------------------

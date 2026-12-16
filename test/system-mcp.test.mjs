@@ -51,8 +51,8 @@ async function setup(t, { authMode = "oauth", configured = true, withWorkDir = t
     const u = req.url;
     if (u === "/api/promotion-analytics/campaigns") return send({ ok: true, data: { campaigns: [{ campaignId: "demo-crm" }] }, meta: { completeness: "COMPLETE" } });
     if (u.endsWith("/history")) return send({ ok: true, data: { snapshots: [] }, meta: { completeness: "COMPLETE" } });
-    if (u.endsWith("/observation")) return send({ ok: true, data: { crm: { performance: { eligibleCustomerCount: 1, purchasingCustomerCount: 0, purchaseConversionRate: 0, members: [MEMBER] } } }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } });
-    if (u === "/api/promotion-analytics/campaigns/demo-crm") return send({ ok: true, data: { baseline: { status: "STORED", revision: 1, initialMemberStatus: { BUYER: 1, NON_BUYER: 0, UNVERIFIED: 0 } } }, meta: { completeness: "COMPLETE" } });
+    if (u.endsWith("/observation")) return send({ ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 1, purchasingCustomerCount: 0, purchaseConversionRate: 0, members: [MEMBER] } }, load: { upstreamCalls: 3, elapsedMs: 10, timeExceeded: false, budgetReached: false } }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } });
+    if (u === "/api/promotion-analytics/campaigns/demo-crm") return send({ ok: true, data: { campaign: { campaignId: "demo-crm" }, baseline: { status: "STORED", revision: 1, initialMemberStatus: { BUYER: 1, NON_BUYER: 0, UNVERIFIED: 0 } } }, meta: { completeness: "COMPLETE" } });
     res.writeHead(404, { "Content-Type": "application/json" }); res.end("{}");
   });
   const handler = { fn: null };

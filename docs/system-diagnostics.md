@@ -293,3 +293,38 @@ These steps follow the member permissions procedure in `docs/member-read-api.md`
    4. `check_promotion_api` without `observe`.
 
    Run `observe: true` only when a live Cafe24 read is intended.
+
+## STEP 4-B: API verdicts and backup comparison
+
+### API checks: HTTP success versus verified data
+Each Promotion API check (`campaigns`, `detail`, `history`, `observation`) carries `dataStatus`:
+
+| Response | `result` | `dataStatus` |
+|---|---|---|
+| no response (timeout, network) | `UNAVAILABLE` | `NO_RESPONSE` |
+| HTTP other than 200, or `ok` not `true` | `FAIL` | `API_ERROR` |
+| required structure missing (`data.campaigns[].campaignId`; `data.campaign` + `data.baseline.status`; `data.snapshots[].point`; `data.crm` + `data.load` + `meta.ledgerAgreement` + `meta.baselineStatus`) | `FAIL` | `SHAPE_INVALID` |
+| `meta.completeness` `INCONSISTENT`, ledger `DIFFERENT`, BASELINE `INCONSISTENT` | `FAIL` | `NOT_VERIFIED` |
+| `meta.completeness` `PARTIAL` / `UNVERIFIED` / `UNAVAILABLE` / missing / unknown, ledger `UNKNOWN`, BASELINE not `STORED`, `budgetReached`, `timeExceeded` | `UNAVAILABLE` | `NOT_VERIFIED` |
+| HTTP 200, `ok: true`, structure present, `COMPLETE`, no issue | `PASS` | `VERIFIED` |
+
+- `issues` lists the fixed codes, for example `API_PARTIAL`, `BASELINE_UNVERIFIED`, `LEDGER_UNKNOWN`, `BUDGET_REACHED` or `TIME_EXCEEDED`.
+- Any check that is not `VERIFIED` keeps `meta.completeness` from `COMPLETE`, including a `FAIL`.
+- The names and values are taken from `promotion-dashboard-api.mjs`: `CALC_ORDER`, `ledgerAgreement`, `baselineOf().status` and `load`.
+- Only known state values are echoed. An API error string is kept only when it is a code (`^[A-Z][A-Z0-9_]{2,39}$`). Anything else becomes `OTHER`.
+- Observation figures carry `figuresVerified`. It is `true` only when the observation check is `PASS` and that part (CRM, or each coupon) is itself `COMPLETE`.
+- Without `observe: true` the observation check stays `SKIPPED` (`NOT_REQUESTED`).
+
+### Store and backups before and after the API calls
+- `check_promotion_api` reports the store's own `store.integrity`, `store.schema` and `store.rows` checks. A damaged or mismatched store therefore fails the diagnostic, even when nothing changed.
+- `dataUnchanged` compares the store and every backup before and after the calls:
+  - the store by `schemaHash` and `logical-v1` hash;
+  - every backup by its own `schemaHash` and `logical-v1` hash, read through the same folder, symbolic-link, count and size rules as `check_backup_integrity`.
+  - File size and modified time play no part.
+- Results:
+  - **PASS:** both sides were fully read and nothing differs.
+  - **FAIL:** any difference.
+  - **UNAVAILABLE (unknown):** a side could not be fully read: store missing, unreadable or too large; backup folder not real; an unreadable or too-large backup; more than 20 backups. Two unread sides are never treated as equal.
+  - A missing backups folder on both sides is compared as that state (no files).
+- Backup integrity (`check_backup_integrity`) and backup-versus-store relation (`SAME` / `SOURCE_AHEAD` / `CHANGED`) remain separate facts. Neither means the other.
+- Cost: every backup is read twice, before and after the calls, within the existing count (20) and size (512 MB each) limits. Row sets are dropped as soon as the hash is taken. These SQLite reads are synchronous; the run timeout cannot interrupt them.

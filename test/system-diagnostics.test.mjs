@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readdirSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { initAnalyticsStore, registerCampaign, saveSnapshot, saveBaselineMembers, backupAnalyticsStore, analyticsStorePath } from "../scripts/promotion-analytics.mjs";
 import { createSystemDiagnostics, LIMITS, _internal } from "../scripts/system-diagnostics.mjs";
 
@@ -228,10 +229,10 @@ const apiHandler = (overrides = {}) => (req, res) => {
   const u = req.url;
   if (overrides[u]) return overrides[u](req, res);
   if (u === "/api/promotion-analytics/campaigns") return send(res, 200, { ok: true, data: { campaigns: [{ campaignId: "demo-crm" }] }, meta: { completeness: "COMPLETE" } });
-  if (u === "/api/promotion-analytics/campaigns/demo-crm") return send(res, 200, { ok: true, data: { baseline: { status: "STORED", revision: 1, initialMemberStatus: { BUYER: 1, NON_BUYER: 2, UNVERIFIED: 0 }, members: [MEMBER] } }, meta: { completeness: "COMPLETE" } });
+  if (u === "/api/promotion-analytics/campaigns/demo-crm") return send(res, 200, { ok: true, data: { campaign: { campaignId: "demo-crm" }, baseline: { status: "STORED", revision: 1, initialMemberStatus: { BUYER: 1, NON_BUYER: 2, UNVERIFIED: 0 }, members: [MEMBER] } }, meta: { completeness: "COMPLETE" } });
   if (u === "/api/promotion-analytics/campaigns/demo-crm/history") return send(res, 200, { ok: true, data: { snapshots: [{ point: "BASELINE", payload: { memberId: MEMBER } }] }, meta: { completeness: "COMPLETE" } });
-  if (u === "/api/promotion-analytics/campaigns/demo-crm/observation") return send(res, 200, { ok: true, data: { crm: { performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 0, purchaseConversionRate: 0, memberIds: [MEMBER] } },
-    coupons: [{ couponNo: "7000000000000000001", completeness: "COMPLETE", performance: { couponUsageRate: 0 } }], load: { upstreamCalls: 9, elapsedMs: 50 } },
+  if (u === "/api/promotion-analytics/campaigns/demo-crm/observation") return send(res, 200, { ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 0, purchaseConversionRate: 0, memberIds: [MEMBER] } },
+    coupons: [{ couponNo: "7000000000000000001", completeness: "COMPLETE", performance: { couponUsageRate: 0 } }], load: { upstreamCalls: 9, elapsedMs: 50, timeExceeded: false, budgetReached: false } },
     meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED", token: SECRET } });
   send(res, 404, { ok: false, error: "NOT_FOUND" });
 };
@@ -251,7 +252,7 @@ test("promotionApi: fixed loopback routes; observation only with observe: true a
   const obs = await run("promotionApi", { campaignId: "demo-crm", observe: true });
   assert.equal(api.calls.filter(c => c.endsWith("/observation")).length, 1);
   const o = byName(obs, "observation");
-  assert.deepEqual([o.result, o.httpStatus, o.completeness, o.ledgerAgreement, o.baselineStatus, o.crm], ["PASS", 200, "COMPLETE", "SAME", "STORED", { eligibleCustomerCount: 3, purchasingCustomerCount: 0, purchaseConversionRate: 0 }]);
+  assert.deepEqual([o.result, o.httpStatus, o.completeness, o.ledgerAgreement, o.baselineStatus, o.crm], ["PASS", 200, "COMPLETE", "SAME", "STORED", { completeness: "COMPLETE", figuresVerified: true, eligibleCustomerCount: 3, purchasingCustomerCount: 0, purchaseConversionRate: 0 }]);
   assert.deepEqual(byName(obs, "dataUnchanged").result, "PASS");
   noLeak(res); noLeak(obs);
   assert.equal(JSON.stringify(obs).includes("memberIds"), false);
@@ -445,4 +446,190 @@ test("a linked store, analytics folder, runs folder or run week is never followe
   symlinkSync(join(s.root, "runs-outside"), join(s.workDir, "weekly-performance-report", "runs"));
   const res = await s.diag()("schedulers");
   assert.deepEqual(res.data.checks.map(c => c.status), ["NO_STATE", "NO_STATE"], "linked run folders are not read");
+});
+
+// ---- STEP 4-B: HTTP success is not data verification; backups compared by schemaHash + logical-v1 ---------------------
+const P = "/api/promotion-analytics/campaigns";
+const okDetail = (meta = {}, baseline = {}) => (req, r) => send(r, 200, { ok: true, data: { campaign: { campaignId: "demo-crm" },
+  baseline: { status: "STORED", revision: 1, initialMemberStatus: { BUYER: 1, NON_BUYER: 2, UNVERIFIED: 0 }, ...baseline } }, meta: { completeness: "COMPLETE", ...meta } });
+const okObservation = ({ meta = {}, load = {}, crmCompleteness = "COMPLETE" } = {}) => (req, r) => send(r, 200, { ok: true,
+  data: { crm: { completeness: crmCompleteness, performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 1, purchaseConversionRate: 0.33 } },
+    coupons: [{ couponNo: "7000000000000000001", completeness: crmCompleteness, performance: { couponUsageRate: 0.5 } }],
+    load: { upstreamCalls: 4, elapsedMs: 20, timeExceeded: false, budgetReached: false, ...load } },
+  meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED", ...meta } });
+
+async function apiRun(t, overrides, args = { campaignId: "demo-crm", observe: true }) {
+  const s = setup(t);
+  seedStore(s.workDir).close();
+  const api = await fakeApi(t, apiHandler(overrides));
+  return { s, api, res: await s.diag({ port: api.port })("promotionApi", args) };
+}
+
+test("API HTTP 200 with ok:false or a missing response structure is FAIL, never PASS", async t => {
+  const cases = [
+    [{ [P]: (q, r) => send(r, 200, { ok: false, error: "STORE_UNAVAILABLE", meta: { completeness: "COMPLETE" } }) }, "campaigns", "API_ERROR"],
+    [{ [P]: (q, r) => send(r, 200, { ok: true, data: {}, meta: { completeness: "COMPLETE" } }) }, "campaigns", "SHAPE_INVALID"],
+    [{ [`${P}/demo-crm`]: (q, r) => send(r, 200, { ok: false, error: "x".repeat(200), data: null }) }, "detail", "API_ERROR"],
+    [{ [`${P}/demo-crm`]: (q, r) => send(r, 200, { ok: true, data: { baseline: { status: "STORED" } }, meta: { completeness: "COMPLETE" } }) }, "detail", "SHAPE_INVALID"],
+    [{ [`${P}/demo-crm/history`]: (q, r) => send(r, 200, { ok: true, data: { snapshots: "none" }, meta: { completeness: "COMPLETE" } }) }, "history", "SHAPE_INVALID"],
+    [{ [`${P}/demo-crm/observation`]: (q, r) => send(r, 200, { ok: true, data: { crm: {} }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } }) }, "observation", "SHAPE_INVALID"],
+    [{ [`${P}/demo-crm/observation`]: (q, r) => send(r, 200, { ok: false, error: "OBSERVATION_BUSY" }) }, "observation", "API_ERROR"]
+  ];
+  for (const [overrides, name, dataStatus] of cases) {
+    const { res } = await apiRun(t, overrides);
+    const c = byName(res, name);
+    assert.deepEqual([c.result, c.dataStatus], ["FAIL", dataStatus], `${name} ${dataStatus}`);
+    assert.equal(res.data.result, "FAIL");
+    assert.notEqual(res.meta.completeness, "COMPLETE", `${name} ${dataStatus}`);
+  }
+  // A long or free-text API error is never passed through.
+  const { res } = await apiRun(t, cases[2][0]);
+  assert.equal(byName(res, "detail").error, "OTHER");
+});
+
+test("API meta.completeness PARTIAL / UNVERIFIED / UNAVAILABLE are not verified; INCONSISTENT is FAIL", async t => {
+  for (const [state, result] of [["PARTIAL", "UNAVAILABLE"], ["UNVERIFIED", "UNAVAILABLE"], ["UNAVAILABLE", "UNAVAILABLE"], ["INCONSISTENT", "FAIL"], [undefined, "UNAVAILABLE"], ["WEIRD", "UNAVAILABLE"]]) {
+    for (const route of ["detail", "history", "observation"]) {
+      const path = route === "detail" ? `${P}/demo-crm` : `${P}/demo-crm/${route}`;
+      const handler = route === "detail" ? okDetail({ completeness: state })
+        : route === "history" ? (q, r) => send(r, 200, { ok: true, data: { snapshots: [] }, meta: { completeness: state } })
+        : okObservation({ meta: { completeness: state } });
+      const { res } = await apiRun(t, { [path]: handler });
+      const c = byName(res, route);
+      assert.deepEqual([c.result, c.dataStatus], [result, "NOT_VERIFIED"], `${route} ${state}`);
+      assert.equal(c.completeness, ["PARTIAL", "UNVERIFIED", "UNAVAILABLE", "INCONSISTENT"].includes(state) ? state : null, "only known states are echoed");
+      assert.notEqual(res.meta.completeness, "COMPLETE", `${route} ${state}`);
+      assert.notEqual(res.data.result, "PASS");
+    }
+  }
+  // An unverified BASELINE in the detail is not verified even if meta says COMPLETE.
+  const { res } = await apiRun(t, { [`${P}/demo-crm`]: okDetail({}, { status: "UNVERIFIED" }) });
+  assert.deepEqual([byName(res, "detail").result, byName(res, "detail").issues], ["UNAVAILABLE", ["BASELINE_UNVERIFIED"]]);
+});
+
+test("observation: ledger DIFFERENT is FAIL, UNKNOWN / budget / time / unverified BASELINE are not verified; figures marked unverified", async t => {
+  const cases = [
+    [{ meta: { ledgerAgreement: "DIFFERENT" } }, "FAIL", ["LEDGER_DIFFERENT"]],
+    [{ meta: { ledgerAgreement: "UNKNOWN" } }, "UNAVAILABLE", ["LEDGER_UNKNOWN"]],
+    [{ meta: { baselineStatus: "UNVERIFIED" } }, "UNAVAILABLE", ["BASELINE_UNVERIFIED"]],
+    [{ load: { budgetReached: true } }, "UNAVAILABLE", ["BUDGET_REACHED"]],
+    [{ load: { timeExceeded: true, budgetReached: true } }, "UNAVAILABLE", ["BUDGET_REACHED", "TIME_EXCEEDED"]],
+    [{ meta: { ledgerAgreement: "MAYBE" } }, "FAIL", null]
+  ];
+  for (const [opt, result, issues] of cases) {
+    const { res } = await apiRun(t, { [`${P}/demo-crm/observation`]: okObservation(opt) });
+    const o = byName(res, "observation");
+    assert.equal(o.result, result, JSON.stringify(opt));
+    if (issues) assert.deepEqual(o.issues, issues);
+    else assert.equal(o.dataStatus, "SHAPE_INVALID", "unknown ledgerAgreement is not passed through");
+    assert.equal(o.crm.figuresVerified, false);
+    assert.ok(o.coupons.every(k => k.figuresVerified === false));
+    assert.notEqual(res.meta.completeness, "COMPLETE");
+  }
+  // CRM part not COMPLETE: the observation verdict may follow meta, but figures stay unverified.
+  const { res } = await apiRun(t, { [`${P}/demo-crm/observation`]: okObservation({ crmCompleteness: "PARTIAL" }) });
+  assert.deepEqual([byName(res, "observation").crm.completeness, byName(res, "observation").crm.figuresVerified], ["PARTIAL", false]);
+});
+
+test("normal API, store and backups: PASS, COMPLETE, verified figures, data unchanged by schemaHash + logical hash; observe off stays SKIPPED", async t => {
+  const s = setup(t);
+  const db = seedStore(s.workDir);
+  const dir = join(s.workDir, "promotion-analytics", "backups");
+  mkdirSync(dir);
+  backupAnalyticsStore(db, join(dir, backupName("2026-12-10T00:00:00.000Z")));
+  db.close();
+  const api = await fakeApi(t, apiHandler({ [`${P}/demo-crm/observation`]: okObservation() }));
+  const res = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm", observe: true });
+  assert.deepEqual([res.data.result, res.meta.completeness], ["PASS", "COMPLETE"]);
+  for (const n of ["store.integrity", "store.schema", "store.rows", "campaigns", "detail", "history", "observation", "dataUnchanged"]) assert.equal(byName(res, n).result, "PASS", n);
+  assert.equal(byName(res, "observation").crm.figuresVerified, true);
+  assert.deepEqual([byName(res, "dataUnchanged").storeUnchanged, byName(res, "dataUnchanged").backupsUnchanged, byName(res, "dataUnchanged").backupFilesCompared], [true, true, 1]);
+  const off = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" });
+  assert.deepEqual([byName(off, "observation").result, off.data.result, off.meta.completeness], ["SKIPPED", "PASS", "COMPLETE"]);
+});
+
+test("backup with the same size and modified time but different logical data is a change (FAIL)", async t => {
+  const s = setup(t);
+  const db = seedStore(s.workDir);
+  const dir = join(s.workDir, "promotion-analytics", "backups");
+  mkdirSync(dir);
+  const target = join(dir, backupName("2026-12-10T00:00:00.000Z"));
+  backupAnalyticsStore(db, target);
+  db.close();
+  const altered = join(s.root, "altered.sqlite");
+  copyFileSync(target, altered);
+  const x = new DatabaseSync(altered);
+  x.exec("PRAGMA journal_mode = DELETE");
+  x.prepare("UPDATE campaigns SET updated_at = ?").run("2026-12-01T01:00:00.999Z");
+  x.close();
+  assert.equal(statSync(altered).size, statSync(target).size, "same size");
+  const { atime, mtime } = statSync(target);
+  const api = await fakeApi(t, apiHandler({ [`${P}/demo-crm`]: (q, r) => { copyFileSync(altered, target); utimesSync(target, atime, mtime); okDetail()(q, r); } }));
+  const res = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" });
+  assert.equal(statSync(target).mtimeMs, mtime.getTime(), "same modified time");
+  const d = byName(res, "dataUnchanged");
+  assert.deepEqual([d.result, d.storeUnchanged, d.backupsUnchanged], ["FAIL", true, false]);
+  assert.equal(res.data.result, "FAIL");
+});
+
+test("backups unread before and after, or past the limits, give unknown (UNAVAILABLE), never unchanged", async t => {
+  // Folder replaced by a symbolic link: not a real folder on both sides.
+  let s = setup(t);
+  seedStore(s.workDir).close();
+  const elsewhere = join(s.root, "elsewhere");
+  mkdirSync(elsewhere);
+  symlinkSync(elsewhere, join(s.workDir, "promotion-analytics", "backups"));
+  let api = await fakeApi(t, apiHandler());
+  let d = byName(await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" }), "dataUnchanged");
+  assert.deepEqual([d.result, d.backupsUnchanged, d.backupsReadBefore, d.backupsReadAfter], ["UNAVAILABLE", null, "NOT_A_REAL_FOLDER", "NOT_A_REAL_FOLDER"]);
+
+  // Unreadable backup file (not SQLite) on both sides.
+  s = setup(t);
+  seedStore(s.workDir).close();
+  mkdirSync(join(s.workDir, "promotion-analytics", "backups"));
+  writeFileSync(join(s.workDir, "promotion-analytics", "backups", backupName("2026-12-10T00:00:00.000Z")), "not a database");
+  api = await fakeApi(t, apiHandler());
+  let res = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" });
+  d = byName(res, "dataUnchanged");
+  assert.deepEqual([d.result, d.backupsUnchanged], ["UNAVAILABLE", null]);
+  assert.notEqual(res.meta.completeness, "COMPLETE");
+
+  // Backup count, backup size and store row limits.
+  const saved = { ...LIMITS };
+  t.after(() => Object.assign(LIMITS, saved));
+  s = setup(t);
+  const db = seedStore(s.workDir);
+  const dir = join(s.workDir, "promotion-analytics", "backups");
+  mkdirSync(dir);
+  backupAnalyticsStore(db, join(dir, backupName("2026-12-10T00:00:00.000Z")));
+  backupAnalyticsStore(db, join(dir, backupName("2026-12-11T00:00:00.000Z")));
+  db.close();
+  api = await fakeApi(t, apiHandler());
+  LIMITS.maxBackups = 1;
+  d = byName(await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" }), "dataUnchanged");
+  assert.deepEqual([d.result, d.backupsReadBefore], ["UNAVAILABLE", "NOT_ALL_READ"]);
+  LIMITS.maxBackups = saved.maxBackups;
+  LIMITS.maxBackupBytes = 10;
+  d = byName(await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" }), "dataUnchanged");
+  assert.deepEqual([d.result, d.backupsUnchanged], ["UNAVAILABLE", null]);
+  LIMITS.maxBackupBytes = saved.maxBackupBytes;
+  LIMITS.maxRows = 1;
+  res = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" });
+  d = byName(res, "dataUnchanged");
+  assert.deepEqual([d.result, d.storeUnchanged, d.storeLogicalHashBefore], ["UNAVAILABLE", null, null], "null and null are never equal");
+  assert.equal(byName(res, "store.store").status, "TOO_LARGE");
+  assert.notEqual(res.meta.completeness, "COMPLETE");
+});
+
+test("a damaged or mismatched store fails the API diagnostic even when nothing changed", async t => {
+  const s = setup(t);
+  seedStore(s.workDir).close();
+  const x = new DatabaseSync(analyticsStorePath(s.workDir));
+  x.exec("PRAGMA user_version = 999");
+  x.close();
+  const api = await fakeApi(t, apiHandler());
+  const res = await s.diag({ port: api.port })("promotionApi", { campaignId: "demo-crm" });
+  assert.equal(res.data.result, "FAIL");
+  assert.ok(res.data.checks.some(c => c.name.startsWith("store.") && c.result === "FAIL"));
+  assert.notEqual(byName(res, "dataUnchanged").result, "PASS");
 });
