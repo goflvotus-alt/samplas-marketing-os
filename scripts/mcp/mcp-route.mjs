@@ -135,6 +135,8 @@ export function mcpConfigFromEnv(env, port) {
     // STEP 8: customer Native Bulk (one POST, 2-11 members) only with COUPON_NATIVE_BULK_CUSTOMERS=on; default off.
     couponCustomerNativeBulk: () => env.COUPON_NATIVE_BULK_CUSTOMERS === "on",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
+    // SYSTEM DIRECTOR: the diagnostics call this server's own loopback port (never MCP_UPSTREAM_BASE_URL).
+    serverPort: Number(port),
     auth: {
       resourceUrl: env.MCP_RESOURCE_URL,
       issuer: env.OAUTH_ISSUER,
@@ -149,7 +151,8 @@ export function mcpConfigFromEnv(env, port) {
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
 export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
-  couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, couponTestReleaseMembers = () => [], couponCustomerNativeBulk = () => false, timeoutMs = 20_000 }) {
+  couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, couponTestReleaseMembers = () => [], couponCustomerNativeBulk = () => false, timeoutMs = 20_000,
+  workDir = "", serverPort = null }) {
   const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential });
   // STEP 07: the write flow store opens on first use only (no file for servers that never write).
   let flow = null;
@@ -160,6 +163,15 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
     flow ||= openCouponWriteFlow({ path: couponWriteDb, adapter: couponWriteAdapter(upstream, { findMember }), writesEnabled: couponWritesEnabled, downloadWritesEnabled: couponDownloadWritesEnabled,
       testReleaseMembers: couponTestReleaseMembers, customerNativeBulk: couponCustomerNativeBulk, approvalPath: id => `${origin}/api/coupon-approvals/${id}` });
     return flow;
+  };
+  // SYSTEM DIRECTOR: work folder and port come from server.mjs only. The engine module is imported on the first
+  // system tool call; nothing is opened or run before that.
+  let systemEngine = null;
+  const systemDiagnostics = () => {
+    if (!workDir) return null;
+    systemEngine ||= import("../system-diagnostics.mjs").then(m => m.createSystemDiagnostics({ workDir, port: serverPort }))
+      .catch(error => { systemEngine = null; throw error; });
+    return systemEngine;
   };
   const auth = createMcpAuth(authConfig);
   const gate = createGate(MAX_CONCURRENT);
@@ -192,7 +204,7 @@ export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCreden
     if (parsed.tooLarge) return sendJson(res, 413, rpcError(null, INVALID_REQUEST, `Request body exceeds ${MAX_BODY_BYTES} bytes`)), true;
     if (parsed.invalid) return sendJson(res, 400, rpcError(null, PARSE_ERROR, "Parse error")), true;
 
-    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, toolsFor(who), { subject: who.subject, scopes: who.scopes || [], writeFlow }));
+    const outcome = await gate(() => handleRpcMessage(parsed.body, upstream, toolsFor(who), { subject: who.subject, scopes: who.scopes || [], writeFlow, systemDiagnostics }));
     if (outcome.busy) return sendJson(res, 503, rpcError(parsed.body?.id, -32000, "MCP is busy; retry shortly"), { "Retry-After": "5" }), true;
     const { status, body } = outcome.value;
     if (body === null) {
