@@ -177,7 +177,7 @@ const isMainModule = process.argv[1] && resolve(process.argv[1]) === fileURLToPa
 const mcpEnabled = env.MCP_ENABLED === "on";
 let mcpRoutePromise = null;
 function loadMcpRoute() {
-  mcpRoutePromise ||= import("./scripts/mcp/mcp-route.mjs").then((m) => m.createMcpRoute({ ...m.mcpConfigFromEnv(env, port), couponWriteDb }));
+  mcpRoutePromise ||= import("./scripts/mcp/mcp-route.mjs").then((m) => m.createMcpRoute({ ...m.mcpConfigFromEnv(env, port), couponWriteDb, workDir }));
   return mcpRoutePromise;
 }
 const operatorSessions = new Set();

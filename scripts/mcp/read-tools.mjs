@@ -5,6 +5,7 @@ import { CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./
 import { COUPON_TOOLS } from "./coupon-tools.mjs";
 import { MEMBER_TOOLS } from "./member-tools.mjs";
 import { COUPON_WRITE_TOOLS } from "./coupon-write-tools.mjs";
+import { SYSTEM_TOOLS } from "./system-tools.mjs";
 
 // Input schemas are plain JSON Schema (served as-is in tools/list) and validated by
 // validateArgs() below, which supports exactly the keywords used here. No runtime schema library.
@@ -504,7 +505,8 @@ export const READ_TOOLS = [
   ...CRM_TOOLS,
   ...COUPON_TOOLS,
   ...MEMBER_TOOLS,
-  ...COUPON_WRITE_TOOLS
+  ...COUPON_WRITE_TOOLS,
+  ...SYSTEM_TOOLS
 ];
 
 async function foreignPeriod(up, since, until, storeCode) {
@@ -548,8 +550,11 @@ const PII_PATTERNS = [
   // Cafe24 personal-payment items are named after the buyer ("<name> 개인결제창 <date>").
   [/^[^\n]*?(?=\s*개인결제창)/, "[비공개]"]
 ];
+// A whole-string hex digest (git SHA-1 or SHA-256) is never personal data; masking digit runs inside it would corrupt
+// the value (a hash can contain "01012345678").
+const HEX_DIGEST = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 function redact(value) {
-  if (typeof value === "string") return PII_PATTERNS.reduce((text, [pattern, mask]) => text.replace(pattern, mask), value);
+  if (typeof value === "string") return HEX_DIGEST.test(value) ? value : PII_PATTERNS.reduce((text, [pattern, mask]) => text.replace(pattern, mask), value);
   if (Array.isArray(value)) return value.map(redact);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redact(v)]));
   return value;

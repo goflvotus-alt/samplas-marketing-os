@@ -125,7 +125,7 @@ test("protected resource metadata advertises samplas.read, the coupon, member an
     for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"]) {
       const res = await fetch(`${t.app.base}${path}`);
       assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { resource: t.resourceUrl, authorization_servers: [ISSUER], scopes_supported: ["samplas.read", "coupon:read", "coupon:read_members", "coupon:read_orders", "member:read", "member:read_orders", "coupon:create", "coupon:update", "coupon:issue"], bearer_methods_supported: ["header"], resource_name: "SAMPLAS Marketing OS" });
+      assert.deepEqual(await res.json(), { resource: t.resourceUrl, authorization_servers: [ISSUER], scopes_supported: ["samplas.read", "coupon:read", "coupon:read_members", "coupon:read_orders", "member:read", "member:read_orders", "coupon:create", "coupon:update", "coupon:issue", "system:read"], bearer_methods_supported: ["header"], resource_name: "SAMPLAS Marketing OS" });
     }
   } finally { await t.close(); }
 });
