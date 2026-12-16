@@ -221,10 +221,13 @@ const engineView = (r, payload) => ({ asOf: r.asOf, collectedAt: r.collectedAt, 
 
 // Store part of an observation (closed before any network call); member IDs and audience rows stay with the caller.
 export function readObservationInput(storePath, id) {
-  return withStore(storePath, db => {
-    const c = campaignOf(db, id);
-    return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
-  });
+  return withStore(storePath, db => observationInputOf(db, id));
+}
+// The same reads on a connection the caller holds (the snapshot collector reads them in one read transaction together
+// with its fingerprint).
+export function observationInputOf(db, id) {
+  const c = campaignOf(db, id);
+  return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
 }
 
 // Live part shared by the dashboard observation and the STEP 6-A performance snapshot collector: STEP 3 per coupon and

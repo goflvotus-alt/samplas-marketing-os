@@ -208,7 +208,10 @@ test("required figures missing or a part not COMPLETE is refused even when every
   assert.deepEqual(v(partCoupon), ["COUPON_READ_PARTIAL", "COUPON_PARTIAL"]);
   assert.deepEqual(v(live(coupon, crm, { completeness: "INCONSISTENT" })), ["OVERALL_INCONSISTENT"]);
   assert.deepEqual(v(live(coupon, crm, { coupons: [] })), ["COUPON_RESULT_MISSING"]);
-  assert.deepEqual(v(live(coupon, crm), asOf, asOf + COLLECT_GRACE_MS + 1), ["COLLECTION_LATE"]);
+  assert.deepEqual(v(live(coupon, crm), asOf + COLLECT_GRACE_MS - 10, asOf + COLLECT_GRACE_MS + 1), ["COLLECTION_LATE"]);
+  assert.deepEqual(v(live(coupon, crm), asOf + 1000, asOf + 500), ["CLOCK_WENT_BACKWARDS"]);
+  assert.deepEqual(v(live(coupon, crm), asOf, asOf - 1), ["CLOCK_WENT_BACKWARDS"]);
+  assert.deepEqual(v(live(coupon, crm), asOf, asOf + DASHBOARD_LIMITS.maxDurationMs + 1), ["TIME_EXCEEDED"]);
   const late = live(coupon, crm);
   late.crm = { ...late.crm, readTiming: "LATE" };
   assert.deepEqual(v(late), ["CRM_READ_LATE"]);
@@ -379,4 +382,130 @@ test("source: no scheduler start, no server registration, no HTTP route and no w
   assert.doesNotMatch(src, /INSERT|UPDATE|DELETE/, "writes only through saveSnapshot / savePerformanceSnapshot");
   const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(server, /promotion-snapshot-collect|collectPerformanceSnapshot/);
+});
+
+// ---- STEP 6-A FIX: point identity, completed-state rules, one read snapshot, limits and clock -------------------------
+const seedRows = (s, rows) => {
+  const db = new DatabaseSync(s.storePath);
+  const ins = db.prepare("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  for (const r of rows) ins.run(ID, "D+7", r.v, r.revision ?? 1, r.asOf ?? "2026-12-18T06:25:23.000Z", "2026-12-18T06:30:00.000Z", r.source ?? SNAPSHOT_SOURCE,
+    r.read ?? "COMPLETE", r.calc ?? "COMPLETE", "[]", "{}", `h${r.v}${r.revision ?? 1}`);
+  db.close();
+};
+const pair = (over = {}) => [{ v: "coupon-usage-v1", ...over }, { v: "crm-conversion-v1", ...over }];
+
+test("FIX 01: only the canonical point is accepted; D+07 / D+007 never make a second key and never read Cafe24", async t => {
+  const s = setup(t);
+  assert.equal((await s.collect()).status, "SAVED");
+  const made = s.made();
+  for (const point of ["D+07", "D+007", "D+00", "d+7", "D+7 ", " D+7", "D+-7", "D+1000", "D+7.0"]) {
+    const r = await s.collect({ point });
+    assert.deepEqual([r.status, r.code], ["REFUSED", "INVALID_POINT"], point);
+  }
+  for (const point of [7, ["D+7"], { toString: () => "D+7" }]) assert.equal((await s.collect({ point })).code, "INVALID_POINT", String(point));
+  for (const campaignId of [{ toString: () => ID }, [ID], 123]) assert.equal((await s.collect({ campaignId })).code, "INVALID_CAMPAIGN_ID");
+  assert.equal(s.made(), made, "no Cafe24 read for a refused point");
+  assert.deepEqual(rows(s.storePath).map(x => x.point), ["D+7", "D+7"]);
+  const db = openAnalyticsStoreReadOnly(s.storePath);
+  try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM snapshots WHERE point LIKE 'D+0%'").get().n, 0); } finally { db.close(); }
+});
+
+test("FIX 02: ALREADY_COLLECTED only for one revision-1 pair from this collector, read and calc COMPLETE, at the point's asOf", async t => {
+  const cases = [
+    ["normal pair", pair(), "ALREADY_COLLECTED"],
+    ["revision 2 only", pair({ revision: 2 }), "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["read PARTIAL", pair({ read: "PARTIAL" }), "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["calc UNVERIFIED", pair({ calc: "UNVERIFIED" }), "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["other asOf", pair({ asOf: "2026-12-18T06:25:24.000Z" }), "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["other source", pair({ source: "manual" }), "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["extra revision", [...pair(), { v: "crm-conversion-v1", revision: 2 }], "EXISTING_SNAPSHOT_NEEDS_REVIEW"],
+    ["crm only", [{ v: "crm-conversion-v1" }], "EXISTING_SNAPSHOT_NEEDS_REVIEW"]
+  ];
+  for (const [name, seed, want] of cases) {
+    const s = setup(t);
+    seedRows(s, seed);
+    const before = logicalHash(s.storePath);
+    const r = await s.collect();
+    assert.equal(want === "ALREADY_COLLECTED" ? r.status : r.code, want, name);
+    assert.equal(s.made(), 0, `${name}: no Cafe24 read`);
+    assert.equal(rows(s.storePath).length, seed.length, `${name}: rows unchanged`);
+    assert.equal(logicalHash(s.storePath), before, `${name}: nothing written`);
+  }
+});
+
+test("FIX 03: input, point rows and fingerprint come from one read transaction, closed before the network", async t => {
+  const src = readFileSync(new URL("../scripts/promotion-snapshot-collect.mjs", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("function readStore"), src.indexOf("function pointAsOf"));
+  assert.match(body, /db\.exec\("BEGIN"\)[\s\S]*observationInputOf\(db, campaignId\)[\s\S]*pointRows\(db[\s\S]*fingerprint\(db[\s\S]*db\.exec\("COMMIT"\)[\s\S]*db\.close\(\)/);
+  assert.doesNotMatch(src, /readObservationInput/, "no second connection for the input");
+  // A change made between the read and the save (here: during the first member read) is caught by the in-transaction check,
+  // and the store holds no read lock during the network calls (the writer is not blocked).
+  let wrote = false;
+  const s = setup(t, { upstream: fakeUpstream({ onMember: (m, n) => { if (n === 1) { const db = openAnalyticsStore(s.storePath); try { db.prepare("UPDATE campaigns SET updated_at = ? WHERE campaign_id = ?").run("2026-12-18T06:26:00.000Z", ID); wrote = true; } finally { db.close(); } } } }) });
+  const r = await s.collect();
+  assert.equal(wrote, true, "a writer could write while the collection was reading Cafe24");
+  assert.deepEqual([r.status, r.code, rows(s.storePath).length], ["REFUSED", "STORE_CHANGED_DURING_COLLECTION", 0]);
+});
+
+test("limits: missing, null, NaN, Infinity, strings, fractions, zero, negative or above the approved values are refused before any read; defaults work", async t => {
+  const s = setup(t);
+  const bad = [null, "x", 5, [], {}, { maxCustomers: 20, maxUpstreamCalls: 300 }];
+  for (const k of ["maxCustomers", "maxUpstreamCalls", "maxDurationMs"]) {
+    for (const v of [null, undefined, NaN, Infinity, -Infinity, "20", 1.5, 0, -1, 2 ** 53]) bad.push({ ...DASHBOARD_LIMITS, [k]: v });
+  }
+  for (const limits of bad) {
+    const r = await s.collect({ limits });
+    assert.equal(r.status, "REFUSED", JSON.stringify(limits));
+    assert.ok(["INVALID_LIMITS", "LIMITS_ABOVE_APPROVED"].includes(r.code), r.code);
+  }
+  assert.equal((await s.collect({ limits: { ...DASHBOARD_LIMITS, maxCustomers: 21 } })).code, "LIMITS_ABOVE_APPROVED");
+  assert.deepEqual([s.made(), rows(s.storePath).length], [0, 0]);
+  assert.equal((await s.collect({ limits: undefined })).status, "SAVED", "omitted limits use DASHBOARD_LIMITS");
+});
+
+test("clock: an end before the start, a save before the end or before the point, or an unreadable time is never saved", async t => {
+  // End of collection read before the start.
+  let s = setup(t, { at: D7 + 60_000 });
+  let reads = 0;
+  let r = await s.collect({ now: () => (reads++ === 0 ? D7 + 60_000 : D7 + 30_000) });
+  assert.equal(r.status, "NOT_SAVED");
+  assert.ok(r.reasons.includes("CLOCK_WENT_BACKWARDS"), r.reasons);
+  assert.equal(rows(s.storePath).length, 0);
+  // Clock goes back before the point during the read: the engines refuse or the verdict does; nothing saved.
+  s = setup(t);
+  reads = 0;
+  r = await s.collect({ now: () => (reads++ === 0 ? D7 + 60_000 : D7 - 1000) });
+  assert.equal(r.status, "NOT_SAVED");
+  assert.equal(rows(s.storePath).length, 0);
+  // The save-time reading goes back (before the end of the read, or before the point): refused inside the transaction.
+  for (const [label, back] of [["before the end", D7 + 30_000], ["before the point", D7 - 1]]) {
+    s = setup(t);
+    let phase = "collect";
+    const gate = { run: (key, joinable, fn) => s.gate.run(key, joinable, fn).then(v => { phase = "end"; return v; }) };
+    r = await collectPerformanceSnapshot({ storePath: s.storePath, upstream: s.up, gate, campaignId: ID, point: "D+7",
+      now: () => { if (phase === "end") { phase = "save"; return D7 + 60_000; } return phase === "save" ? back : D7 + 60_000; } });
+    assert.deepEqual([r.status, r.code], ["REFUSED", "CLOCK_WENT_BACKWARDS"], label);
+    assert.equal(rows(s.storePath).length, 0, label);
+  }
+  // Unreadable clock values.
+  for (const bad of [NaN, Infinity, "2026-12-18", null]) {
+    s = setup(t);
+    r = await s.collect({ now: () => bad });
+    assert.deepEqual([r.status, r.code, s.made(), rows(s.storePath).length], ["REFUSED", "INVALID_TIME", 0, 0], String(bad));
+  }
+});
+
+test("boundaries kept: exactly at the point and exactly +1h save; the save inside the grace is required", async t => {
+  for (const at of [D7, D7 + COLLECT_GRACE_MS]) {
+    const s = setup(t, { at });
+    assert.equal((await s.collect()).status, "SAVED", String(at - D7));
+    assert.deepEqual(rows(s.storePath).map(x => x.as_of), ["2026-12-18T06:25:23.000Z", "2026-12-18T06:25:23.000Z"]);
+  }
+  // Read ends exactly at +1h, the save reads +1h+1ms: refused, nothing written.
+  const s = setup(t);
+  let phase = "collect";
+  const gate = { run: (key, joinable, fn) => s.gate.run(key, joinable, fn).then(v => { phase = "end"; return v; }) };
+  const r = await collectPerformanceSnapshot({ storePath: s.storePath, upstream: s.up, gate, campaignId: ID, point: "D+7",
+    now: () => { if (phase === "end") { phase = "save"; return D7 + COLLECT_GRACE_MS; } return phase === "save" ? D7 + COLLECT_GRACE_MS + 1 : D7 + COLLECT_GRACE_MS - 1000; } });
+  assert.deepEqual([r.status, r.code, rows(s.storePath).length], ["REFUSED", "COLLECTION_LATE", 0]);
 });

@@ -19,12 +19,13 @@ import { AnalyticsError, getCampaign, openAnalyticsStore, openAnalyticsStoreRead
 import { CALC_VERSION as BASELINE_CALC_VERSION } from "./promotion-analytics-ops.mjs";
 import { CALC_VERSION as COUPON_CALC_VERSION, COLLECT_GRACE_MS, savePerformanceSnapshot } from "./promotion-performance.mjs";
 import { CALC_VERSION as CRM_CALC_VERSION, DEFAULT_FOLLOW_UP_DAYS, crmPayload } from "./promotion-crm-performance.mjs";
-import { DASHBOARD_LIMITS, collectLiveObservation, readObservationInput } from "./promotion-dashboard-api.mjs";
+import { DASHBOARD_LIMITS, collectLiveObservation, observationInputOf } from "./promotion-dashboard-api.mjs";
 
 export const SNAPSHOT_SOURCE = "promotion-snapshot-collect (cafe24 GET via coupon-director and member-director gateways)";
 export const COLLECTABLE_STATUSES = ["ACTIVE", "ENDED"];
 const ID = /^[A-Za-z0-9_-]{3,64}$/;
-const POINT = /^D\+(\d{1,3})$/;
+// Canonical form only, as reportingPoints writes it (D+7, never D+07 / D+007): one point, one storage key.
+const POINT = /^D\+(0|[1-9]\d{0,2})$/;
 const ORDER_ID_TEXT = /\d{8}-\d{7}/;
 const DAY = 86_400_000;
 const iso = t => new Date(t).toISOString();
@@ -59,34 +60,70 @@ function fingerprint(db, campaignId, point) {
     pointRows(db, campaignId, point)
   ]);
 }
-const pointRows = (db, campaignId, point) => db.prepare("SELECT calc_version, revision, source, read_completeness, completeness, payload_hash FROM snapshots WHERE campaign_id = ? AND point = ? AND calc_version IN (?, ?) ORDER BY calc_version, revision")
+const pointRows = (db, campaignId, point) => db.prepare("SELECT calc_version, revision, as_of, source, read_completeness, completeness, payload_hash FROM snapshots WHERE campaign_id = ? AND point = ? AND calc_version IN (?, ?) ORDER BY calc_version, revision")
   .all(campaignId, point, COUPON_CALC_VERSION, CRM_CALC_VERSION);
 
-// Existing rows of the point: none; both, saved by this collector and COMPLETE (done: never collected again); anything
-// else (one side only, another source, not COMPLETE, several revisions) is left for a person, never repaired here.
-function pointState(rows) {
+// Existing rows of the point: none ("EMPTY"); exactly one coupon-usage-v1 and one crm-conversion-v1 row, each revision 1,
+// written by this collector, read and calc COMPLETE, at the point's own asOf ("ALREADY_COLLECTED": never collected
+// again); anything else (one side only, another source, not COMPLETE, a later revision, another asOf) is left for a
+// person ("NEEDS_REVIEW"), never overwritten, deleted, revised or repaired here.
+function pointState(rows, asOf) {
   if (!rows.length) return "EMPTY";
-  const done = v => rows.filter(r => r.calc_version === v);
-  const ok = v => done(v).length === 1 && done(v)[0].source === SNAPSHOT_SOURCE && done(v)[0].completeness === "COMPLETE";
-  return ok(COUPON_CALC_VERSION) && ok(CRM_CALC_VERSION) && rows.length === 2 ? "ALREADY_COLLECTED" : "NEEDS_REVIEW";
+  const done = v => {
+    const of = rows.filter(r => r.calc_version === v);
+    return of.length === 1 && of[0].revision === 1 && of[0].source === SNAPSHOT_SOURCE && of[0].read_completeness === "COMPLETE" &&
+      of[0].completeness === "COMPLETE" && of[0].as_of === asOf;
+  };
+  return rows.length === 2 && done(COUPON_CALC_VERSION) && done(CRM_CALC_VERSION) ? "ALREADY_COLLECTED" : "NEEDS_REVIEW";
 }
 
+// The analysis input, the point's rows and the fingerprint, read on one read-only connection inside one read
+// transaction (one consistent snapshot of the store), which ends and is closed before any network call.
 function readStore(storePath, campaignId, point) {
   let db;
   try { db = openAnalyticsStoreReadOnly(storePath); } catch (e) { refuse(e instanceof AnalyticsError && e.code === "CONFLICT" ? "STORE_SCHEMA_MISMATCH" : "STORE_UNAVAILABLE"); }
   try {
-    if (!getCampaign(db, campaignId)) refuse("CAMPAIGN_NOT_FOUND");
-    return { state: pointState(pointRows(db, campaignId, point)), print: fingerprint(db, campaignId, point) };
+    db.exec("BEGIN");
+    try {
+      if (!getCampaign(db, campaignId)) refuse("CAMPAIGN_NOT_FOUND");
+      return { input: observationInputOf(db, campaignId), rows: pointRows(db, campaignId, point), print: fingerprint(db, campaignId, point) };
+    } finally { db.exec("COMMIT"); }
   } finally { db.close(); }
 }
 
-// Store-side conditions, before any network call.
-function plan({ campaign, audience, baselineStatus, baseline }, point, limits) {
-  if (!COLLECTABLE_STATUSES.includes(campaign.campaignStatus)) refuse("CAMPAIGN_STATUS_NOT_COLLECTABLE");
-  if (campaign.campaignEndAt == null) refuse("CAMPAIGN_END_NOT_SET");
+// The point's time; the point must be one of the campaign's reporting points in the exact form reportingPoints gives.
+function pointAsOf(campaign, point) {
   const days = Number(POINT.exec(point)[1]);
   if (!campaign.reportingWindows.includes(days)) refuse("POINT_NOT_A_REPORTING_POINT");
-  const asOf = reportingPoints(campaign.campaignStartAt, [days])[0].asOf;
+  const at = reportingPoints(campaign.campaignStartAt, [days])[0];
+  if (at.point !== point) refuse("INVALID_POINT");
+  return at.asOf;
+}
+
+// Limits: each a positive safe integer, at most the approved DASHBOARD_LIMITS. Only these three are passed on.
+function checkLimits(limits) {
+  if (!limits || typeof limits !== "object") refuse("INVALID_LIMITS");
+  const out = {};
+  for (const k of ["maxCustomers", "maxUpstreamCalls", "maxDurationMs"]) {
+    const v = limits[k];
+    if (!Number.isSafeInteger(v) || v <= 0) refuse("INVALID_LIMITS");
+    if (v > DASHBOARD_LIMITS[k]) refuse("LIMITS_ABOVE_APPROVED");
+    out[k] = v;
+  }
+  return out;
+}
+
+// A clock reading: a finite number, else the run stops.
+function read(now) {
+  const t = now();
+  if (typeof t !== "number" || !Number.isFinite(t)) refuse("INVALID_TIME");
+  return t;
+}
+
+// Store-side conditions, before any network call.
+function plan({ campaign, audience, baselineStatus, baseline }, asOf, limits) {
+  if (!COLLECTABLE_STATUSES.includes(campaign.campaignStatus)) refuse("CAMPAIGN_STATUS_NOT_COLLECTABLE");
+  if (campaign.campaignEndAt == null) refuse("CAMPAIGN_END_NOT_SET");
   if (Date.parse(asOf) > Date.parse(campaign.campaignEndAt) + DEFAULT_FOLLOW_UP_DAYS * DAY) refuse("POINT_AFTER_FOLLOW_UP_WINDOW");
   // Single-coupon campaigns only: the snapshot key (campaign, point, calc version) holds one coupon result.
   if (campaign.coupons.length === 0) refuse("NO_COUPON_CAMPAIGN");
@@ -97,17 +134,19 @@ function plan({ campaign, audience, baselineStatus, baseline }, point, limits) {
   if (customers.some(r => String(r.couponNo) !== couponNo)) refuse("AUDIENCE_OUTSIDE_CAMPAIGN_COUPON");
   if (new Set(customers.map(r => r.memberId)).size > limits.maxCustomers) refuse("CAMPAIGN_TOO_LARGE");
   if (baseline.status !== "STORED" || !baselineStatus.size) refuse("BASELINE_NOT_VERIFIED");
-  return { asOf };
 }
 
 // Timing of a whole run against the point: AT_POINT / WITHIN_GRACE inside [asOf, asOf + grace], else LATE.
 const timing = (t, asOf) => (t < asOf ? "EARLY" : t - asOf === 0 ? "AT_POINT" : t - asOf <= COLLECT_GRACE_MS ? "WITHIN_GRACE" : "LATE");
 
 // Result-side conditions (all must hold). Reasons are fixed codes.
-function verdict(live, couponNo, asOf, startedAt, endedAt) {
+function verdict(live, couponNo, asOf, startedAt, endedAt, maxDurationMs = DASHBOARD_LIMITS.maxDurationMs) {
   const reasons = [];
   const no = c => reasons.push(c);
   if (timing(startedAt, asOf) === "LATE" || timing(endedAt, asOf) === "LATE") no("COLLECTION_LATE");
+  // A clock that went back (end before start, or back before the point) is no proof of the read time.
+  if (endedAt < startedAt || timing(startedAt, asOf) === "EARLY" || timing(endedAt, asOf) === "EARLY") no("CLOCK_WENT_BACKWARDS");
+  if (endedAt - startedAt > maxDurationMs) no("TIME_EXCEEDED");
   if (live.coupons.length !== 1 || live.coupons[0].couponNo !== couponNo || !live.coupons[0].result) no("COUPON_RESULT_MISSING");
   const coupon = live.coupons[0]?.result ?? null, crm = live.crm;
   for (const [name, r] of [["COUPON", coupon], ["CRM", crm]]) {
@@ -132,27 +171,29 @@ function verdict(live, couponNo, asOf, startedAt, endedAt) {
 export async function collectPerformanceSnapshot({ storePath, upstream, gate, campaignId, point, now = Date.now, limits = DASHBOARD_LIMITS }) {
   const base = { campaignId, point };
   try {
-    if (!ID.test(String(campaignId ?? ""))) refuse("INVALID_CAMPAIGN_ID");
-    if (!POINT.test(String(point ?? ""))) refuse("INVALID_POINT");
+    if (typeof campaignId !== "string" || !ID.test(campaignId)) refuse("INVALID_CAMPAIGN_ID");
+    if (typeof point !== "string" || !POINT.test(point)) refuse("INVALID_POINT");
     if (!gate || typeof gate.run !== "function") refuse("GATE_REQUIRED");
-    if (limits.maxCustomers > DASHBOARD_LIMITS.maxCustomers || limits.maxUpstreamCalls > DASHBOARD_LIMITS.maxUpstreamCalls || limits.maxDurationMs > DASHBOARD_LIMITS.maxDurationMs) refuse("LIMITS_ABOVE_APPROVED");
+    if (typeof now !== "function") refuse("INVALID_TIME");
+    limits = checkLimits(limits);
     const before = readStore(storePath, campaignId, point);
-    if (before.state === "ALREADY_COLLECTED") return { ...base, status: "ALREADY_COLLECTED" };
-    if (before.state === "NEEDS_REVIEW") refuse("EXISTING_SNAPSHOT_NEEDS_REVIEW");
-    let input;
-    try { input = readObservationInput(storePath, campaignId); } catch { refuse("STORE_UNAVAILABLE"); }
-    const { asOf } = plan(input, point, limits);
+    const input = before.input;
+    const asOf = pointAsOf(input.campaign, point);
+    const state = pointState(before.rows, asOf);
+    if (state === "ALREADY_COLLECTED") return { ...base, status: "ALREADY_COLLECTED", asOf };
+    if (state === "NEEDS_REVIEW") refuse("EXISTING_SNAPSHOT_NEEDS_REVIEW");
+    plan(input, asOf, limits);
     const at = Date.parse(asOf);
-    const startedAt = now();
+    const startedAt = read(now);
     if (startedAt < at) return { ...base, status: "NOT_DUE", asOf };
     if (timing(startedAt, at) === "LATE") refuse("POINT_PASSED_GRACE");
 
     const run = gate.run(`snapshot:${campaignId}:${point}`, false, () => collectLiveObservation({ ...input, upstream, now, limits, id: campaignId, asOf, startedAt }));
     if (!run) return { ...base, status: "BUSY", asOf };
     const live = await run;
-    const endedAt = now();
+    const endedAt = read(now);
     const couponNo = input.campaign.coupons[0].couponNo;
-    const reasons = verdict(live, couponNo, at, startedAt, endedAt);
+    const reasons = verdict(live, couponNo, at, startedAt, endedAt, limits.maxDurationMs);
     if (reasons.length) return { ...base, status: "NOT_SAVED", code: "NOT_VERIFIED", reasons, asOf, collectedAt: live.collectedAt };
 
     const coupon = live.coupons[0].result, crm = live.crm;
@@ -165,8 +206,11 @@ export async function collectPerformanceSnapshot({ storePath, upstream, gate, ca
       saved = tx(db, () => {
         // Unchanged since the first read (campaign, coupons, audience, BASELINE, this point's rows), and still in time.
         if (fingerprint(db, campaignId, point) !== before.print) refuse("STORE_CHANGED_DURING_COLLECTION");
-        if (pointState(pointRows(db, campaignId, point)) !== "EMPTY") refuse("SNAPSHOT_APPEARED_DURING_COLLECTION");
-        const saveAt = now();
+        if (pointState(pointRows(db, campaignId, point), asOf) !== "EMPTY") refuse("SNAPSHOT_APPEARED_DURING_COLLECTION");
+        // The save time: not before the end of the read, not before the point, not past the grace. Checked here, inside
+        // the transaction and right before the two inserts; the synchronous inserts that follow are not interrupted.
+        const saveAt = read(now);
+        if (saveAt < endedAt || timing(saveAt, at) === "EARLY") refuse("CLOCK_WENT_BACKWARDS");
         if (timing(saveAt, at) === "LATE") refuse("COLLECTION_LATE");
         const a = savePerformanceSnapshot(db, { campaignId, point, result: coupon, source: SNAPSHOT_SOURCE, now: saveAt });
         const b = saveSnapshot(db, { campaignId, point, calcVersion: CRM_CALC_VERSION, asOf: crm.asOf, source: SNAPSHOT_SOURCE, readCompleteness: crm.readCompleteness,
@@ -189,4 +233,4 @@ export async function collectPerformanceSnapshot({ storePath, upstream, gate, ca
   }
 }
 
-export const _internal = { verdict, pointState, COUPON_REQUIRED, CRM_REQUIRED };
+export const _internal = { verdict, pointState, checkLimits, COUPON_REQUIRED, CRM_REQUIRED };
