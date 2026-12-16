@@ -28,7 +28,7 @@ function validate(body) {
 }
 
 // meta.readSet() → { filter, ids: Set }, meta.postFilter(filter) → Graph body; productMaster() → Render's ECOUNT product master.
-export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
+export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, verifyEcountSource, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
   const invalid = validate(body);
   if (invalid) return refuse(400, "INVALID_REQUEST", invalid);
   if (busy) return refuse(409, "BUSY");
@@ -88,6 +88,11 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       const removed = new Set([...live.ids].filter(id => !expected.has(id)));
       if (!isDeepStrictEqual(removed, approvedOptions)) return refuse(409, "WOULD_REMOVE_MEMBERS");
     }
+    if (!rollback && verifyEcountSource &&
+        (!Array.isArray(body.ecountSourceHashes) || body.ecountSourceHashes.length !== 3 || !body.ecountSourceHashes.every(hex) ||
+         !Array.isArray(body.brandSourceHashes) || body.brandSourceHashes.length !== 3 || !body.brandSourceHashes.every(hex))) {
+      return refuse(409, "ECOUNT_STALE");
+    }
     const baseline = rollback ? expected : live.ids;
     const record = { at: now().toISOString(), productSetId, mode: body.mode, approval, filter: live.filter, sha256: sha256(live.filter),
       members: [...live.ids].sort(), excludedProducts, excludedOptions, proposedSha256: body.filterSha256 };
@@ -105,6 +110,12 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       }
       return { ok: false, filterApplied: true, last };
     };
+    if (!rollback && (verifyEcountSource || body.ecountSourceHashes !== undefined)) {
+      if (body.runDate !== kstDate(now()) || !verifyEcountSource ||
+          !await verifyEcountSource(body.ecountSourceHashes, body.brandSourceHashes).then(() => true, () => false)) {
+        return refuse(409, "ECOUNT_STALE");
+      }
+    }
     let writeError = null, verified = null;
     try {
       const reply = await meta.postFilter(body.filter);

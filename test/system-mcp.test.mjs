@@ -114,8 +114,10 @@ test("system:read lists and runs exactly the five system tools; other scopes see
       assert.match(r.error?.message ?? "", /Unknown tool/, `${label} cannot call ${name} directly`);
     }
   }
+  const combined = await s.list(await s.sign("openid samplas.read system:read"));
+  for (const name of [...SYSTEM_TOOLS, "get_new_collection_sync_status"]) assert.ok(combined.includes(name), name);
   // system:read never opens a business, coupon, member or coupon-write tool.
-  for (const name of ["get_sales_summary", "list_coupon_campaigns", "get_member_profile", "preview_coupon_create", "execute_coupon_action", "verify_coupon_action"]) {
+  for (const name of ["get_sales_summary", "get_new_collection_sync_status", "list_coupon_campaigns", "get_member_profile", "preview_coupon_create", "execute_coupon_action", "verify_coupon_action"]) {
     assert.match((await s.call(system, name, {})).error?.message ?? "", /Unknown tool/, name);
   }
 });

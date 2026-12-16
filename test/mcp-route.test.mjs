@@ -38,6 +38,11 @@ function fakeUpstream(state) {
       if (state.hang) { state.active -= 1; return; }
       return setTimeout(() => done({ ok: true, generatedAt: "t", coverage: { totalItems: 14746 }, summary: {}, operations: {}, itemsTotal: 14746, items: [] }), state.delayMs || 0);
     }
+    if (u.pathname === "/api/meta/new-collection/status") {
+      state.statusAuth = req.headers.authorization;
+      state.statusMethod = req.method;
+      return done({ status: "NOT_RUN", today: "2026-12-16", authorization: "do-not-return" });
+    }
     if (u.pathname.startsWith("/api/coupon-director/")) {
       state.couponAuth.push(req.headers.authorization || "");
       const body = u.pathname.endsWith("/issues") ? { ok: true, issues: [{ coupon_no: "123", issue_no: "1", member_id: "private-member", used_coupon: "F" }] }
@@ -66,6 +71,8 @@ async function setup({ authMode = "oauth", isRender = false, configured = true, 
   resourceUrl = `${app.base}/mcp`;
   handler.fn = createMcpRoute({
     upstreamBaseUrl: upstream.base,
+    newCollectionBaseUrl: upstream.base,
+    newCollectionCredential: "fixture:status-auth",
     timeoutMs,
     couponCredential,
     auth: configured
@@ -130,12 +137,12 @@ test("protected resource metadata advertises samplas.read, the coupon, member an
   } finally { await t.close(); }
 });
 
-test("MCP initialize, exactly 15 read-only tools with samplas.read security, tool execution", async () => {
+test("MCP initialize, exactly 16 read-only tools with samplas.read security, tool execution", async () => {
   const t = await setup();
   try {
     const client = await connect(t.resourceUrl, await t.sign());
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 16);
     for (const tool of tools) {
       assert.equal(tool.annotations.readOnlyHint, true, tool.name);
       assert.equal(tool.inputSchema.type, "object", tool.name);
@@ -151,6 +158,11 @@ test("MCP initialize, exactly 15 read-only tools with samplas.read security, too
     assert.equal(result.structuredContent.data.growth.growthRate, null);
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
 
+    const status = await client.callTool({ name: "get_new_collection_sync_status", arguments: {} });
+    assert.equal(status.structuredContent.data.status, "NOT_RUN");
+    assert.equal(t.state.statusMethod, "GET");
+    assert.equal(t.state.statusAuth, "Basic " + Buffer.from("fixture:status-auth").toString("base64"));
+    assert.doesNotMatch(JSON.stringify(status), /do-not-return|status-auth/);
     const order = await client.callTool({ name: "get_cafe24_analytics_order", arguments: { orderId: "20261127-0000042" } });
     assert.equal(order.isError, false);
     assert.equal(order.structuredContent.data.rows[0].clickIdentifiersPresent.fbclid, true);
@@ -246,7 +258,7 @@ test("wire format: initialize, id preservation, notifications, unknown method, m
 
     const list = await (await rpc(t, token, { jsonrpc: "2.0", id: 42, method: "tools/list", params: {} })).json();
     assert.equal(list.id, 42);
-    assert.equal(list.result.tools.length, 15);
+    assert.equal(list.result.tools.length, 16);
     for (const tool of list.result.tools) {
       assert.equal(tool.inputSchema.type, "object", tool.name);
       assert.equal(tool.inputSchema.additionalProperties, false, tool.name);

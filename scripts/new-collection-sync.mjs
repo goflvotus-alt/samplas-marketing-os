@@ -245,7 +245,7 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
   // Every non-Meta input as read: any change between the reviewed dry-run and the locked re-plan changes the approval.
   const sourcesSha256 = sha256(JSON.stringify(["ecount", "cafe24", "garage", "discount", "policy"].map(key => [key, sources[key].at, sources[key].rows])));
   const approval = approvalSha256({ mode, runDate, currentFilter: meta.filter, filter, expected, approvedSha256, sourcesSha256, excludedProducts, excludedOptions });
-  return { runDate, seasons, candidates, additions, removals, holds, filter, expected, approval, approvedSha256, sourcesSha256, listMismatch, excludedProducts, excludedOptions,
+  return { runDate, metaAt: sources.meta.at, seasons, candidates, additions, removals, holds, filter, expected, approval, approvedSha256, sourcesSha256, listMismatch, excludedProducts, excludedOptions,
     status: listMismatch ? "LIST_MISMATCH" : candidates.length || excludedProducts.length ? "READY" : "NO_CHANGES" };
 }
 
@@ -308,7 +308,8 @@ export async function runNewCollection({
         await writeFile(initialMarker, backup, { mode: 0o600, flag: "wx", flush: true });
       }
       await rmdir(lock);
-      return { status: "VERIFIED", backup, comparison };
+      return { status: "VERIFIED", backup, comparison, metaAt: fresh.metaAt, additions: fresh.additions,
+        excludedProducts: fresh.excludedProducts, excludedOptions: fresh.excludedOptions };
     } catch (error) {
       return { status: "VERIFY_FAILED", backup, lock, error: error.message };
     }

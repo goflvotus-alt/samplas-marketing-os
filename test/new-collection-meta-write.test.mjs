@@ -145,7 +145,7 @@ test("Render route: internal Basic POST only, off switch, no proxy mode; Meta PO
 test("live server with the switch unset: no auth 403, GET 403, authorized POST 409 off, nothing written", async t => {
   const { spawn } = await import("node:child_process");
   const { createServer } = await import("node:net");
-  const { mkdtemp, rm, readdir, writeFile } = await import("node:fs/promises");
+  const { mkdtemp, mkdir, rm, readdir, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
@@ -173,6 +173,45 @@ test("live server with the switch unset: no auth 403, GET 403, authorized POST 4
   const off = await fetch(url, { method: "POST", headers: basic, body });
   assert.equal(off.status, 409);
   assert.match((await off.json()).error, /NEW_COLLECTION_META_WRITES is off/);
+  const statusUrl = new URL("status", url);
+  assert.equal((await fetch(statusUrl)).status, 403);
+  assert.equal((await fetch(statusUrl, { method: "POST", headers: basic })).status, 403);
+  const status = await fetch(statusUrl, { headers: basic });
+  assert.equal(status.status, 200);
+  assert.equal(status.headers.get("Cache-Control"), "no-store");
+  assert.equal((await status.json()).mode, "off");
+  const proofUrl = new URL("source-proof", url);
+  assert.equal((await fetch(proofUrl)).status, 403);
+  assert.equal((await fetch(proofUrl, { method: "POST", headers: basic })).status, 403);
+  assert.equal((await fetch(proofUrl, { headers: basic })).status, 409);
+  const { bindEcountInventoryUpload, ECOUNT_DIAGNOSTIC, ECOUNT_LATEST } = await import("../scripts/new-collection-ecount-source.mjs");
+  const { buildIntelligenceBrandRegistry } = await import("../scripts/intelligence-brand-registry.mjs");
+  const fitted = new Date(Date.now() - 20).toISOString();
+  const rows = [{ productCode: "A", productName: "Model" }];
+  const files = [{ relativePath: ECOUNT_LATEST, jsonText: JSON.stringify(rows) },
+    { relativePath: ECOUNT_DIAGNOSTIC, jsonText: JSON.stringify({
+      finishedAt: fitted, productPagination: { fetchedAt: fitted, complete: true, totalProducts: 1 }, counts: { latestCount: 1 }
+    }) }];
+  bindEcountInventoryUpload(files);
+  await mkdir(join(dir, "ecount-inventory"), { recursive: true });
+  await mkdir(join(dir, "intelligence"), { recursive: true });
+  for (const file of files) await writeFile(join(dir, file.relativePath), file.jsonText);
+  await writeFile(join(dir, "ecount-inventory/product-master.json"), JSON.stringify({
+    schemaVersion: 1, fetchedAt: fitted, complete: true, totalProducts: 1, products: rows
+  }));
+  const masterBrands = [{ brand_code: "B0000001", brand_name: "Approved" }];
+  const derived = buildIntelligenceBrandRegistry(masterBrands);
+  await writeFile(join(dir, "brand-master.json"), JSON.stringify({ brands: masterBrands }));
+  await writeFile(join(dir, "intelligence/brand-master-list.json"), JSON.stringify(derived.brands));
+  await writeFile(join(dir, "intelligence/brand-aliases.json"), JSON.stringify(derived.aliases));
+  const fresh = await fetch(proofUrl, { headers: basic });
+  assert.equal(fresh.status, 200);
+  const { ecount, hashes, brandHashes } = await fresh.json();
+  assert.equal(ecount.total, 1);
+  proofUrl.searchParams.set("proof", JSON.stringify({ hashes, brandHashes }));
+  assert.deepEqual(await (await fetch(proofUrl, { headers: basic })).json(), { ok: true });
+  await writeFile(join(dir, ECOUNT_LATEST), "[]");
+  assert.equal((await fetch(proofUrl, { headers: basic })).status, 409);
   assert.equal((await readdir(dir)).includes("new-collection-backups"), false);
 });
 
@@ -242,4 +281,32 @@ test("a verified daily expiry may remove the last live option", async () => {
     ? { filter: original, ids: new Set([current[0]]), groups: new Map([[current[0], "11"]]) }
     : { filter: state.filter, ids: new Set(), groups: new Map() };
   assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED");
+});
+
+test("a changed ECOUNT generation immediately before the write produces no Meta POST", async () => {
+  const { state, deps } = harness();
+  const hashes = [SRC, APPROVED, SRC];
+  deps.verifyEcountSource = async actual => {
+    assert.deepEqual(actual, hashes);
+    assert.equal(state.backups.length, 1);
+    throw new Error("source switched after planning");
+  };
+  const response = await applyNewCollectionFilter(request({ mode: "daily", ecountSourceHashes: hashes, brandSourceHashes: [APPROVED, APPROVED, APPROVED] }), deps);
+  assert.equal(response.status, "ECOUNT_STALE");
+  assert.equal(state.posts.length, 0);
+});
+
+test("production writer requires current source proofs from Mac and server, while rollback remains exempt", async () => {
+  const { state, deps } = harness();
+  deps.verifyEcountSource = async (ecount, brands) => {
+    assert.deepEqual(ecount, [SRC, SRC, SRC]);
+    assert.deepEqual(brands, [APPROVED, APPROVED, APPROVED]);
+  };
+  const daily = request({ mode: "daily" });
+  assert.equal((await applyNewCollectionFilter(daily, deps)).status, "ECOUNT_STALE");
+  assert.equal(state.posts.length, 0);
+  const result = await applyNewCollectionFilter({ ...daily, ecountSourceHashes: [SRC, SRC, SRC],
+    brandSourceHashes: [APPROVED, APPROVED, APPROVED] }, deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.posts.length, 1);
 });

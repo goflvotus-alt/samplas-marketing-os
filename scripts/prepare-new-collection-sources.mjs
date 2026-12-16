@@ -6,7 +6,7 @@ import ExcelJS from "exceljs";
 import { buildCafe24EcountProductMatchingDiagnostic } from "./diagnose-cafe24-ecount-product-matching.mjs";
 
 export async function readDiscountWorkbook(path) {
-  const bytes = await readFile(path);
+  const bytes = Buffer.isBuffer(path) ? path : await readFile(path);
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.load(bytes);
   const rows = [];

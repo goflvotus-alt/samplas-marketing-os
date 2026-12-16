@@ -46,9 +46,9 @@ const clientsBody = (since, until) => {
   };
 };
 
-test("exactly 36 tools (15 business + 5 coupon + 5 member + 6 coupon write + 5 system), all with strict object schemas", () => {
+test("exactly 37 tools (16 business + 5 coupon + 5 member + 6 coupon write + 5 system), all with strict object schemas", () => {
   assert.deepEqual(READ_TOOLS.map((t) => t.name), [
-    "get_sales_summary", "get_monthly_report", "get_clients_summary", "get_foreign_sales", "get_brand",
+    "get_new_collection_sync_status", "get_sales_summary", "get_monthly_report", "get_clients_summary", "get_foreign_sales", "get_brand",
     "get_pending_brands", "get_new_brands", "get_inventory", "get_advertising_summary", "get_cafe24_analytics_order", "get_commercial_policy",
     "get_crm_monthly", "get_crm_cohort", "get_crm_acquisition", "get_crm_data_quality",
     "list_coupon_campaigns", "get_coupon_usage", "select_coupon_audience", "get_coupon_orders", "get_coupon_performance",
@@ -406,4 +406,15 @@ test("get_brand: fallback brand shows explicit vs effective policy", async () =>
   assert.equal(cp.discountPercent, 20);
   assert.equal(cp.policySource, "SOURCING_DEFAULT");
   assert.equal(out.data.sourcingType, "WHOLESALE");
+});
+
+test("NEW COLLECTION read tool reports NOT_RUN and strips upstream extra fields", async () => {
+  const path = "/api/meta/new-collection/status";
+  const up = stub({ [path]: { status: "NOT_RUN", today: "2026-12-16", lastRunDate: "2026-12-15",
+    sourceComplete: false, token: "private", sources: { ecount: { complete: false, path: "/private/location" } } } });
+  const result = await runReadTool("get_new_collection_sync_status", {}, up);
+  assert.equal(result.data.status, "NOT_RUN");
+  assert.equal(result.meta.completeness, "UNAVAILABLE");
+  assert.deepEqual(up.calls, [{ path, params: {} }]);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
 });

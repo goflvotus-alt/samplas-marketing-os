@@ -138,6 +138,8 @@ import { COUPON_WRITE_PREFIX, couponWriteApiVersion, handleCouponWriteRequest } 
 import { claimDispatch, openStore as openCouponWriteStore, parseTestReleaseMembers } from "./scripts/coupon-write-flow.mjs";
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
+import { assertNewCollectionSourcesUnchanged, bindEcountInventoryUpload, readNewCollectionBrands, readNewCollectionEcountSource } from "./scripts/new-collection-ecount-source.mjs";
+import { createNewCollectionServerScheduler, newCollectionServerMode } from "./scripts/new-collection-server-scheduler.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createWeeklyWorkReportScheduler } from "./scripts/weekly-work-scheduler.mjs";
 import { createWeeklyPerformanceScheduler } from "./scripts/weekly-performance-scheduler.mjs";
@@ -169,6 +171,8 @@ const metaAccessTokenEnvFallback = env.META_ACCESS_TOKEN || "";
 let metaStoredAccessTokenCache = "";
 await readMetaTokenRecord().catch(() => {});
 const port = Number(env.PORT || 8787);
+const newCollectionServerModeValue = newCollectionServerMode(env, workDir);
+const newCollectionServer = createNewCollectionServerScheduler({ workDir, mode: newCollectionServerModeValue, port });
 const host = env.HOST || "127.0.0.1";
 const graphVersion = env.GRAPH_VERSION || "v25.0";
 const isMainModule = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -1733,6 +1737,26 @@ const server = isMainModule ? createServer(async (req, res) => {
         return json(res, { error: { message: safeErrorMessage(error), code: error.code ?? null, error_subcode: error.body?.error?.error_subcode ?? null, type: error.type ?? null } }, error.status >= 400 && error.status < 600 ? error.status : 502);
       }
     }
+    if (url.pathname === "/api/meta/new-collection/source-proof") {
+      if (req.method !== "GET" || !env.CAFE24_PROXY_BASIC_AUTH || !isAuthorizedInternalRequest(req)) return json(res, { ok: false, error: "forbidden" }, 403);
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const proof = url.searchParams.get("proof");
+        if (proof !== null) {
+          const { hashes, brandHashes } = JSON.parse(proof);
+          await assertNewCollectionSourcesUnchanged(workDir, hashes, brandHashes);
+          return json(res, { ok: true });
+        }
+        const [ecount, brand] = await Promise.all([readNewCollectionEcountSource(workDir), readNewCollectionBrands(workDir)]);
+        return json(res, { ...ecount, ...brand });
+      } catch { return json(res, { ok: false, error: "SOURCE_PROOF_UNAVAILABLE" }, 409); }
+    }
+    if (url.pathname === "/api/meta/new-collection/status") {
+      if (req.method !== "GET" || !env.CAFE24_PROXY_BASIC_AUTH || !isAuthorizedInternalRequest(req)) return json(res, { ok: false, error: "forbidden" }, 403);
+      res.setHeader("Cache-Control", "no-store");
+      try { return json(res, await newCollectionServer.status()); }
+      catch { return json(res, { ok: false, error: "status unavailable" }, 503); }
+    }
     if (url.pathname === "/api/meta/new-collection/filter") {
       // The only Meta write this route can make: the filter of NEW COLLECTION set 648461198260362, bound to a reviewed
       // approval SHA (scripts/new-collection-meta-write.mjs). Internal Basic only, off unless NEW_COLLECTION_META_WRITES=on.
@@ -1971,6 +1995,9 @@ const server = isMainModule ? createServer(async (req, res) => {
       else if (r.step === "tags") console.log(`[PRODUCT_TAGS] new-arrivals ${r.folderName} TAG_VERIFIED`);
     }
   }).catch(() => console.error("[PRODUCT_TAGS] new-arrivals tick failed")), 60 * 1000);
+  if (newCollectionServerModeValue !== "off") {
+    setInterval(() => newCollectionServer.tick().catch(() => console.error("[NEW_COLLECTION] scheduler check failed")), 60000);
+  }
   // One-off tracking test: armed only by WORK_DIR/tracking-test/schedule.json, runs as a child process.
   const trackingTestTick = createTrackingTestScheduler({ env });
   setInterval(() => trackingTestTick().catch(() => console.error("[TRACKING_TEST] check failed")), 60000);
@@ -4070,6 +4097,7 @@ async function uploadWorkDataFiles(payload) {
     };
   });
 
+  bindEcountInventoryUpload(prepared);
   const conflicts = prepared.filter((file) => existsSync(file.target)).map((file) => file.relativePath);
   if (conflicts.length && !overwrite) {
     throw Object.assign(new Error(`기존 work 데이터가 있어 업로드를 중단합니다: ${conflicts.join(", ")}`), { status: 409 });
@@ -9937,6 +9965,7 @@ function newCollectionWriteDeps() {
       postFilter: graphPostNewCollectionFilter
     },
     productMaster: async () => JSON.parse(await readFile(join(workDir, PRODUCT_MASTER_FILE), "utf8")),
+    verifyEcountSource: (hashes, brandHashes) => assertNewCollectionSourcesUnchanged(workDir, hashes, brandHashes),
     async findBackup(target, proposed) {
       const dir = join(workDir, "new-collection-backups");
       for (const name of await fsReaddir(dir)) {
