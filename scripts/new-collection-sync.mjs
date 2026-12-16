@@ -275,7 +275,6 @@ export async function runNewCollection({
       if (error.code !== "ENOENT") throw error;
       return "";
     })) throw new Error("Initial application already verified");
-    const dailyMarker = join(backupDir, productSetId + "." + plan.runDate + ".attempt");
     // Recollect inside the lock so any changed evidence invalidates the earlier plan.
     const sources = await collect();
     const fresh = planNewCollection(sources, { mode, approvedProducts });
@@ -296,8 +295,8 @@ export async function runNewCollection({
       catalogId, productSetId, filter: before.filter, sha256: sha256(before.filter),
       proposedSha256: sha256(fresh.filter), baseline: [...baseline], approval: fresh.approval, excludedProducts: fresh.excludedProducts, excludedOptions: fresh.excludedOptions
     }), { mode: 0o600, flag: "wx", flush: true });
-    // One attempted write per KST day across both modes keeps the daily cap cumulative.
-    await writeFile(dailyMarker, backup, { mode: 0o600, flag: "wx", flush: true });
+    // Keep a separate attempt record for each verified preflight and its backup.
+    await writeFile(backup + ".attempt", backup, { mode: 0o600, flag: "wx", flush: true });
     try {
       await meta.writeFilter(fresh.filter, { ...fresh, mode, currentFilter: before.filter });
       const after = await meta.readSet();

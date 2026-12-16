@@ -58,9 +58,9 @@ node scripts/run-new-collection-daily.mjs "$config_json"           # 계획만
 NEW_COLLECTION_AUTOSYNC=on node scripts/run-new-collection-daily.mjs "$config_json" --apply
 ```
 
-설정 JSON(저장소 밖, 0600): `rootDir`, `discountWorkbook`, `approvedCarnetFile`, `reviewedBrandsFile`, `brandListFile`, `brandAliasesFile`. `rootDir/backups`는 최초 적용과 같은 폴더여야 한다(최초 검증 기록과 일일 1회 기록이 여기에 있다).
+설정 JSON(저장소 밖, 0600): `rootDir`, `discountWorkbook`, `approvedCarnetFile`, `reviewedBrandsFile`, `brandListFile`, `brandAliasesFile`. `rootDir/backups`는 최초 적용과 같은 폴더여야 한다(최초 검증 기록과 실행별 백업·시도 기록이 여기에 있다).
 
-쓰기 조건은 모두 기존 것 그대로다: 최초 검증 기록, `NEW_COLLECTION_AUTOSYNC=on`, 일일 실행의 자동 생성 검증 SHA, Render `NEW_COLLECTION_META_WRITES=on`, 하루 1회 기록, 사후 재조회와 자동 롤백.
+일일 적용 조건은 최초 검증 기록, `NEW_COLLECTION_AUTOSYNC=on`, 일일 실행의 자동 생성 검증 SHA, Render `NEW_COLLECTION_META_WRITES=on`, 동시 실행 잠금, 실행별 백업·시도 기록, 사후 재조회와 자동 롤백이다. 일일 예약과 별도로, 같은 날 다시 실행하면 최신 원천과 Meta 구성을 재조회한다. 변경이 없으면 쓰기 없이 종료한다.
 
 macOS LaunchAgent 예시(설치는 별도 승인):
 

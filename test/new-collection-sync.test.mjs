@@ -339,3 +339,61 @@ test("date-bound exclusion preserves just-under-six-month members and holds unce
   d.ecount.rows.push({ ...d.ecount.rows[0], code: "CAR271OT001", barcode: "CAR271OT001" });
   assert.deepEqual(planNewCollection(d, { now }).excludedProducts, []);
 });
+
+test("same-day rerun preserves earlier records, writes only fresh changes, and rejects overlap", async t => {
+  const data = fixture();
+  const backupDir = await mkdtemp(join(tmpdir(), "new-collection-rerun-"));
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
+  const day = kstDate(new Date(data.ecount.at));
+  const initial = join(backupDir, "648461198260362.initial-verified");
+  const legacyAttempt = join(backupDir, "648461198260362." + day + ".attempt");
+  await writeFile(initial, "initial verified backup");
+  let release, entered;
+  const barrier = new Promise(resolve => { release = resolve; });
+  const writing = new Promise(resolve => { entered = resolve; });
+  let writes = 0, collections = 0;
+  const collect = async () => { collections++; return data; };
+  const meta = {
+    readSet: async () => ({ filter: data.meta.filter, rows: data.meta.current }),
+    preview: async (_filter, plan) => data.meta.rows.filter(row => plan.expected.has(row.id)),
+    writeFilter: async (filter, plan) => {
+      if (++writes === 1) { entered(); await barrier; }
+      data.meta.filter = filter;
+      data.meta.current = data.meta.rows.filter(row => plan.expected.has(row.id));
+    }
+  };
+  const run = () => runNewCollection({ collect, meta, backupDir, apply: true,
+    env: { NEW_COLLECTION_AUTOSYNC: "on" } });
+  const first = run();
+  await writing;
+  try {
+    await assert.rejects(run(), { code: "EEXIST" });
+  } finally {
+    release();
+  }
+  const result = await first;
+  assert.equal(result.status, "VERIFIED");
+  const firstBackup = await readFile(result.backup, "utf8");
+  await writeFile(legacyAttempt, result.backup);
+  const beforeNoop = collections;
+  assert.equal((await run()).status, "NO_CHANGES");
+  assert.equal(collections, beforeNoop + 1);
+  assert.equal(writes, 1);
+
+  const nextCode = data.ecount.rows[0].code + "9";
+  data.ecount.rows.push({ ...data.ecount.rows[0], productNo: "3", code: nextCode, barcode: nextCode });
+  data.cafe24.rows.push({ ...data.cafe24.rows[0], productNo: "3", identityKey: "different" });
+  data.policy.rows[0].approvedProductNumbers.push("3");
+  data.meta.rows.push(option("next", "3"));
+  const preview = await runNewCollection({ collect, meta, backupDir });
+  assert.equal(preview.runDate, day);
+  assert.deepEqual(preview.candidates, ["3"]);
+  const repeated = await run();
+  assert.equal(repeated.status, "VERIFIED");
+  assert.equal(writes, 2);
+  assert.notEqual(repeated.backup, result.backup);
+  assert.equal(await readFile(result.backup, "utf8"), firstBackup);
+  assert.equal(await readFile(legacyAttempt, "utf8"), result.backup);
+  assert.equal(await readFile(initial, "utf8"), "initial verified backup");
+  assert.equal(await readFile(repeated.backup + ".attempt", "utf8"), repeated.backup);
+});
