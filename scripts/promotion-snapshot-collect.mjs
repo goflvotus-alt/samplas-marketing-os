@@ -168,7 +168,9 @@ function verdict(live, couponNo, asOf, startedAt, endedAt, maxDurationMs = DASHB
 
 // Collects and stores one reporting point. Returns { status, code?, reasons?, campaignId, point, asOf?, ... } with
 // status SAVED, NOT_DUE, ALREADY_COLLECTED, BUSY, REFUSED or NOT_SAVED. Throws only on an unexpected program error.
-export async function collectPerformanceSnapshot({ storePath, upstream, gate, campaignId, point, now = Date.now, limits = DASHBOARD_LIMITS }) {
+// expectedAsOf (optional, the STEP 6-B scheduler's planned time): a check only. The asOf used is always the one computed
+// from the stored campaign; if the two differ the run is refused before any Cafe24 read, ALREADY_COLLECTED or write.
+export async function collectPerformanceSnapshot({ storePath, upstream, gate, campaignId, point, now = Date.now, limits = DASHBOARD_LIMITS, expectedAsOf }) {
   const base = { campaignId, point };
   try {
     if (typeof campaignId !== "string" || !ID.test(campaignId)) refuse("INVALID_CAMPAIGN_ID");
@@ -176,9 +178,11 @@ export async function collectPerformanceSnapshot({ storePath, upstream, gate, ca
     if (!gate || typeof gate.run !== "function") refuse("GATE_REQUIRED");
     if (typeof now !== "function") refuse("INVALID_TIME");
     limits = checkLimits(limits);
+    if (expectedAsOf !== undefined && (typeof expectedAsOf !== "string" || !Number.isFinite(Date.parse(expectedAsOf)) || iso(Date.parse(expectedAsOf)) !== expectedAsOf)) refuse("INVALID_EXPECTED_ASOF");
     const before = readStore(storePath, campaignId, point);
     const input = before.input;
     const asOf = pointAsOf(input.campaign, point);
+    if (expectedAsOf !== undefined && asOf !== expectedAsOf) refuse("EXPECTED_ASOF_MISMATCH");
     const state = pointState(before.rows, asOf);
     if (state === "ALREADY_COLLECTED") return { ...base, status: "ALREADY_COLLECTED", asOf };
     if (state === "NEEDS_REVIEW") refuse("EXISTING_SNAPSHOT_NEEDS_REVIEW");

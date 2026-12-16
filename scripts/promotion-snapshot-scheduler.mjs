@@ -30,10 +30,13 @@ export const MAX_ATTEMPTS = 3;
 export const RETRY_MS = 10 * 60 * 1000;
 const ID = /^[A-Za-z0-9_-]{3,64}$/;
 const POINT = /^D\+(0|[1-9]\d{0,2})$/;
-const STATES = ["PENDING", "RUNNING", "RETRY_PENDING", "SUCCEEDED", "MISSED", "FAILED_FINAL", "NEEDS_REVIEW"];
+const STATES = ["PENDING", "RUNNING", "RETRY_PENDING", "VERIFY_PENDING", "SUCCEEDED", "MISSED", "FAILED_FINAL", "NEEDS_REVIEW"];
 const FINAL = ["SUCCEEDED", "MISSED", "FAILED_FINAL", "NEEDS_REVIEW"];
 const STATE_KEYS = ["campaignId", "point", "asOf", "state", "attempts", "lastAttemptAt", "nextAttemptAt", "completedAt", "lastResultCode", "lastReasons", "revisions"];
 const iso = t => new Date(t).toISOString();
+const CODE = /^[A-Z0-9_]{1,64}$/;
+const PAIR = { "coupon-usage-v1": 1, "crm-conversion-v1": 1 };
+const isIso = v => typeof v === "string" && Number.isFinite(Date.parse(v)) && iso(Date.parse(v)) === v;
 
 // Collector results that end the point. Everything not listed under MISSED or RETRY needs a person.
 const MISSED_CODES = ["POINT_PASSED_GRACE", "COLLECTION_LATE"];
@@ -61,11 +64,36 @@ export function parseConfig(text) {
 }
 
 // A state file read back: null when absent; { invalid } when it cannot be read or is not a state this scheduler wrote.
-function checkState(s, campaignId, point) {
-  const ok = s && typeof s === "object" && !Array.isArray(s) && Object.keys(s).every(k => STATE_KEYS.includes(k)) &&
-    s.campaignId === campaignId && s.point === point && typeof s.asOf === "string" && STATES.includes(s.state) &&
-    Number.isSafeInteger(s.attempts) && s.attempts >= 0 && s.attempts <= MAX_ATTEMPTS &&
-    ["lastAttemptAt", "nextAttemptAt", "completedAt"].every(k => s[k] == null || Number.isFinite(Date.parse(s[k])));
+// Every field is checked by shape, and each state by the fields it must (and must not) carry. A missing field is null.
+export function checkState(s, campaignId, point) {
+  if (!s || typeof s !== "object" || Array.isArray(s) || Object.keys(s).some(k => !STATE_KEYS.includes(k))) return { invalid: "STATE_INVALID" };
+  const v = k => s[k] ?? null;
+  const at = k => (v(k) === null ? null : Date.parse(v(k)));
+  const n = s.attempts;
+  const common = s.campaignId === campaignId && s.point === point && isIso(s.asOf) && STATES.includes(s.state) &&
+    Number.isSafeInteger(n) && n >= 0 && n <= MAX_ATTEMPTS &&
+    ["lastAttemptAt", "nextAttemptAt", "completedAt"].every(k => v(k) === null || isIso(v(k))) &&
+    (v("lastResultCode") === null || (typeof s.lastResultCode === "string" && CODE.test(s.lastResultCode))) &&
+    (v("lastReasons") === null || (Array.isArray(s.lastReasons) && s.lastReasons.length <= 20 && s.lastReasons.every(x => typeof x === "string" && CODE.test(x)))) &&
+    (v("revisions") === null || JSON.stringify(s.revisions) === JSON.stringify(PAIR)) &&
+    (v("completedAt") === null || v("lastAttemptAt") === null || at("completedAt") >= at("lastAttemptAt"));
+  if (!common) return { invalid: "STATE_INVALID" };
+  const none = (...keys) => keys.every(k => v(k) === null);
+  const final = v("completedAt") !== null && none("nextAttemptAt");
+  const ok = {
+    PENDING: n === 0 && none("lastAttemptAt", "nextAttemptAt", "completedAt", "revisions"),
+    RUNNING: n >= 1 && v("lastAttemptAt") !== null && none("nextAttemptAt", "completedAt", "revisions"),
+    // The next try is never sooner than 10 minutes after the last one, and a retry must still be possible.
+    RETRY_PENDING: n >= 1 && n < MAX_ATTEMPTS && v("lastAttemptAt") !== null && v("nextAttemptAt") !== null &&
+      at("nextAttemptAt") >= at("lastAttemptAt") + RETRY_MS && none("completedAt", "revisions"),
+    // A collection reported a save; only the store read that confirms it is left (no Cafe24 read, no new attempt).
+    VERIFY_PENDING: n >= 1 && v("lastAttemptAt") !== null && ["SAVED", "ALREADY_COLLECTED"].includes(v("lastResultCode")) && none("nextAttemptAt", "completedAt", "revisions"),
+    // attempts may be 0: a pair found in the store completes the point without a collection.
+    SUCCEEDED: final && v("revisions") !== null,
+    MISSED: final && none("revisions"),
+    FAILED_FINAL: final && n === MAX_ATTEMPTS && none("revisions"),
+    NEEDS_REVIEW: final && v("lastResultCode") !== null
+  }[s.state];
   return ok ? s : { invalid: "STATE_INVALID" };
 }
 
@@ -81,6 +109,10 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
     if (reported.get(key) === line) return;
     reported.set(key, line);
     (error ? log.error : log.log).call(log, `${SCHEDULER_TAG} ${line}`);
+  };
+  // The store's state of a point; a read that throws is the same as an unavailable store (never "nothing stored").
+  const statusOf = (m, ctx, campaignId, point) => {
+    try { return m.snapshotPointStatus(ctx.storePath, campaignId, point); } catch { return { code: "STORE_UNAVAILABLE" }; }
   };
   const statePath = (campaignId, point) => join(dir, "runs", campaignId, point, "state.json");
   async function readState(campaignId, point) {
@@ -119,20 +151,29 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
     const t = now();
     const base = prev ?? { campaignId, point, asOf, state: "PENDING", attempts: 0 };
     const to = (state, patch = {}) => writeState({ ...base, ...patch, state, ...(FINAL.includes(state) ? { completedAt: iso(now()), nextAttemptAt: null } : {}) });
-    const pair = { "coupon-usage-v1": 1, "crm-conversion-v1": 1 };
+    const pair = PAIR;
     if (prev && FINAL.includes(prev.state)) {
       // Final states are never reopened. A SUCCEEDED record is compared with the store once per process.
       if (prev.state === "SUCCEEDED" && !checked.has(key)) {
-        const st = m.snapshotPointStatus(ctx.storePath, campaignId, point);
+        const st = statusOf(m, ctx, campaignId, point);
         if (st.code === "STORE_UNAVAILABLE") return false;
         checked.add(key);
         if (st.state !== "ALREADY_COLLECTED" || st.asOf !== asOf) await to("NEEDS_REVIEW", { lastResultCode: "SUCCEEDED_WITHOUT_STORED_PAIR", completedAt: prev.completedAt });
       }
       return false;
     }
+    if (prev?.state === "VERIFY_PENDING") {
+      // A save was reported but not yet confirmed: read the store only, at any time (also after the grace and after a
+      // restart). Never a Cafe24 read and never a new attempt.
+      const st = statusOf(m, ctx, campaignId, point);
+      if (st.code === "STORE_UNAVAILABLE") { say(key, { campaignId, point, state: "VERIFY_PENDING", attempts: prev.attempts, code: "STORE_UNAVAILABLE" }, true); return false; }
+      if (st.state === "ALREADY_COLLECTED" && st.asOf === asOf) { checked.add(key); await to("SUCCEEDED", { revisions: pair }); }
+      else await to("NEEDS_REVIEW", { lastResultCode: st.code ?? `${prev.lastResultCode}_NOT_CONFIRMED` });
+      return false;
+    }
     if (t < Date.parse(asOf)) return false;
     // The store decides first: a completed pair (also one saved just before a crash) needs no Cafe24 read.
-    const st = m.snapshotPointStatus(ctx.storePath, campaignId, point);
+    const st = statusOf(m, ctx, campaignId, point);
     if (st.code === "STORE_UNAVAILABLE") { say(key, { campaignId, point, state: base.state, code: "STORE_UNAVAILABLE" }, true); return false; }
     if (st.code) { await to("NEEDS_REVIEW", { lastResultCode: st.code }); return false; }
     if (st.asOf !== asOf) { await to("NEEDS_REVIEW", { lastResultCode: "ASOF_MISMATCH" }); return false; }
@@ -142,7 +183,7 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
     // RUNNING found under the run lock: the run that wrote it ended without finishing (its process is gone). The
     // store holds nothing for the point (checked above), so that attempt counts as a failed one.
     let cur = base;
-    if (prev?.state === "RUNNING" && !prev.lastAttemptAt) { await to("NEEDS_REVIEW", { lastResultCode: "STATE_INVALID" }); return false; }
+    if (prev?.state === "RUNNING" && prev.attempts >= MAX_ATTEMPTS) { await to("FAILED_FINAL", { lastResultCode: "INTERRUPTED" }); return false; }
     if (prev?.state === "RUNNING") cur = await to("RETRY_PENDING", { lastResultCode: "INTERRUPTED", nextAttemptAt: iso(Date.parse(prev.lastAttemptAt) + RETRY_MS) });
     if (cur.attempts >= MAX_ATTEMPTS) { await writeState({ ...cur, state: "FAILED_FINAL", completedAt: iso(now()), nextAttemptAt: null }); return false; }
     if (cur.state === "RETRY_PENDING" && cur.nextAttemptAt && t < Date.parse(cur.nextAttemptAt)) return false;
@@ -151,7 +192,7 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
     const runningState = await writeState({ ...cur, state: "RUNNING", attempts: cur.attempts + 1, lastAttemptAt: iso(t), nextAttemptAt: null });
     let r;
     try {
-      r = await m.collectPerformanceSnapshot({ storePath: ctx.storePath, upstream: ctx.upstream, gate: ctx.gate, campaignId, point, now });
+      r = await m.collectPerformanceSnapshot({ storePath: ctx.storePath, upstream: ctx.upstream, gate: ctx.gate, campaignId, point, now, expectedAsOf: asOf });
     } catch {
       // A program error inside the collector: not retried automatically.
       await writeState({ ...runningState, state: "NEEDS_REVIEW", lastResultCode: "UNEXPECTED_ERROR", completedAt: iso(now()) });
@@ -164,9 +205,11 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
       return false;
     }
     if (r.status === "SAVED" || r.status === "ALREADY_COLLECTED") {
-      const after = m.snapshotPointStatus(ctx.storePath, campaignId, point);
+      const after = statusOf(m, ctx, campaignId, point);
       if (after.state === "ALREADY_COLLECTED" && after.asOf === asOf) { checked.add(key); await done("SUCCEEDED", { lastResultCode: r.status, revisions: pair }); }
-      else await done("NEEDS_REVIEW", { lastResultCode: `${r.status}_NOT_CONFIRMED` });
+      // The store could not be read back: not a failure and not "nothing stored"; the next tick reads it again.
+      else if (after.code === "STORE_UNAVAILABLE") await done("VERIFY_PENDING", { lastResultCode: r.status });
+      else await done("NEEDS_REVIEW", { lastResultCode: after.code ?? `${r.status}_NOT_CONFIRMED` });
       return true;
     }
     const reasons = Array.isArray(r.reasons) ? r.reasons.filter(x => typeof x === "string" && /^[A-Z0-9_]{1,64}$/.test(x)).slice(0, 20) : null;
@@ -176,7 +219,7 @@ export function createPromotionSnapshotScheduler({ workDir, load, now = Date.now
       : r.status === "REFUSED" && RETRY_CODES.includes(code);
     if (!retry) { await done("NEEDS_REVIEW", { lastResultCode: code, lastReasons: reasons }); return true; }
     if (runningState.attempts >= MAX_ATTEMPTS) { await done("FAILED_FINAL", { lastResultCode: code, lastReasons: reasons }); return true; }
-    await done("RETRY_PENDING", { lastResultCode: code, lastReasons: reasons, nextAttemptAt: iso(now() + RETRY_MS) });
+    await done("RETRY_PENDING", { lastResultCode: code, lastReasons: reasons, nextAttemptAt: iso(Math.max(now(), t) + RETRY_MS) });
     return true;
   }
 

@@ -9,7 +9,7 @@ It collects one D+n reporting point of a campaign through the existing engines:
 Both results are stored together as `coupon-usage-v1` and `crm-conversion-v1` snapshots, only when everything is verified.
 
 It is not a scheduler and not an HTTP route:
-- It has no timer or MCP tool of its own. The STEP 6-B scheduler (`docs/promotion-snapshot-scheduler.md`) is its only caller in the server. The scheduler uses `snapshotPointStatus` to read a point's stored state without collecting.
+- It has no timer or MCP tool of its own. The STEP 6-B scheduler (`docs/promotion-snapshot-scheduler.md`) is its only caller in the server. The scheduler uses `snapshotPointStatus` to read a point's stored state without collecting. It also passes its planned time as `expectedAsOf`. This is a check only: the asOf used is always the one computed from the stored campaign. A difference is refused with `EXPECTED_ASOF_MISMATCH` before any Cafe24 read, `ALREADY_COLLECTED` or write, and a value that is not a canonical ISO string is refused with `INVALID_EXPECTED_ASOF`.
 - No caller value other than `campaignId` and `point` (`D+n`) is accepted.
 - The `asOf` is the point's own time from `reportingPoints(campaignStartAt, [n])`. It is never "now" and never a caller time.
 

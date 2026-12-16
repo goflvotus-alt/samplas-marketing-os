@@ -8,12 +8,12 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createPromotionSnapshotScheduler, parseConfig, RETRY_MS } from "../scripts/promotion-snapshot-scheduler.mjs";
+import { checkState, createPromotionSnapshotScheduler, parseConfig, RETRY_MS } from "../scripts/promotion-snapshot-scheduler.mjs";
 import { collectPerformanceSnapshot, SNAPSHOT_SOURCE } from "../scripts/promotion-snapshot-collect.mjs";
 import { createObservationGate, createPromotionDashboardApi } from "../scripts/promotion-dashboard-api.mjs";
 import { ToolError } from "../scripts/mcp/upstream.mjs";
 import { COLLECT_GRACE_MS } from "../scripts/promotion-performance.mjs";
-import { initAnalyticsStore, openAnalyticsStore, openAnalyticsStoreReadOnly, registerCampaign, saveBaselineMembers, saveSnapshot } from "../scripts/promotion-analytics.mjs";
+import { getCampaign, initAnalyticsStore, openAnalyticsStore, openAnalyticsStoreReadOnly, registerCampaign, saveBaselineMembers, saveSnapshot, updateCampaign } from "../scripts/promotion-analytics.mjs";
 
 const ID = "garage-receipt-final";
 const COUPON = "6086973523300001311";
@@ -87,7 +87,7 @@ function fakeUpstream({ memberFail = () => false, usedOnSecondRead = false, onMe
 }
 
 // One scheduler on a temporary WORK_DIR: config written as given (null = no file), virtual clock, captured log.
-function setup(t, { config = CONFIG, at = D7 + 60_000, upstream = fakeUpstream(), gate = createObservationGate(), store = {}, dir } = {}) {
+function setup(t, { config = CONFIG, at = D7 + 60_000, upstream = fakeUpstream(), gate = createObservationGate(), store = {}, dir, wrap = m => m } = {}) {
   if (!dir) {
     dir = mkdtempSync(join(tmpdir(), "promo-sched-"));
     t.after(() => { chmodAll(dir); rmSync(dir, { recursive: true, force: true }); });
@@ -100,7 +100,7 @@ function setup(t, { config = CONFIG, at = D7 + 60_000, upstream = fakeUpstream()
   const log = { log: l => lines.push(l), error: l => lines.push(l) };
   let made = 0, loaded = 0;
   const tick = createPromotionSnapshotScheduler({ workDir: dir, now: () => clock.t, log, load: async () => ({ gate, upstream: () => { made++; return upstream.up; } }),
-    modules: async () => { loaded++; return { ...(await import("../scripts/promotion-snapshot-collect.mjs")), ...(await import("../scripts/promotion-analytics.mjs")), ...(await import("../scripts/promotion-performance.mjs")) }; } });
+    modules: async () => { loaded++; return wrap({ ...(await import("../scripts/promotion-snapshot-collect.mjs")), ...(await import("../scripts/promotion-analytics.mjs")), ...(await import("../scripts/promotion-performance.mjs")) }); } });
   const storePath = join(dir, "promotion-analytics", "promotion-analytics.sqlite");
   const statePath = point => join(schedDir, "runs", ID, point, "state.json");
   const state = (point = "D+7") => existsSync(statePath(point)) ? JSON.parse(readFileSync(statePath(point), "utf8")) : null;
@@ -270,9 +270,10 @@ test("13-14. ledger disagreement and an unverified BASELINE never save; NEEDS_RE
   await b.tick();
   assert.deepEqual([b.state().state, b.state().lastResultCode, rows(b.storePath).length, b.made()], ["NEEDS_REVIEW", "BASELINE_NOT_VERIFIED", 0, 0]);
   // NEEDS_REVIEW stays, even when the cause looks gone; FAILED_FINAL too.
-  for (const [state, code] of [["NEEDS_REVIEW", "STORE_CHANGED_DURING_COLLECTION"], ["FAILED_FINAL", "NOT_VERIFIED"]]) {
+  for (const [state, code, attempts] of [["NEEDS_REVIEW", "STORE_CHANGED_DURING_COLLECTION", 1], ["FAILED_FINAL", "NOT_VERIFIED", 3]]) {
     const r = setup(t);
-    writeState(r, "D+7", { campaignId: ID, point: "D+7", asOf: "2026-12-18T06:25:23.000Z", state, attempts: 1, lastAttemptAt: new Date(D7).toISOString(), lastResultCode: code });
+    writeState(r, "D+7", { campaignId: ID, point: "D+7", asOf: "2026-12-18T06:25:23.000Z", state, attempts, lastAttemptAt: new Date(D7).toISOString(), lastResultCode: code, completedAt: new Date(D7 + 1000).toISOString() });
+    assert.equal(r.state().state, state);
     for (let i = 0; i < 3; i++) { r.clock.t += 60_000; await r.tick(); }
     assert.deepEqual([r.state().state, r.made(), rows(r.storePath).length], [state, 0, 0], state);
   }
@@ -347,7 +348,7 @@ test("19. saved just before a crash (state still RUNNING): completed from the st
 
 test("20. SUCCEEDED on disk without the stored pair (or with one side only) goes to NEEDS_REVIEW, never re-collected", async t => {
   const s = setup(t, { at: D7 + 10 * 60_000 });
-  writeState(s, "D+7", { campaignId: ID, point: "D+7", asOf: "2026-12-18T06:25:23.000Z", state: "SUCCEEDED", attempts: 1, completedAt: new Date(D7).toISOString(), lastResultCode: "SAVED" });
+  writeState(s, "D+7", { campaignId: ID, point: "D+7", asOf: "2026-12-18T06:25:23.000Z", state: "SUCCEEDED", attempts: 1, completedAt: new Date(D7).toISOString(), lastResultCode: "SAVED", revisions: { "coupon-usage-v1": 1, "crm-conversion-v1": 1 } });
   await s.tick(); await s.tick();
   assert.deepEqual([s.state().state, s.state().lastResultCode, s.made(), rows(s.storePath).length], ["NEEDS_REVIEW", "SUCCEEDED_WITHOUT_STORED_PAIR", 0, 0]);
   // One side only in the store, no state: NEEDS_REVIEW, nothing repaired.
@@ -447,4 +448,166 @@ test("27. server wiring: one gate for dashboard and scheduler, a 60-second tick,
   const src = readFileSync(new URL("../scripts/promotion-snapshot-scheduler.mjs", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "");
   assert.doesNotMatch(src, /^import .*promotion-/m, "the scheduler loads the analytics modules only when enabled");
   assert.doesNotMatch(src, /setInterval|setTimeout|child_process|process\.env|fetch\(|INSERT|UPDATE|DELETE|unlink|rmdir|\brm\(/);
+});
+
+// ---- STEP 6-C FIX: state validation, read-only save confirmation, planned asOf -----------------------------------------
+const A = "2026-12-18T06:25:23.000Z";
+const L = "2026-12-18T06:26:23.000Z";
+const at = ms => new Date(Date.parse(L) + ms).toISOString();
+const PAIR = { "coupon-usage-v1": 1, "crm-conversion-v1": 1 };
+const VALID = {
+  PENDING: { attempts: 0, lastResultCode: "BUSY" },
+  RUNNING: { attempts: 1, lastAttemptAt: L },
+  RETRY_PENDING: { attempts: 1, lastAttemptAt: L, nextAttemptAt: at(RETRY_MS), lastResultCode: "NOT_VERIFIED", lastReasons: ["READ_PARTIAL"] },
+  VERIFY_PENDING: { attempts: 1, lastAttemptAt: L, lastResultCode: "SAVED" },
+  SUCCEEDED: { attempts: 0, completedAt: L, lastResultCode: "ALREADY_COLLECTED", revisions: PAIR },
+  MISSED: { attempts: 0, completedAt: L, lastResultCode: "POINT_PASSED_GRACE" },
+  FAILED_FINAL: { attempts: 3, lastAttemptAt: L, completedAt: at(1000), lastResultCode: "NOT_VERIFIED" },
+  NEEDS_REVIEW: { attempts: 1, completedAt: L, lastResultCode: "BASELINE_NOT_VERIFIED" }
+};
+const st = (state, over = {}) => ({ campaignId: ID, point: "D+7", asOf: A, state, ...VALID[state], ...over });
+const INVALID = [
+  // 1-2. RETRY_PENDING without a next time, or sooner than 10 minutes after the last attempt.
+  st("RETRY_PENDING", { nextAttemptAt: null }), st("RETRY_PENDING", { nextAttemptAt: at(RETRY_MS - 1) }), st("RETRY_PENDING", { lastAttemptAt: null }),
+  // 3. RUNNING without its attempt time.
+  st("RUNNING", { lastAttemptAt: null }), st("RUNNING", { lastAttemptAt: undefined }),
+  // 4. Attempts that do not fit the state.
+  st("PENDING", { attempts: 1 }), st("RUNNING", { attempts: 0 }), st("RETRY_PENDING", { attempts: 3 }), st("RETRY_PENDING", { attempts: 0 }),
+  st("VERIFY_PENDING", { attempts: 0 }), st("FAILED_FINAL", { attempts: 2 }), st("NEEDS_REVIEW", { attempts: 4 }), st("PENDING", { attempts: "0" }),
+  st("RUNNING", { attempts: 1.5 }), st("PENDING", { attempts: -1 }), st("PENDING", { attempts: null }),
+  // 5. completedAt and revisions.
+  ...["SUCCEEDED", "MISSED", "FAILED_FINAL", "NEEDS_REVIEW"].map(x => st(x, { completedAt: null })), st("SUCCEEDED", { completedAt: "yesterday" }),
+  st("FAILED_FINAL", { completedAt: at(-1) }), st("SUCCEEDED", { revisions: null }), st("SUCCEEDED", { revisions: { "coupon-usage-v1": 2, "crm-conversion-v1": 1 } }),
+  st("SUCCEEDED", { revisions: { "coupon-usage-v1": 1 } }), st("SUCCEEDED", { revisions: { ...PAIR, extra: 1 } }), st("SUCCEEDED", { revisions: [1, 1] }),
+  st("MISSED", { revisions: PAIR }), st("RUNNING", { revisions: PAIR }), st("RETRY_PENDING", { completedAt: at(RETRY_MS + 1) }),
+  st("SUCCEEDED", { nextAttemptAt: at(RETRY_MS) }), st("NEEDS_REVIEW", { nextAttemptAt: at(RETRY_MS) }), st("PENDING", { lastAttemptAt: L }), st("PENDING", { completedAt: L }),
+  // 6. Time and code types.
+  st("RUNNING", { lastAttemptAt: Date.parse(L) }), st("RUNNING", { lastAttemptAt: "2026-12-18" }), st("RUNNING", { lastAttemptAt: "2026-12-18T06:26:23Z" }),
+  st("RUNNING", { lastAttemptAt: "2026-12-18T15:26:23.000+09:00" }), st("PENDING", { asOf: Date.parse(A) }), st("PENDING", { asOf: "2026-12-18T06:25:23Z" }),
+  st("RETRY_PENDING", { nextAttemptAt: true }), st("NEEDS_REVIEW", { lastResultCode: null }), st("NEEDS_REVIEW", { lastResultCode: "bad code" }),
+  st("NEEDS_REVIEW", { lastResultCode: 5 }), st("RETRY_PENDING", { lastReasons: ["x y"] }), st("RETRY_PENDING", { lastReasons: "READ_PARTIAL" }),
+  st("RETRY_PENDING", { lastReasons: Array(21).fill("A") }), st("VERIFY_PENDING", { lastResultCode: "NOT_VERIFIED" }), st("VERIFY_PENDING", { lastResultCode: null }),
+  st("VERIFY_PENDING", { nextAttemptAt: at(RETRY_MS) }), st("PENDING", { state: "VERIFIED" }), st("PENDING", { memberId: "cust01" })
+];
+
+test("FIX 01 (1-6, 8): every state is checked for the fields it needs and must not carry; valid states are accepted as they are", () => {
+  for (const state of Object.keys(VALID)) assert.deepEqual(checkState(st(state), ID, "D+7"), st(state), state);
+  for (const bad of INVALID) assert.deepEqual(checkState(bad, ID, "D+7"), { invalid: "STATE_INVALID" }, JSON.stringify(bad));
+  // A file written by the scheduler itself (every key present, unused ones null) passes.
+  assert.ok(!checkState({ ...Object.fromEntries(["lastAttemptAt", "nextAttemptAt", "completedAt", "lastResultCode", "lastReasons", "revisions"].map(k => [k, null])), ...st("PENDING") }, ID, "D+7").invalid);
+});
+
+test("FIX 01 (7-8): an invalid state file is kept byte for byte, its point is never collected, one fixed code is logged; valid files keep working", async t => {
+  for (const bad of [INVALID[0], INVALID[1], INVALID[3], INVALID[5], INVALID[20], INVALID[23], INVALID[33]]) {
+    const s = setup(t);
+    const text = JSON.stringify(bad);
+    writeState(s, "D+7", text);
+    for (let i = 0; i < 3; i++) { s.clock.t += RETRY_MS; await s.tick(); }
+    assert.deepEqual([readFileSync(s.statePath("D+7"), "utf8"), s.made(), rows(s.storePath).length, s.lines], [text, 0, 0,
+      ['[PROMOTION_SNAPSHOT_SCHEDULER] {"campaignId":"garage-receipt-final","point":"D+7","state":"SKIPPED","code":"STATE_INVALID"}']], text);
+  }
+  // A valid RETRY_PENDING written by hand is honoured: no read before nextAttemptAt, a read at it.
+  const s = setup(t, { at: Date.parse(L) + RETRY_MS - 1 });
+  writeState(s, "D+7", st("RETRY_PENDING"));
+  await s.tick();
+  assert.equal(s.made(), 0);
+  s.clock.t = Date.parse(L) + RETRY_MS;
+  await s.tick();
+  assert.deepEqual([s.state().state, s.state().attempts, s.made()], ["SUCCEEDED", 2, 1]);
+});
+
+// Store reads made unavailable on demand, after the collection ran (returned code or thrown error).
+const flaky = (mode = "code") => {
+  const f = { down: false, collected: 0 };
+  f.wrap = m => ({ ...m,
+    snapshotPointStatus: (...a) => { if (f.down) { if (mode === "throw") throw new Error("SQLITE_BUSY"); return { code: "STORE_UNAVAILABLE" }; } return m.snapshotPointStatus(...a); },
+    collectPerformanceSnapshot: async o => { const r = await m.collectPerformanceSnapshot(o); f.collected++; f.down = true; return r; } });
+  return f;
+};
+
+test("FIX 02 (9-12, 16): a save that cannot be read back waits in VERIFY_PENDING; the next readable tick confirms it with no Cafe24 read and no new attempt", async t => {
+  for (const mode of ["code", "throw"]) {
+    const f = flaky(mode);
+    const s = setup(t, { wrap: f.wrap });
+    await s.tick();
+    assert.deepEqual([s.state().state, s.state().attempts, s.state().lastResultCode, s.made(), rows(s.storePath).length], ["VERIFY_PENDING", 1, "SAVED", 1, 2], mode);
+    const member = s.calls.member;
+    for (let i = 0; i < 3; i++) { s.clock.t += RETRY_MS; await s.tick(); }
+    assert.deepEqual([s.state().state, s.state().attempts, s.made(), s.calls.member, f.collected], ["VERIFY_PENDING", 1, 1, member, 1], "store still down: never MISSED, never NEEDS_REVIEW, never collected");
+    f.down = false;
+    s.clock.t += 60_000;
+    await s.tick();
+    const done = s.state();
+    assert.deepEqual([done.state, done.attempts, done.lastResultCode, done.revisions, s.made(), s.calls.member, f.collected, rows(s.storePath).length],
+      ["SUCCEEDED", 1, "SAVED", PAIR, 1, member, 1, 2], mode);
+    assert.deepEqual(rows(s.storePath).map(r => r.revision), [1, 1], "no new revision");
+  }
+  // An unavailable store before any collection is not "nothing stored": no MISSED is written past the grace.
+  const f = flaky();
+  f.down = true;
+  const s = setup(t, { at: D7 + 2 * COLLECT_GRACE_MS, wrap: f.wrap });
+  await s.tick();
+  assert.deepEqual([s.state(), s.made()], [null, 0]);
+});
+
+test("FIX 02 (13-14): VERIFY_PENDING survives a restart and the grace: a new process confirms the pair from the store only", async t => {
+  const f = flaky();
+  const s = setup(t, { wrap: f.wrap });
+  await s.tick();
+  assert.equal(s.state().state, "VERIFY_PENDING");
+  const restarted = setup(t, { dir: s.dir, config: CONFIG, at: D7 + 5 * COLLECT_GRACE_MS });
+  await restarted.tick();
+  assert.deepEqual([restarted.state().state, restarted.state().attempts, restarted.made(), rows(s.storePath).length], ["SUCCEEDED", 1, 0, 2]);
+});
+
+test("FIX 02 (15): a reported save the store does not hold (nothing, one side, another asOf or revision) goes to NEEDS_REVIEW, nothing repaired", async t => {
+  // Reported SAVED, nothing stored.
+  const s = setup(t, { wrap: m => ({ ...m, collectPerformanceSnapshot: async () => ({ status: "SAVED" }) }) });
+  await s.tick();
+  assert.deepEqual([s.state().state, s.state().lastResultCode, rows(s.storePath).length], ["NEEDS_REVIEW", "SAVED_NOT_CONFIRMED", 0]);
+  // VERIFY_PENDING found after a restart, against an empty store, one side only, a revision 2 pair, another asOf.
+  const seeds = { empty: [], oneSide: [["crm-conversion-v1", 1, A]], revision2: [["coupon-usage-v1", 2, A], ["crm-conversion-v1", 2, A]],
+    otherAsOf: [["coupon-usage-v1", 1, L], ["crm-conversion-v1", 1, L]] };
+  for (const [name, seed] of Object.entries(seeds)) {
+    const r = setup(t, { at: D7 + 5 * 60_000 });
+    const db = openAnalyticsStore(r.storePath);
+    for (const [v, rev, asOf] of seed) db.prepare("INSERT INTO snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(ID, "D+7", v, rev, asOf, L, SNAPSHOT_SOURCE, "COMPLETE", "COMPLETE", "[]", "{}", `h${v}${rev}`);
+    db.close();
+    const before = tableHash(r.storePath);
+    writeState(r, "D+7", st("VERIFY_PENDING"));
+    await r.tick();
+    assert.deepEqual([r.state().state, r.state().lastResultCode, r.made(), tableHash(r.storePath)], ["NEEDS_REVIEW", "SAVED_NOT_CONFIRMED", 0, before], name);
+  }
+});
+
+// The campaign changed between the scheduler's plan and the collector's read.
+const changeCampaign = (path, edit) => {
+  const db = openAnalyticsStore(path);
+  try { const { createdAt, updatedAt, ...doc } = getCampaign(db, ID); updateCampaign(db, edit(doc), updatedAt, Date.parse("2026-12-18T06:00:00Z")); } finally { db.close(); }
+};
+
+test("FIX 03 (17-20): the collector gets the planned asOf; a changed start or reportingWindows is refused before any read or write", async t => {
+  const seen = [];
+  const s = setup(t, { wrap: m => ({ ...m, collectPerformanceSnapshot: o => { seen.push(o.expectedAsOf); return m.collectPerformanceSnapshot(o); } }) });
+  await s.tick();
+  assert.deepEqual([seen, s.state().state, rows(s.storePath).length], [[A], "SUCCEEDED", 2]);
+  const cases = { start: doc => ({ ...doc, campaignStartAt: "2026-12-11T06:25:24.000Z" }), windows: doc => ({ ...doc, reportingWindows: [0, 14, 30, 60, 90] }) };
+  const codes = { start: "EXPECTED_ASOF_MISMATCH", windows: "POINT_NOT_A_REPORTING_POINT" };
+  for (const [name, edit] of Object.entries(cases)) {
+    let path;
+    const r = setup(t, { wrap: m => ({ ...m, collectPerformanceSnapshot: o => { changeCampaign(path, edit); return m.collectPerformanceSnapshot(o); } }) });
+    path = r.storePath;
+    const before = tableHash(r.storePath, (table, row) => table !== "campaigns" && table !== "campaign_coupons");
+    await r.tick();
+    assert.deepEqual([r.state().state, r.state().lastResultCode, r.made(), r.calls.member, rows(r.storePath).length], ["NEEDS_REVIEW", codes[name], 0, 0, 0], name);
+    assert.equal(tableHash(r.storePath, (table) => table !== "campaigns" && table !== "campaign_coupons"), before, `${name}: no write`);
+  }
+});
+
+test("FIX 03 (22): a campaign change during the Cafe24 reads is still caught by the in-transaction fingerprint", async t => {
+  let path;
+  const s = setup(t, { upstream: fakeUpstream({ onMember: (m, n) => { if (n === 1) changeCampaign(path, doc => ({ ...doc, campaignName: "renamed" })); } }) });
+  path = s.storePath;
+  await s.tick();
+  assert.deepEqual([s.state().state, s.state().lastResultCode, rows(s.storePath).length], ["NEEDS_REVIEW", "STORE_CHANGED_DURING_COLLECTION", 0]);
 });

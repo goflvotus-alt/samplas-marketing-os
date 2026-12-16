@@ -66,7 +66,27 @@ No member, order or issue ID, no raw response and no credential is ever stored.
 
 **Writing:** every write goes to a unique temporary file (`wx`) and is then renamed over the state file, so a write is atomic.
 
-**A bad file is never reset:** if a state file cannot be read, is not valid JSON, has an unknown field or value, belongs to another campaign or point, or has another `asOf`, that point is skipped and logged once (`STATE_INVALID`, `STATE_UNREADABLE`, `STATE_ASOF_MISMATCH`). The file is left for a person.
+**A bad file is never reset.** That point is skipped and logged once with a fixed code (`STATE_INVALID`, `STATE_UNREADABLE`, `STATE_ASOF_MISMATCH`). The file is never rewritten, deleted or collected over; it is left for a person. A missing file and a damaged one are different: a missing file means the point has not started.
+
+A state file is valid only if all of these hold:
+- **Keys and owner:** only the fields listed above; the same `campaignId` and `point`.
+- **Times:** `asOf`, `lastAttemptAt`, `nextAttemptAt` and `completedAt` are canonical ISO strings (`toISOString()`) or null. `completedAt` is not before `lastAttemptAt`.
+- **Attempts:** `attempts` is an integer from 0 to 3.
+- **Codes:** `lastResultCode` is a fixed code (`[A-Z0-9_]`, up to 64) or null. `lastReasons` is null or at most 20 such codes.
+- **Revisions:** `revisions` is null or exactly `{"coupon-usage-v1": 1, "crm-conversion-v1": 1}`.
+
+Each state also carries exactly its own fields:
+
+| State | Required | Must be empty |
+|---|---|---|
+| `PENDING` | attempts 0 | `lastAttemptAt`, `nextAttemptAt`, `completedAt`, `revisions` |
+| `RUNNING` | attempts 1-3, `lastAttemptAt` | `nextAttemptAt`, `completedAt`, `revisions` |
+| `RETRY_PENDING` | attempts 1-2, `lastAttemptAt`, `nextAttemptAt` at least 10 minutes after it | `completedAt`, `revisions` |
+| `VERIFY_PENDING` | attempts 1-3, `lastAttemptAt`, `lastResultCode` `SAVED` or `ALREADY_COLLECTED` | `nextAttemptAt`, `completedAt`, `revisions` |
+| `SUCCEEDED` | `completedAt`, `revisions`; attempts may be 0 (pair found in the store) | `nextAttemptAt` |
+| `MISSED` | `completedAt` | `nextAttemptAt`, `revisions` |
+| `FAILED_FINAL` | `completedAt`, attempts 3 | `nextAttemptAt`, `revisions` |
+| `NEEDS_REVIEW` | `completedAt`, `lastResultCode` | `nextAttemptAt` |
 
 | State | Meaning |
 |---|---|
@@ -74,6 +94,7 @@ No member, order or issue ID, no raw response and no credential is ever stored.
 | `PENDING` | Due; waiting (for example the last try was `BUSY`) |
 | `RUNNING` | A real collection is in progress, or was interrupted |
 | `RETRY_PENDING` | Failed temporarily; the next try is at `nextAttemptAt` |
+| `VERIFY_PENDING` | The collector reported a save, but the store could not be read back yet |
 | `SUCCEEDED` | The store holds the point's completed pair (both snapshots, revision 1) |
 | `MISSED` | The grace passed with nothing saved |
 | `FAILED_FINAL` | 3 real attempts failed |
@@ -88,16 +109,29 @@ Before any collection the scheduler reads the point's stored state with `snapsho
 - **Nothing stored and the grace has passed:** `MISSED`.
 - **A `SUCCEEDED` record:** compared with the store once per process. If the pair is not there, the point goes to `NEEDS_REVIEW` (`SUCCEEDED_WITHOUT_STORED_PAIR`) and is not collected again.
 - **After `SAVED` or `ALREADY_COLLECTED`:** the store is read again, and only a confirmed pair gives `SUCCEEDED`.
+  - If that read fails (the store cannot be opened, or the read throws), the point goes to `VERIFY_PENDING`. A failed read is never taken as "nothing stored".
+  - Each later tick, also after a restart and after the grace, only reads the store again. It makes no Cafe24 read and adds no attempt.
+  - Confirmed pair: `SUCCEEDED`. Store still unreadable: stays `VERIFY_PENDING`. Anything else (nothing stored, one side, another revision, `asOf`, source or completeness): `NEEDS_REVIEW` (`SAVED_NOT_CONFIRMED`).
+  - Nothing is deleted, repaired or saved as a new revision.
+- **Store unreadable before a collection:** the point is left as it is for the next tick. It is not marked `MISSED`.
+
+## Planned asOf
+The scheduler computes each point's `asOf` from the campaign, then passes it to the collector as `expectedAsOf`.
+- The collector still computes `asOf` itself from the stored campaign. `expectedAsOf` is a check only and never replaces it.
+- If the two differ (the start time changed between the plan and the read), the collector refuses with `EXPECTED_ASOF_MISMATCH`. This happens before any Cafe24 read, before `ALREADY_COLLECTED` and before any write. The scheduler records `NEEDS_REVIEW`.
+- A window that was removed is refused as `POINT_NOT_A_REPORTING_POINT`.
+- A change during the Cafe24 reads is still caught by the in-transaction fingerprint (`STORE_CHANGED_DURING_COLLECTION`).
+- `expectedAsOf` is not exposed through any HTTP route. The dashboard observation is unchanged.
 
 ## Retries
 - At most 3 real attempts per point, the first one included.
-- A failed attempt sets `nextAttemptAt` to 10 minutes after the failure.
+- A failed attempt sets `nextAttemptAt` to 10 minutes after the failure, and never earlier than 10 minutes after the attempt started.
 - No try before the point; past the grace, the point is `MISSED`.
 - `BUSY` and `NOT_DUE` are not attempts: no Cafe24 read happened, and the state goes back to what it was.
 
 | Collector result | Scheduler |
 |---|---|
-| `SAVED`, `ALREADY_COLLECTED` | Store re-read; `SUCCEEDED` if the pair is there, else `NEEDS_REVIEW` |
+| `SAVED`, `ALREADY_COLLECTED` | Store re-read; `SUCCEEDED` if the pair is there, `VERIFY_PENDING` if the store cannot be read, else `NEEDS_REVIEW` |
 | `NOT_DUE`, `BUSY` | No attempt counted; the next tick looks again |
 | `NOT_SAVED` `NOT_VERIFIED` (partial read, ledger disagreement, budget or time limit, missing figures) | Retry |
 | `NOT_SAVED` `COLLECTION_FAILED`, `SAVE_FAILED_ROLLED_BACK` | Retry |
@@ -125,8 +159,8 @@ The existing weekly schedulers use a `mkdir` lock that is removed after 30 minut
 
 **After a crash:** a `RUNNING` state found while holding the lock was left by a process that is gone.
 - If the store holds the completed pair: `SUCCEEDED`.
-- If the store holds nothing: the interrupted attempt counts, and the point goes to `RETRY_PENDING` 10 minutes after that attempt (`INTERRUPTED`), or to `FAILED_FINAL` after 3 attempts.
-- If `RUNNING` has no attempt time: `NEEDS_REVIEW`.
+- If the store holds nothing: the interrupted attempt counts, and the point goes to `RETRY_PENDING` 10 minutes after that attempt (`INTERRUPTED`), or straight to `FAILED_FINAL` if it was the third.
+- A `RUNNING` file without its attempt time is invalid and is skipped (see Run state).
 
 **Last line of defence:** the STEP 6-A in-transaction fingerprint and point re-check still refuse any second pair.
 

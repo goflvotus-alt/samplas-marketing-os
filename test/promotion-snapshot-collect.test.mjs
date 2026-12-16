@@ -509,3 +509,25 @@ test("boundaries kept: exactly at the point and exactly +1h save; the save insid
     now: () => { if (phase === "end") { phase = "save"; return D7 + COLLECT_GRACE_MS; } return phase === "save" ? D7 + COLLECT_GRACE_MS + 1 : D7 + COLLECT_GRACE_MS - 1000; } });
   assert.deepEqual([r.status, r.code, rows(s.storePath).length], ["REFUSED", "COLLECTION_LATE", 0]);
 });
+
+// ---- STEP 6-C FIX 03: expectedAsOf is a check only ---------------------------------------------------------------------
+test("FIX 03 (20-21): a planned asOf that differs from the stored campaign's is refused before any Cafe24 read, ALREADY_COLLECTED or write", async t => {
+  const s = setup(t);
+  const before = logicalHash(s.storePath);
+  for (const expectedAsOf of ["2026-12-18T06:25:24.000Z", "2026-12-25T06:25:23.000Z"]) {
+    const r = await s.collect({ expectedAsOf });
+    assert.deepEqual([r.status, r.code], ["REFUSED", "EXPECTED_ASOF_MISMATCH"]);
+  }
+  for (const expectedAsOf of [null, 0, Date.parse("2026-12-18T06:25:23.000Z"), "2026-12-18", "2026-12-18T06:25:23Z", "2026-12-18T15:25:23.000+09:00", "x"]) {
+    assert.equal((await s.collect({ expectedAsOf })).code, "INVALID_EXPECTED_ASOF", String(expectedAsOf));
+  }
+  assert.deepEqual([s.made(), rows(s.storePath).length, logicalHash(s.storePath)], [0, 0, before]);
+  const ok = await s.collect({ expectedAsOf: "2026-12-18T06:25:23.000Z" });
+  assert.deepEqual([ok.status, ok.asOf], ["SAVED", "2026-12-18T06:25:23.000Z"], "the asOf used is the computed one");
+  // A completed pair is not reported as ALREADY_COLLECTED for another planned time.
+  const made = s.made();
+  assert.equal((await s.collect({ expectedAsOf: "2026-12-18T06:25:24.000Z" })).code, "EXPECTED_ASOF_MISMATCH");
+  assert.equal((await s.collect({ expectedAsOf: "2026-12-18T06:25:23.000Z" })).status, "ALREADY_COLLECTED");
+  assert.equal((await s.collect()).status, "ALREADY_COLLECTED", "without expectedAsOf the behaviour is unchanged");
+  assert.deepEqual([s.made(), rows(s.storePath).length], [made, 2]);
+});
