@@ -233,4 +233,19 @@ export async function collectPerformanceSnapshot({ storePath, upstream, gate, ca
   }
 }
 
+// Read-only state of one point for the STEP 6-B scheduler: the point's asOf and EMPTY / ALREADY_COLLECTED / NEEDS_REVIEW,
+// by the same rules as above (one read transaction, no network, no write). A refusal comes back as { code }.
+export function snapshotPointStatus(storePath, campaignId, point) {
+  try {
+    if (typeof campaignId !== "string" || !ID.test(campaignId)) refuse("INVALID_CAMPAIGN_ID");
+    if (typeof point !== "string" || !POINT.test(point)) refuse("INVALID_POINT");
+    const { input, rows } = readStore(storePath, campaignId, point);
+    const asOf = pointAsOf(input.campaign, point);
+    return { asOf, state: pointState(rows, asOf) };
+  } catch (e) {
+    if (e instanceof Refused) return { code: e.code };
+    throw e;
+  }
+}
+
 export const _internal = { verdict, pointState, checkLimits, COUPON_REQUIRED, CRM_REQUIRED };

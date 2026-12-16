@@ -347,7 +347,8 @@ export function createPromotionDashboardApi({ authorized, storePath, upstream, n
 
 // server.mjs wiring: the production store path and the loopback upstream with the existing read credentials (same as
 // the promotion-analytics CLI). No new environment variable.
-export const promotionDashboardFromEnv = ({ env, port, workDir, authorized, log }) => createPromotionDashboardApi({ authorized, log,
-  storePath: analyticsStorePath(workDir),
-  upstream: () => createUpstream({ baseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
-    couponCredential: env.COUPON_READ_BASIC_AUTH || "", memberCredential: env.MEMBER_READ_BASIC_AUTH || "" }) });
+// The gate is the server's one observation gate, shared with the STEP 6-B snapshot scheduler.
+export const promotionUpstreamFromEnv = ({ env, port }) => () => createUpstream({ baseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
+  couponCredential: env.COUPON_READ_BASIC_AUTH || "", memberCredential: env.MEMBER_READ_BASIC_AUTH || "" });
+export const promotionDashboardFromEnv = ({ env, port, workDir, authorized, log, gate }) => createPromotionDashboardApi({ authorized, log, gate,
+  storePath: analyticsStorePath(workDir), upstream: promotionUpstreamFromEnv({ env, port }) });

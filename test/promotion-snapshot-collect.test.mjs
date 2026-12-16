@@ -375,13 +375,13 @@ test("manual observation and snapshot collection on one gate never run Cafe24 re
   assert.equal(rows(s.storePath).length, 2);
 });
 
-test("source: no scheduler start, no server registration, no HTTP route and no write outside the snapshot transaction", () => {
+test("source: no timer, no HTTP route and no write outside the snapshot transaction; the server reaches it only through the STEP 6-B scheduler", () => {
   const src = readFileSync(new URL("../scripts/promotion-snapshot-collect.mjs", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "");
   assert.doesNotMatch(src, /setInterval|setTimeout|createServer|child_process|process\.env/);
   assert.equal((src.match(/openAnalyticsStore\(/g) ?? []).length, 1, "one write connection");
   assert.doesNotMatch(src, /INSERT|UPDATE|DELETE/, "writes only through saveSnapshot / savePerformanceSnapshot");
   const server = readFileSync(new URL("../server.mjs", import.meta.url), "utf8");
-  assert.doesNotMatch(server, /promotion-snapshot-collect|collectPerformanceSnapshot/);
+  assert.doesNotMatch(server, /promotion-snapshot-collect|collectPerformanceSnapshot/, "no direct use: only the scheduler module calls the collector");
 });
 
 // ---- STEP 6-A FIX: point identity, completed-state rules, one read snapshot, limits and clock -------------------------

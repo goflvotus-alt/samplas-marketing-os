@@ -9,7 +9,7 @@ It collects one D+n reporting point of a campaign through the existing engines:
 Both results are stored together as `coupon-usage-v1` and `crm-conversion-v1` snapshots, only when everything is verified.
 
 It is not a scheduler and not an HTTP route:
-- Nothing starts it: there is no server registration, timer or MCP tool. STEP 6-B will call it.
+- It has no timer or MCP tool of its own. The STEP 6-B scheduler (`docs/promotion-snapshot-scheduler.md`) is its only caller in the server. The scheduler uses `snapshotPointStatus` to read a point's stored state without collecting.
 - No caller value other than `campaignId` and `point` (`D+n`) is accepted.
 - The `asOf` is the point's own time from `reportingPoints(campaignStartAt, [n])`. It is never "now" and never a caller time.
 
@@ -73,10 +73,6 @@ It is not a scheduler and not an HTTP route:
 - Manual revision handling (`saveSnapshot`, `savePerformanceSnapshot`) is unchanged.
 
 ## Not in STEP 6-A
-- No scheduler, no `server.mjs` wiring, no production run.
 - No multi-coupon campaigns, campaigns without a coupon, or campaigns with more than 20 customers.
 - No schema change.
-- STEP 6-B must:
-  - create one `createObservationGate()` in `server.mjs` and pass it to both the dashboard and the collector;
-  - call the collector inside each point's grace (for the first campaign, `garage-receipt-final`: D+7 2026-12-18 15:25:23 KST, D+14, D+30, D+60, D+90);
-  - define how `NOT_SAVED` / `BUSY` within the grace is retried, and what is reported when the grace passes.
+- Scheduling, the shared gate in `server.mjs`, retries and the run state are STEP 6-B: see `docs/promotion-snapshot-scheduler.md`.
