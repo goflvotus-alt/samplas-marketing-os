@@ -1,7 +1,7 @@
 // Phase 1 read tools for the ChatGPT MCP plugin. Every number comes from an existing Marketing OS
 // GET route; tools only validate input, trim, select by equality on returned fields and wrap the
 // result (spec §6, plan §4). No sales, coverage, status, sellable, NAVER or discount logic lives here.
-import { CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
+import { NEW_COLLECTION_STATUS_PATH, CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
 import { COUPON_TOOLS } from "./coupon-tools.mjs";
 import { MEMBER_TOOLS } from "./member-tools.mjs";
 import { COUPON_WRITE_TOOLS } from "./coupon-write-tools.mjs";
@@ -173,6 +173,28 @@ const CRM_TOOLS = [
 ];
 
 export const READ_TOOLS = [
+  {
+    name: "get_new_collection_sync_status",
+    title: "NEW COLLECTION sync status",
+    requiredScopes: ["samplas.read"],
+    description: "Read today's KST NEW COLLECTION result, source freshness, counts and locks. NOT_RUN means no status record for today.",
+    input: object({}),
+    async run(_args, up) {
+      const body = await up.getJson(NEW_COLLECTION_STATUS_PATH);
+      const fields = ["today", "runDate", "lastRunDate", "previousRunUnresolved", "mode", "status", "runMode",
+        "runningOverdue", "errorCode", "recovery", "updatedAt", "sourceAt", "sourceComplete", "sourceProducts", "addedProducts", "addedOptions", "excludedProducts",
+        "excludedOptions", "removed", "missing", "unexpected", "verified", "failedLock", "schedulerLock", "dailyLock",
+        "freeBytes", "minimumFreeBytes", "retryCount", "nextRetryAt"];
+      const data = Object.fromEntries(fields.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]));
+      data.sources = Object.fromEntries(["ecount", "cafe24", "garage", "discount", "policy", "meta"]
+        .map(key => [key, { at: body.sources?.[key]?.at ?? null, complete: body.sources?.[key]?.complete === true }]));
+      return envelope("get_new_collection_sync_status", data, {
+        source: NEW_COLLECTION_STATUS_PATH, dataAsOf: body.updatedAt,
+        completeness: ["OFF", "NOT_RUN", "WAITING_ECOUNT"].includes(body.status) ? "UNAVAILABLE"
+          : Object.values(data.sources).every(source => source.complete) && body.sourceComplete ? "COMPLETE" : "PARTIAL"
+      });
+    }
+  },
   {
     name: "get_sales_summary",
     title: "Sales summary",

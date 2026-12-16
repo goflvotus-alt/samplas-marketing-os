@@ -2,6 +2,7 @@
 // GET only, fixed path allowlist, no caller-supplied URL. Upstream bodies are never forwarded
 // on error: an HTML 502 page from Render becomes a structured UPSTREAM_UNAVAILABLE.
 
+export const NEW_COLLECTION_STATUS_PATH = "/api/meta/new-collection/status";
 export const CAFE24_ANALYTICS_ORDER_PATH = "/api/diagnostics/cafe24-analytics-orderdetails";
 
 export const ALLOWED_UPSTREAM_PATHS = new Set([
@@ -16,6 +17,7 @@ export const ALLOWED_UPSTREAM_PATHS = new Set([
   "/api/inventory/overview",
   "/api/advertising/overview",
   CAFE24_ANALYTICS_ORDER_PATH,
+  NEW_COLLECTION_STATUS_PATH,
   "/api/crm/monthly",
   "/api/crm/cohort",
   "/api/crm/acquisition",
@@ -39,16 +41,22 @@ export function assertSafeUpstreamRequest(method, path) {
   if (!ALLOWED_UPSTREAM_PATHS.has(path)) throw new ToolError("VALIDATION_FAILED", `Upstream path not allowed: ${String(path).slice(0, 80)}`);
 }
 
-export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '', memberCredential = '', writeCredential = '' }) {
+export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential = '', memberCredential = '', writeCredential = '', newCollectionBaseUrl, newCollectionCredential = '' }) {
   async function getJson(path, params = {}) {
     assertSafeUpstreamRequest("GET", path);
-    const url = new URL(path, baseUrl);
+    const statusRead = path === NEW_COLLECTION_STATUS_PATH;
+    if (statusRead && (!newCollectionBaseUrl || !newCollectionCredential)) {
+      throw new ToolError("UPSTREAM_UNAVAILABLE", "NEW COLLECTION status is unavailable");
+    }
+    const url = new URL(path, statusRead ? newCollectionBaseUrl : baseUrl);
+    const headers = { Accept: "application/json" };
+    if (statusRead) headers.Authorization = `Basic ${Buffer.from(newCollectionCredential).toString("base64")}`;
     for (const [key, value] of Object.entries(params)) {
       if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value));
     }
     let response;
     try {
-      response = await fetch(url, { method: "GET", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+      response = await fetch(url, { method: "GET", headers, ...(statusRead ? { redirect: "error" } : {}), signal: AbortSignal.timeout(timeoutMs) });
     } catch (error) {
       const timedOut = error?.name === "TimeoutError";
       throw new ToolError("UPSTREAM_UNAVAILABLE", timedOut ? `Marketing OS timed out after ${timeoutMs} ms` : "Marketing OS is unreachable", { retryable: true, details: { path } });
@@ -56,6 +64,9 @@ export function createUpstream({ baseUrl, timeoutMs = 20_000, couponCredential =
     const text = await response.text();
     let body = null;
     try { body = JSON.parse(text); } catch { /* non-JSON (HTML error page) */ }
+    if (statusRead && (!response.ok || !body || body.ok === false)) {
+      throw new ToolError("UPSTREAM_UNAVAILABLE", "NEW COLLECTION status is unavailable");
+    }
     const upstreamMessage = path !== CAFE24_ANALYTICS_ORDER_PATH && typeof body?.error === "string" ? body.error.slice(0, 200) : null;
     if (response.status === 400) throw new ToolError("VALIDATION_FAILED", upstreamMessage || "Invalid request", { details: { path, status: 400 } });
     if (response.status === 404) throw new ToolError("NOT_FOUND", upstreamMessage || "Not found", { details: { path, status: 404 } });

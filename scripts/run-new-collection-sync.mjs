@@ -1,7 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { additionFilter, appendVerifiedNumbers, approvalSha256, catalogId, compareMembers, kstDate, planNewCollection, productSetId, runNewCollection, sha256 } from "./new-collection-sync.mjs";
+import { assertNewCollectionSourcesUnchanged, BrandSourceError, EcountSourceError } from "./new-collection-ecount-source.mjs";
 import { loadEnv, renderAuthHeaders, renderBaseUrl } from "./upload-work-snapshots-to-render.mjs";
 
 const fields = "id,retailer_product_group_id,availability,url";
@@ -23,10 +24,46 @@ if (!(mode === "permissions" || (mode === "rollback" && snapshotDir) || (["initi
 // /api/meta/new-collection/filter. No Meta token on this machine is read or needed.
 const env = await loadEnv();
 const base = renderBaseUrl(env);
+const sourceProof = ["daily", "initial"].includes(mode)
+  ? await readFile(join(snapshotDir, "source-proof.json"), "utf8").then(JSON.parse).catch(error => {
+    if (error.code === "ENOENT" && action !== "--apply") return null;
+    throw error;
+  }) : null;
+const localProofRoot = env.NEW_COLLECTION_LOCAL_PROOF_ROOT;
+async function verifyServerProof() {
+  if (!sourceProof) {
+    if (action === "--apply" && ["daily", "initial"].includes(mode)) throw new EcountSourceError();
+    return;
+  }
+  const { hashes, brandHashes, snapshotSha256 } = sourceProof;
+  if (sha256(await readFile(join(snapshotDir, "ecount.json"))) !== snapshotSha256) throw new EcountSourceError();
+  if (localProofRoot) return assertNewCollectionSourcesUnchanged(localProofRoot, hashes, brandHashes);
+  const path = "/api/meta/new-collection/source-proof?" + new URLSearchParams({ proof: JSON.stringify({ hashes, brandHashes }) });
+  const { status, result } = await render("GET", path);
+  if (status !== 200 || result?.ok !== true) throw new EcountSourceError();
+}
 
+class TemporaryMetaReadError extends Error {}
+let writeAttempted = false;
 async function render(method, path, body) {
+  if (method === "POST") {
+    if (env.NEW_COLLECTION_WRITE_RECEIPT && ["daily", "initial"].includes(mode)) {
+      await writeFile(env.NEW_COLLECTION_WRITE_RECEIPT, JSON.stringify({ at: new Date().toISOString(), mode }),
+        { mode: 0o600, flag: "wx", flush: true });
+    }
+    writeAttempted = true;
+  }
   const response = await fetch(base + path, { method, headers: { ...renderAuthHeaders(env), ...(body ? { "content-type": "application/json" } : {}) },
-    body: body ? JSON.stringify(body) : undefined, redirect: "error", signal: AbortSignal.timeout(method === "GET" ? 60000 : 900000) });
+    body: body ? JSON.stringify(body) : undefined, redirect: "error", signal: AbortSignal.timeout(method === "GET" ? 60000 : 900000) }).catch(error => {
+    if (method === "GET" && (["TimeoutError", "AbortError"].includes(error.name) ||
+        ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"].includes(error.cause?.code))) {
+      throw new TemporaryMetaReadError("Temporary Meta read connection failure");
+    }
+    throw error;
+  });
+  if (method === "GET" && [429, 500, 502, 503, 504].includes(response.status)) {
+    throw new TemporaryMetaReadError(`Meta read HTTP ${response.status}`);
+  }
   const result = await response.json().catch(() => null);
   return { status: response.status, result };
 }
@@ -87,12 +124,14 @@ const meta = {
   },
   // The plan travels with the filter so Production recomputes the approval and checks every expected option itself.
   async writeFilter(filter, plan) {
-    return writeSet({ productSetId, mode: plan.mode, runDate: plan.runDate, currentFilterSha256: sha256(plan.currentFilter), filter,
+    await verifyServerProof();
+    return writeSet({ ...(sourceProof ? { ecountSourceHashes: sourceProof.hashes, brandSourceHashes: sourceProof.brandHashes } : {}), productSetId, mode: plan.mode, runDate: plan.runDate, currentFilterSha256: sha256(plan.currentFilter), filter,
       filterSha256: sha256(filter), approval: plan.approval, approvedSha256: plan.approvedSha256, sourcesSha256: plan.sourcesSha256, expected: [...plan.expected], excludedProducts: plan.excludedProducts, excludedOptions: plan.excludedOptions });
   }
 };
 
 async function collect() {
+  await verifyServerProof();
   const keys = ["ecount", "cafe24", "garage", "discount", "policy"];
   if (mode === "initial") keys.push("approved-initial");
   const snapshots = await Promise.all(keys.map(async key =>
@@ -101,6 +140,7 @@ async function collect() {
     meta.readSet(), readRows(catalogId),
     readRows(catalogId, JSON.stringify({ eligibility_status: { eq: "eligible" } }))
   ]);
+  await verifyServerProof();
   const eligible = new Set(eligibleRows.map(row => row.id));
   const { filter } = await graph(productSetId, { fields: "filter" });
   if (filter !== first.filter) throw new Error("Meta filter changed during collection");
@@ -131,6 +171,7 @@ async function preview() {
   // The write route refuses unless Production's ECOUNT product master is from today; shown here before approval.
   const { result } = await render("GET", "/api/pending-brands");
   const ecountAt = result?.provenance?.ecountProductsAt ?? null;
+  await verifyServerProof();
   return { ...report, ecountProduction: { at: ecountAt, products: result?.provenance?.ecountProductCount ?? null, fresh: Boolean(ecountAt) && kstDate(new Date(ecountAt)) === plan.runDate },
     baselineProducts: new Set(sources.meta.current.map(row => row.retailer_product_group_id)).size,
     expectedOptions: expected.size, baselineOptions: baseline.size, previewOptions: previewed.size, approvedRemoved: plan.excludedOptions.length,
@@ -154,13 +195,24 @@ async function rollback() {
 try {
   if (mode === "rollback") { console.log(JSON.stringify(await rollback(), null, 2)); process.exit(); }
   if (mode === "permissions") { console.log(JSON.stringify(await permissions(), null, 2)); process.exit(); }
-  if (action === "--preview") { const r = await preview(); console.log(JSON.stringify(r, null, 2)); if (!r.previewOk || r.listMismatch) process.exitCode = 1; process.exit(); }
-  const approvedProducts = mode === "initial" ? JSON.parse(await readFile(join(snapshotDir, "approved-initial.json"), "utf8")) : undefined;
-  const result = await runNewCollection({ mode, collect, meta, backupDir, apply: action === "--apply", approval, approvedProducts });
-  const { expected, filter, ...report } = result;
-  console.log(JSON.stringify({ ...report, expectedOptions: expected?.size }, null, 2));
-  if (result.status === "VERIFY_FAILED") process.exitCode = 1;
+  if (action === "--preview") {
+    const r = await preview();
+    console.log(JSON.stringify(r, null, 2));
+    if (!r.previewOk || r.listMismatch) process.exitCode = 1;
+  } else {
+    const approvedProducts = mode === "initial" ? JSON.parse(await readFile(join(snapshotDir, "approved-initial.json"), "utf8")) : undefined;
+    const result = await runNewCollection({ mode, collect, meta, backupDir, apply: action === "--apply", approval, approvedProducts });
+    const { expected, filter, ...report } = result;
+    console.log(JSON.stringify({ ...report, expectedOptions: expected?.size }, null, 2));
+    if (result.status === "VERIFY_FAILED") process.exitCode = 1;
+  }
 } catch (error) {
-  console.error(error.message);
-  process.exitCode = 1;
+  if (sourceProof && !writeAttempted && error instanceof BrandSourceError) {
+    console.log(JSON.stringify({ status: "FAILED", errorCode: "BRAND_SOURCE_INVALID" }));
+  } else if (sourceProof && !writeAttempted && (error instanceof EcountSourceError || error instanceof TemporaryMetaReadError)) {
+    console.log(JSON.stringify({ status: error instanceof EcountSourceError ? "WAITING_ECOUNT" : "RETRY_READ" }));
+  } else {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

@@ -134,6 +134,8 @@ export function mcpConfigFromEnv(env, port) {
     couponTestReleaseMembers: () => parseTestReleaseMembers(env.COUPON_TEST_RELEASE_MEMBERS),
     // STEP 8: customer Native Bulk (one POST, 2-11 members) only with COUPON_NATIVE_BULK_CUSTOMERS=on; default off.
     couponCustomerNativeBulk: () => env.COUPON_NATIVE_BULK_CUSTOMERS === "on",
+    newCollectionBaseUrl: `http://127.0.0.1:${port}`,
+    newCollectionCredential: env.CAFE24_PROXY_BASIC_AUTH || "",
     upstreamBaseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
     // SYSTEM DIRECTOR: the diagnostics call this server's own loopback port (never MCP_UPSTREAM_BASE_URL).
     serverPort: Number(port),
@@ -150,10 +152,10 @@ export function mcpConfigFromEnv(env, port) {
 }
 
 // Returns (req, res, url) => Promise<boolean>; false means "not an MCP path, keep routing".
-export function createMcpRoute({ upstreamBaseUrl, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
+export function createMcpRoute({ upstreamBaseUrl, newCollectionBaseUrl, newCollectionCredential, auth: authConfig, couponCredential = "", memberCredential = "", writeCredential = "", couponWriteDb = "",
   couponWritesEnabled = () => false, couponDownloadWritesEnabled = () => false, couponTestReleaseMembers = () => [], couponCustomerNativeBulk = () => false, timeoutMs = 20_000,
   workDir = "", serverPort = null }) {
-  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential });
+  const upstream = createUpstream({ baseUrl: upstreamBaseUrl, timeoutMs, couponCredential, memberCredential, writeCredential, newCollectionBaseUrl, newCollectionCredential });
   // STEP 07: the write flow store opens on first use only (no file for servers that never write).
   let flow = null;
   const writeFlow = () => {
