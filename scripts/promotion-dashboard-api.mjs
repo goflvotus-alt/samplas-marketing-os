@@ -219,37 +219,36 @@ function budgetedReader(up, { maxUpstreamCalls, deadline, now }) {
 const engineView = (r, payload) => ({ asOf: r.asOf, collectedAt: r.collectedAt, readTiming: r.readTiming, readCompleteness: r.readCompleteness,
   completeness: r.completeness, unverified: r.unverified, performance: payload });
 
-async function observe({ storePath, upstream, now, limits, id }) {
-  // Store first (closed before any network call); member IDs and audience rows stay inside this function.
-  const { campaign, audience, baselineStatus, baseline } = withStore(storePath, db => {
-    const c = campaignOf(db, id);
-    return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
-  });
-  // The BASELINE group state, beside (not inside) the current purchase figures.
-  const baselineView = pick(baseline, ["status", "completeness", "unverified", "missingClassificationCount", "extraClassificationCount"]);
+// Store part of an observation (closed before any network call); member IDs and audience rows stay with the caller.
+export function readObservationInput(storePath, id) {
+  return withStore(storePath, db => observationInputOf(db, id));
+}
+// The same reads on a connection the caller holds (the snapshot collector reads them in one read transaction together
+// with its fingerprint).
+export function observationInputOf(db, id) {
+  const c = campaignOf(db, id);
+  return { campaign: c, audience: campaignAudience(db, id), baselineStatus: initialBaselineStatus(db, id, BASELINE_CALC_VERSION), baseline: baselineOf(db, id) };
+}
+
+// Live part shared by the dashboard observation and the STEP 6-A performance snapshot collector: STEP 3 per coupon and
+// STEP 4 CRM at one asOf, under one call and time budget, with the two independent coupon ledger reads compared.
+// asOf is chosen by the caller (the dashboard: the start of the read; the collector: a reporting point). Returns the
+// raw engine results (with internal IDs: never sent out) beside the combined states.
+export async function collectLiveObservation({ campaign, audience, baselineStatus, upstream, now, limits, id, asOf, startedAt = now() }) {
+  const t0 = startedAt;
+  const window = { startAt: campaign.campaignStartAt, endAt: campaign.campaignEndAt };
   const customers = audience.filter(r => r.classification === "CUSTOMER");
   const customerCount = new Set(customers.map(r => r.memberId)).size;
-  const start = Date.parse(campaign.campaignStartAt), end = campaign.campaignEndAt == null ? null : Date.parse(campaign.campaignEndAt);
-  const t0 = now();
-  if (!customers.length) throw new HttpError(422, "AUDIENCE_NOT_IMPORTED");
-  if (!baselineStatus.size) throw new HttpError(422, "BASELINE_NOT_STORED");
-  if (end === null) throw new HttpError(422, "CAMPAIGN_END_NOT_SET");
-  if (t0 < start) throw new HttpError(422, "CAMPAIGN_NOT_STARTED");
-  if (t0 > end + DEFAULT_FOLLOW_UP_DAYS * DAY) throw new HttpError(422, "FOLLOW_UP_WINDOW_ENDED");
-  if (customerCount > limits.maxCustomers) throw new HttpError(422, "CAMPAIGN_TOO_LARGE");
-
-  const asOf = iso(t0); // one point for both engines; no caller-supplied asOf
-  const window = { startAt: campaign.campaignStartAt, endAt: campaign.campaignEndAt };
   const { state, reader } = budgetedReader(upstream(), { maxUpstreamCalls: limits.maxUpstreamCalls, deadline: t0 + limits.maxDurationMs, now });
   // STEP 3 per coupon, kept apart (never added across coupons). A failed ledger read is UNAVAILABLE, not zero.
   const coupons = [];
   for (const couponNo of [...new Set(customers.map(r => String(r.couponNo)))].sort()) {
     try {
       const r = await collectCouponPerformance(reader, { couponNo, audience, window, asOf, now });
-      coupons.push({ couponNo, ...engineView(r, performancePayload(r)) });
+      coupons.push({ couponNo, result: r, ...engineView(r, performancePayload(r)) });
     } catch (e) {
       if (!(e instanceof AnalyticsError || e instanceof ToolError)) throw e;
-      coupons.push({ couponNo, asOf, collectedAt: null, readTiming: null, readCompleteness: "UNAVAILABLE", completeness: "UNAVAILABLE",
+      coupons.push({ couponNo, result: null, asOf, collectedAt: null, readTiming: null, readCompleteness: "UNAVAILABLE", completeness: "UNAVAILABLE",
         unverified: ["coupon issue ledger not read"], performance: null });
     }
   }
@@ -275,17 +274,51 @@ async function observe({ storePath, upstream, now, limits, id }) {
   if (ledgerAgreement === "DIFFERENT") completeness = worst(CALC_ORDER, [completeness, "INCONSISTENT"]);
   if (ledgerAgreement === "UNKNOWN") completeness = worst(CALC_ORDER, [completeness, "UNVERIFIED"]);
   const collectedAt = [crm.collectedAt, ...coupons.map(k => k.collectedAt)].filter(Boolean).sort().at(-1);
-  return { data: { campaignId: id, asOf, coupons, crm: engineView(crm, crmPayload(crm)),
+  return { asOf, startedAt: iso(t0), collectedAt, coupons, crm, ledgerAgreement, readCompleteness, completeness, unverified,
     load: { customerCount, maxCustomers: limits.maxCustomers, upstreamCalls: state.calls, maxUpstreamCalls: limits.maxUpstreamCalls,
-      elapsedMs, maxDurationMs: limits.maxDurationMs, timeExceeded, budgetReached }, baseline: baselineView },
-  meta: { ...meta({ source: LIVE_SOURCE, asOf, collectedAt, readCompleteness, completeness, unverified }),
-    collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement, baselineStatus: baselineView.status } };
+      elapsedMs, maxDurationMs: limits.maxDurationMs, timeExceeded, budgetReached } };
 }
 
-// One observation at a time: a second request for the same campaign joins the running one; another campaign waits
-// for nothing and is refused (429) until it ends.
-export function createPromotionDashboardApi({ authorized, storePath, upstream, now = Date.now, limits = DASHBOARD_LIMITS, log = () => {} }) {
+async function observe({ storePath, upstream, now, limits, id }) {
+  const { campaign, audience, baselineStatus, baseline } = readObservationInput(storePath, id);
+  // The BASELINE group state, beside (not inside) the current purchase figures.
+  const baselineView = pick(baseline, ["status", "completeness", "unverified", "missingClassificationCount", "extraClassificationCount"]);
+  const customers = audience.filter(r => r.classification === "CUSTOMER");
+  const customerCount = new Set(customers.map(r => r.memberId)).size;
+  const start = Date.parse(campaign.campaignStartAt), end = campaign.campaignEndAt == null ? null : Date.parse(campaign.campaignEndAt);
+  const t0 = now();
+  if (!customers.length) throw new HttpError(422, "AUDIENCE_NOT_IMPORTED");
+  if (!baselineStatus.size) throw new HttpError(422, "BASELINE_NOT_STORED");
+  if (end === null) throw new HttpError(422, "CAMPAIGN_END_NOT_SET");
+  if (t0 < start) throw new HttpError(422, "CAMPAIGN_NOT_STARTED");
+  if (t0 > end + DEFAULT_FOLLOW_UP_DAYS * DAY) throw new HttpError(422, "FOLLOW_UP_WINDOW_ENDED");
+  if (customerCount > limits.maxCustomers) throw new HttpError(422, "CAMPAIGN_TOO_LARGE");
+  // One point for both engines; no caller-supplied asOf.
+  const live = await collectLiveObservation({ campaign, audience, baselineStatus, upstream, now, limits, id, asOf: iso(t0), startedAt: t0 });
+  return { data: { campaignId: id, asOf: live.asOf, coupons: live.coupons.map(({ result, ...view }) => view), crm: engineView(live.crm, crmPayload(live.crm)),
+    load: live.load, baseline: baselineView },
+  meta: { ...meta({ source: LIVE_SOURCE, asOf: live.asOf, collectedAt: live.collectedAt, readCompleteness: live.readCompleteness, completeness: live.completeness, unverified: live.unverified }),
+    collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement: live.ledgerAgreement, baselineStatus: baselineView.status } };
+}
+
+// One live Cafe24 collection at a time per gate. A dashboard observation of the same campaign joins the running
+// dashboard observation (key and joinable equal); anything else is refused while one runs: never queued and never
+// merged, so two different asOf are never one run. The STEP 6-A snapshot collector uses the same gate (not joinable).
+export function createObservationGate() {
   let running = null;
+  return {
+    run(key, joinable, fn) {
+      if (running) return joinable && running.joinable && running.key === key ? running.promise : null;
+      const promise = Promise.resolve().then(fn).finally(() => { if (running?.promise === promise) running = null; });
+      running = { key, joinable, promise };
+      return promise;
+    }
+  };
+}
+
+// One observation at a time: a second request for the same campaign joins the running one; another campaign, or a
+// snapshot collection on the same gate, is refused (429) until it ends.
+export function createPromotionDashboardApi({ authorized, storePath, upstream, now = Date.now, limits = DASHBOARD_LIMITS, log = () => {}, gate = createObservationGate() }) {
   return async function handle(req, res, url) {
     try {
       if (typeof authorized !== "function" || authorized(req) !== true) return failure(res, 401, "UNAUTHORIZED");
@@ -301,12 +334,9 @@ export function createPromotionDashboardApi({ authorized, storePath, upstream, n
       if (!ID.test(id)) return failure(res, 400, "INVALID_CAMPAIGN_ID");
       if (parts.length === 2) return send(res, 200, { ok: true, ...withStore(storePath, db => campaignDetail(db, id, now())) });
       if (parts[2] === "history") return send(res, 200, { ok: true, ...withStore(storePath, db => history(db, id, now())) });
-      if (running && running.id !== id) return failure(res, 429, "OBSERVATION_BUSY");
-      if (!running) {
-        const promise = observe({ storePath, upstream, now, limits, id }).finally(() => { if (running?.promise === promise) running = null; });
-        running = { id, promise };
-      }
-      return send(res, 200, { ok: true, ...(await running.promise) });
+      const promise = gate.run(`dashboard:${id}`, true, () => observe({ storePath, upstream, now, limits, id }));
+      if (!promise) return failure(res, 429, "OBSERVATION_BUSY");
+      return send(res, 200, { ok: true, ...(await promise) });
     } catch (e) {
       if (e instanceof HttpError) return failure(res, e.status, e.code);
       log({ route: "promotion-analytics", error: e?.name ?? "Error" }); // no message: it may carry paths or IDs
@@ -317,7 +347,8 @@ export function createPromotionDashboardApi({ authorized, storePath, upstream, n
 
 // server.mjs wiring: the production store path and the loopback upstream with the existing read credentials (same as
 // the promotion-analytics CLI). No new environment variable.
-export const promotionDashboardFromEnv = ({ env, port, workDir, authorized, log }) => createPromotionDashboardApi({ authorized, log,
-  storePath: analyticsStorePath(workDir),
-  upstream: () => createUpstream({ baseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
-    couponCredential: env.COUPON_READ_BASIC_AUTH || "", memberCredential: env.MEMBER_READ_BASIC_AUTH || "" }) });
+// The gate is the server's one observation gate, shared with the STEP 6-B snapshot scheduler.
+export const promotionUpstreamFromEnv = ({ env, port }) => () => createUpstream({ baseUrl: env.MCP_UPSTREAM_BASE_URL || `http://127.0.0.1:${port}`,
+  couponCredential: env.COUPON_READ_BASIC_AUTH || "", memberCredential: env.MEMBER_READ_BASIC_AUTH || "" });
+export const promotionDashboardFromEnv = ({ env, port, workDir, authorized, log, gate }) => createPromotionDashboardApi({ authorized, log, gate,
+  storePath: analyticsStorePath(workDir), upstream: promotionUpstreamFromEnv({ env, port }) });

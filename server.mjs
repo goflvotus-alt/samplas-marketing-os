@@ -190,10 +190,14 @@ const operatorSessions = new Set();
 // credential, so API_READ_AUTH=off never opens it. The coupon and member read credentials stay inside the server.
 // The gate runs here before the module is loaded, so an unauthorized request loads nothing and opens no store.
 let promotionDashboardPromise = null;
+// One observation gate for the dashboard observation and the STEP 6-B snapshot scheduler, made with the dashboard module
+// the first time either needs it (the module is still loaded only on an authorized request or an enabled scheduler).
+let promotionObservationGate = null;
+const promotionGateOf = (m) => (promotionObservationGate ||= m.createObservationGate());
 const isPromotionDashboardAuthorized = (req) => isLocalRequest(req) || hasOperatorSession(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req));
 function loadPromotionDashboard() {
   promotionDashboardPromise ||= import("./scripts/promotion-dashboard-api.mjs").then((m) => m.promotionDashboardFromEnv({ env, port, workDir,
-    authorized: isPromotionDashboardAuthorized,
+    authorized: isPromotionDashboardAuthorized, gate: promotionGateOf(m),
     log: (entry) => console.warn(`[promotion-dashboard] ${JSON.stringify(entry)}`) })).catch((error) => { promotionDashboardPromise = null; throw error; });
   return promotionDashboardPromise;
 }
@@ -2009,6 +2013,13 @@ const server = isMainModule ? createServer(async (req, res) => {
     meta: { fetchByLevel: buildMetaAdsSummaryForWeeklyReport, fetchActualOrders: fetchCafe24ActualOrdersForWeeklyReport, fetchActualAnalytics: fetchCafe24AnalyticsForWeeklyReport },
     naver: fetchNaverAdsPerformanceForWeeklyReport, instagram: buildInstagramRangeDataForWeeklyReport } });
   setInterval(() => weeklyPerformanceTick().catch(() => console.error("[WEEKLY_PERFORMANCE_PDF] check failed")), 60000);
+  // Promotion D+n performance snapshots: armed only by the scheduler config.json in the store folder (enabled + campaign
+  // allowlist; docs/promotion-snapshot-scheduler.md). The scheduler module is imported on the first tick, after start; while
+  // off it loads no other promotion module.
+  let promotionSnapshotTick = null;
+  setInterval(() => (promotionSnapshotTick ||= import("./scripts/promotion-snapshot-scheduler.mjs").then((m) => m.createPromotionSnapshotScheduler({ workDir,
+    load: () => import("./scripts/promotion-dashboard-api.mjs").then((d) => ({ gate: promotionGateOf(d), upstream: d.promotionUpstreamFromEnv({ env, port }) })) })))
+    .then((tick) => tick()).catch(() => { promotionSnapshotTick = null; console.error("[PROMOTION_SNAPSHOT_SCHEDULER] check failed"); }), 60000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
