@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readdirSync, readFileSync, statSync, copyFileSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, readdirSync, readFileSync, statSync, copyFileSync, utimesSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -632,4 +632,59 @@ test("a damaged or mismatched store fails the API diagnostic even when nothing c
   assert.equal(res.data.result, "FAIL");
   assert.ok(res.data.checks.some(c => c.name.startsWith("store.") && c.result === "FAIL"));
   assert.notEqual(byName(res, "dataUnchanged").result, "PASS");
+});
+
+test("observation: top-level COMPLETE is not enough; a PARTIAL CRM or coupon part or missing figures is never PASS", async t => {
+  const variants = [
+    ["crm PARTIAL", okObservation({ crmCompleteness: "PARTIAL" }), "UNAVAILABLE", "CRM_PARTIAL"],
+    ["crm INCONSISTENT", okObservation({ crmCompleteness: "INCONSISTENT" }), "FAIL", "CRM_INCONSISTENT"],
+    ["coupon UNVERIFIED", (q, r) => send(r, 200, { ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 1, purchaseConversionRate: 0.3 } },
+      coupons: [{ couponNo: "7000000000000000001", completeness: "COMPLETE", performance: { couponUsageRate: 0.5 } }, { couponNo: "7000000000000000002", completeness: "UNVERIFIED", performance: null }],
+      load: { timeExceeded: false, budgetReached: false } }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } }), "UNAVAILABLE", "COUPON_UNVERIFIED"],
+    ["crm figures missing", (q, r) => send(r, 200, { ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 3 } }, coupons: [],
+      load: { timeExceeded: false, budgetReached: false } }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } }), "UNAVAILABLE", "FIGURES_MISSING"],
+    ["coupon rate missing", (q, r) => send(r, 200, { ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 1, purchaseConversionRate: 0.3 } },
+      coupons: [{ couponNo: "7000000000000000001", completeness: "COMPLETE", performance: {} }], load: { timeExceeded: false, budgetReached: false } },
+      meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } }), "UNAVAILABLE", "FIGURES_MISSING"]
+  ];
+  for (const [label, handler, result, issue] of variants) {
+    const { res } = await apiRun(t, { [`${P}/demo-crm/observation`]: handler });
+    const o = byName(res, "observation");
+    assert.equal(o.result, result, label);
+    assert.ok(o.issues.includes(issue), `${label}: ${o.issues}`);
+    assert.equal(o.crm.figuresVerified, false, label);
+    assert.notEqual(res.data.result, "PASS", label);
+    assert.notEqual(res.meta.completeness, "COMPLETE", label);
+  }
+  // Coupons list missing entirely is a broken shape.
+  const { res } = await apiRun(t, { [`${P}/demo-crm/observation`]: (q, r) => send(r, 200, { ok: true, data: { crm: { completeness: "COMPLETE", performance: { eligibleCustomerCount: 3, purchasingCustomerCount: 1, purchaseConversionRate: 0.3 } },
+    load: { timeExceeded: false, budgetReached: false } }, meta: { completeness: "COMPLETE", ledgerAgreement: "SAME", baselineStatus: "STORED" } }) });
+  assert.deepEqual([byName(res, "observation").result, byName(res, "observation").dataStatus], ["FAIL", "SHAPE_INVALID"]);
+});
+
+test("backups folder: ENOENT is absence; an access failure is UNREADABLE (unknown), never a normal absence", { skip: process.getuid?.() === 0 && "root ignores permissions" }, async t => {
+  const s = setup(t);
+  seedStore(s.workDir).close();
+  const analytics = join(s.workDir, "promotion-analytics");
+  const dir = join(analytics, "backups");
+  const api = await fakeApi(t, apiHandler());
+  const run = s.diag({ port: api.port });
+  // Real absence.
+  assert.deepEqual([byName(await run("backups"), "backupFolder").status, byName(await run("backups"), "backupFolder").result], ["MISSING", "UNAVAILABLE"]);
+  assert.deepEqual([byName(await run("promotionApi", { campaignId: "demo-crm" }), "dataUnchanged").backupsReadBefore], ["MISSING"]);
+  // Folder exists but cannot be listed (EACCES on readdir).
+  mkdirSync(dir);
+  chmodSync(dir, 0o000);
+  t.after(() => { try { chmodSync(dir, 0o755); } catch { /* removed */ } });
+  let c = byName(await run("backups"), "backupFolder");
+  assert.deepEqual([c.status, c.result], ["UNREADABLE", "UNAVAILABLE"]);
+  let d = byName(await run("promotionApi", { campaignId: "demo-crm" }), "dataUnchanged");
+  assert.deepEqual([d.result, d.backupsUnchanged, d.backupsReadBefore], ["UNAVAILABLE", null, "UNREADABLE"]);
+  chmodSync(dir, 0o755);
+  // Folder cannot even be looked up (EACCES on lstat): the parent is not searchable.
+  chmodSync(analytics, 0o600);
+  t.after(() => { try { chmodSync(analytics, 0o755); } catch { /* removed */ } });
+  c = byName(await run("backups"), "backupFolder");
+  assert.deepEqual([c.status, c.result], ["UNREADABLE", "UNAVAILABLE"]);
+  chmodSync(analytics, 0o755);
 });

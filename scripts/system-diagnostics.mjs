@@ -188,11 +188,13 @@ function listBackups(workDir) {
   const analyticsDir = join(workDir, "promotion-analytics");
   const dir = join(analyticsDir, "backups");
   let dirStat;
-  try { dirStat = lstatSync(dir); } catch { return { status: "MISSING" }; }
+  // Only ENOENT means "no backups folder"; any other error (EACCES, EIO...) is an unread folder, never an absence.
+  try { dirStat = lstatSync(dir); } catch (e) { return { status: e?.code === "ENOENT" ? "MISSING" : "UNREADABLE" }; }
   let real = false;
   try { real = !lstatSync(analyticsDir).isSymbolicLink() && dirStat.isDirectory() && !dirStat.isSymbolicLink() && inside(realpathSync(dir), realpathSync(analyticsDir)); } catch { /* not real */ }
   if (!real) return { status: "NOT_A_REAL_FOLDER" };
-  const names = readdirSync(dir);
+  let names;
+  try { names = readdirSync(dir); } catch { return { status: "UNREADABLE" }; }
   return { status: "OK", dir, ignored: names.filter(n => !BACKUP_NAME.test(n)).length, candidates: names.filter(n => BACKUP_NAME.test(n)).sort().reverse() };
 }
 
@@ -201,7 +203,7 @@ function listBackups(workDir) {
 function readBackup(dir, name) {
   const path = join(dir, name);
   let st;
-  try { st = lstatSync(path); } catch { return { entry: { name }, status: "MISSING" }; }
+  try { st = lstatSync(path); } catch (e) { return { entry: { name }, status: e?.code === "ENOENT" ? "MISSING" : "UNREADABLE" }; }
   const createdAt = new Date(name.slice(20, 30) + "T" + name.slice(31, 43).replace(/^(\d{2})-(\d{2})-(\d{2})-(\d{3})$/, "$1:$2:$3.$4") + "Z").toISOString();
   const entry = { name, createdAt, modifiedAt: new Date(st.mtimeMs).toISOString(), bytes: st.size };
   if (st.isSymbolicLink() || !st.isFile()) return { entry, status: "NOT_A_REGULAR_FILE" };
@@ -214,14 +216,15 @@ function backups({ workDir }, store = null) {
   const checks = [];
   const folder = listBackups(workDir);
   if (folder.status === "MISSING") return { checks: [check("backupFolder", "UNAVAILABLE", { status: "MISSING" })] };
-  if (folder.status !== "OK") return { checks: [check("backupFolder", "FAIL", { status: folder.status })] };
+  if (folder.status !== "OK") return { checks: [check("backupFolder", folder.status === "UNREADABLE" ? "UNAVAILABLE" : "FAIL", { status: folder.status })] };
   const { candidates, ignored } = folder;
   const source = store ?? database({ workDir }).store;
   const list = [];
   for (const name of candidates.slice(0, LIMITS.maxBackups)) {
     const r = readBackup(folder.dir, name);
     const entry = r.entry;
-    if (r.status === "MISSING") continue;
+    if (r.status === "MISSING") continue; // removed between listing and reading
+    if (r.status === "UNREADABLE") { list.push(check(name, "UNAVAILABLE", { ...entry, status: r.status })); continue; }
     if (r.status === "NOT_A_REGULAR_FILE") { list.push(check(name, "FAIL", { ...entry, status: r.status })); continue; }
     if (r.status === "TOO_LARGE") { list.push(check(name, "UNAVAILABLE", { ...entry, status: r.status })); continue; }
     const b = r.store;
@@ -434,8 +437,17 @@ async function promotionApi(ctx, { campaignId, observe }, signal) {
       ...(ledgerAgreement === "DIFFERENT" ? [{ code: "LEDGER_DIFFERENT", fail: true }] : ledgerAgreement === "UNKNOWN" ? [{ code: "LEDGER_UNKNOWN" }] : []),
       ...(obsBaseline && obsBaseline !== "STORED" ? [{ code: `BASELINE_${obsBaseline}`, fail: obsBaseline === "INCONSISTENT" }] : []),
       ...(load?.budgetReached === true ? [{ code: "BUDGET_REACHED" }] : []), ...(load?.timeExceeded === true ? [{ code: "TIME_EXCEEDED" }] : [])];
-    const verdict = apiResult(obs, isObj(d?.crm) && !!load && !!ledgerAgreement && !!obsBaseline, issues);
+    // The parts count, not only the top-level meta: CRM and every coupon must be COMPLETE with their figures present.
     const crmCompleteness = oneOf(API_COMPLETENESS, d?.crm?.completeness);
+    const coupons = Array.isArray(d?.coupons) ? d.coupons : null;
+    const partIssue = (prefix, state) => (state === "COMPLETE" ? [] : [{ code: `${prefix}_${state ?? "COMPLETENESS_MISSING"}`, fail: state === "INCONSISTENT" }]);
+    issues.push(...partIssue("CRM", crmCompleteness));
+    for (const k of coupons ?? []) issues.push(...partIssue("COUPON", isObj(k) ? oneOf(API_COMPLETENESS, k.completeness) : null));
+    const crmFigures = isObj(crm) && Number.isInteger(crm.eligibleCustomerCount) && Number.isInteger(crm.purchasingCustomerCount) && Number.isFinite(crm.purchaseConversionRate);
+    const couponFigures = (coupons ?? []).every(k => isObj(k) && (k.completeness !== "COMPLETE" || Number.isFinite(k.performance?.couponUsageRate)));
+    if (!crmFigures || !couponFigures) issues.push({ code: "FIGURES_MISSING" });
+    const seen = new Set();
+    const verdict = apiResult(obs, isObj(d?.crm) && !!coupons && !!load && !!ledgerAgreement && !!obsBaseline, issues.filter(i => !seen.has(i.code) && seen.add(i.code)));
     checks.push(check("observation", null, { ...verdict, ...callSummary(obs), ledgerAgreement, baselineStatus: obsBaseline,
       // Figures are verified only when the whole observation passed and the CRM part itself is COMPLETE.
       crm: isObj(crm) ? { completeness: crmCompleteness, figuresVerified: verdict.result === "PASS" && crmCompleteness === "COMPLETE",

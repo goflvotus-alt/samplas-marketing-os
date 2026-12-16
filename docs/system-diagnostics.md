@@ -312,6 +312,10 @@ Each Promotion API check (`campaigns`, `detail`, `history`, `observation`) carri
 - Any check that is not `VERIFIED` keeps `meta.completeness` from `COMPLETE`, including a `FAIL`.
 - The names and values are taken from `promotion-dashboard-api.mjs`: `CALC_ORDER`, `ledgerAgreement`, `baselineOf().status` and `load`.
 - Only known state values are echoed. An API error string is kept only when it is a code (`^[A-Z][A-Z0-9_]{2,39}$`). Anything else becomes `OTHER`.
+- A top-level `COMPLETE` on the observation is not enough:
+  - The CRM part and every coupon must themselves be `COMPLETE`. Otherwise the issue is `CRM_<state>` or `COUPON_<state>`, and `INCONSISTENT` is `FAIL`.
+  - The required figures must be present: the CRM eligible and purchasing counts and the conversion rate, and the usage rate of each `COMPLETE` coupon. Otherwise the issue is `FIGURES_MISSING`.
+  - A missing `coupons` list is `SHAPE_INVALID`.
 - Observation figures carry `figuresVerified`. It is `true` only when the observation check is `PASS` and that part (CRM, or each coupon) is itself `COMPLETE`.
 - Without `observe: true` the observation check stays `SKIPPED` (`NOT_REQUESTED`).
 
@@ -326,5 +330,6 @@ Each Promotion API check (`campaigns`, `detail`, `history`, `observation`) carri
   - **FAIL:** any difference.
   - **UNAVAILABLE (unknown):** a side could not be fully read: store missing, unreadable or too large; backup folder not real; an unreadable or too-large backup; more than 20 backups. Two unread sides are never treated as equal.
   - A missing backups folder on both sides is compared as that state (no files).
+  - Only `ENOENT` counts as missing. Any other lookup or listing error (for example `EACCES`) is `UNREADABLE`: the before/after comparison then reports unknown, and `check_backup_integrity` reports `UNAVAILABLE`. An access failure is never treated as a normal absence.
 - Backup integrity (`check_backup_integrity`) and backup-versus-store relation (`SAME` / `SOURCE_AHEAD` / `CHANGED`) remain separate facts. Neither means the other.
 - Cost: every backup is read twice, before and after the calls, within the existing count (20) and size (512 MB each) limits. Row sets are dropped as soon as the hash is taken. These SQLite reads are synchronous; the run timeout cannot interrupt them.
