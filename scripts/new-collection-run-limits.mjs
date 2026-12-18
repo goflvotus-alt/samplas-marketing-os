@@ -8,24 +8,31 @@ export const memoryPollMs = 2_000;
 const shutdownGraceMs = 3_000;
 const outputLimit = 16 * 1024 * 1024;
 
-export async function readServiceMemory() {
-  const controllers = await readFile("/proc/self/cgroup", "utf8");
+// Usage excludes inactive file cache: the kernel reclaims it before OOM, and memory.current alone
+// stays near the limit on a long-running instance (Render 12-18: 513 MB current, 190 MB anon).
+export async function readServiceMemory(fsRoot = "/") {
+  const controllers = await readFile(join(fsRoot, "proc/self/cgroup"), "utf8");
   const unified = controllers.split("\n").find(line => line.startsWith("0::"));
   const legacy = controllers.split("\n").find(line => /^\d+:memory:/.test(line));
+  const v2 = join(fsRoot, "sys/fs/cgroup"), v1 = join(fsRoot, "sys/fs/cgroup/memory");
   const locations = unified
-    ? [[join("/sys/fs/cgroup", unified.slice(3)), "memory.current", "memory.max"], ["/sys/fs/cgroup", "memory.current", "memory.max"]]
-    : legacy ? [[join("/sys/fs/cgroup/memory", legacy.split(":")[2]), "memory.usage_in_bytes", "memory.limit_in_bytes"],
-      ["/sys/fs/cgroup/memory", "memory.usage_in_bytes", "memory.limit_in_bytes"]] : [];
-  for (const [root, usageFile, limitFile] of locations) {
-    const values = await Promise.all([usageFile, limitFile].map(file => readFile(join(root, file), "utf8"))).catch(() => []);
-    const [used, limit] = values.map(text => Number(text.trim()));
-    if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit > 0 && limit < 2 ** 50) return { used, limit };
+    ? [[join(v2, unified.slice(3)), "memory.current", "memory.max", "inactive_file"], [v2, "memory.current", "memory.max", "inactive_file"]]
+    : legacy ? [[join(v1, legacy.split(":")[2]), "memory.usage_in_bytes", "memory.limit_in_bytes", "total_inactive_file"],
+      [v1, "memory.usage_in_bytes", "memory.limit_in_bytes", "total_inactive_file"]] : [];
+  for (const [root, usageFile, limitFile, inactiveKey] of locations) {
+    const values = await Promise.all([usageFile, limitFile, "memory.stat"].map(file => readFile(join(root, file), "utf8"))).catch(() => []);
+    if (values.length !== 3) continue;
+    const [current, limit] = values.slice(0, 2).map(text => Number(text.trim()));
+    const stat = values[2].split("\n").find(line => line.startsWith(inactiveKey + " "));
+    const inactive = stat === undefined ? NaN : Number(stat.slice(inactiveKey.length + 1).trim());
+    if (Number.isSafeInteger(current) && current >= 0 && Number.isSafeInteger(limit) && limit > 0 && limit < 2 ** 50 &&
+      Number.isSafeInteger(inactive) && inactive >= 0 && inactive <= current) return { used: current - inactive, limit };
   }
   throw new Error("Service memory limit is unavailable");
 }
 
 export function admitsRun(memory) {
-  return memory && memory.used <= memory.limit * 0.45 && memory.limit - memory.used >= 256 * 1024 * 1024;
+  return memory && memory.used <= memory.limit * 0.5 && memory.limit - memory.used >= 256 * 1024 * 1024;
 }
 
 export async function superviseRun(args, { env, sampleMemory, timeoutMs = runTimeoutMs, pollMs = memoryPollMs,
