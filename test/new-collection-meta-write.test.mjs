@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { applyNewCollectionFilter } from "../scripts/new-collection-meta-write.mjs";
-import { appendVerifiedNumbers, approvalSha256, filterParts, kstDate, productSetId, sha256 } from "../scripts/new-collection-sync.mjs";
+import { appendVerifiedNumbers, approvalSha256, filterParts, kstDate, productSetId, sha256, targetSha256 } from "../scripts/new-collection-sync.mjs";
 
 const original = JSON.stringify({ and: [{ retailer_product_group_id: { is_any: ["11", "12"] } }, { not: { or: [{ brand: { i_contains: "X" } }] } }] });
 const now = () => new Date("2026-12-09T01:00:00Z");
@@ -309,4 +309,68 @@ test("production writer requires current source proofs from Mac and server, whil
     brandSourceHashes: [APPROVED, APPROVED, APPROVED] }, deps);
   assert.equal(result.status, "VERIFIED");
   assert.equal(state.posts.length, 1);
+});
+
+// STEP 10-B server pin. The expected target is computed here from first principles, not from the gate's code path.
+const daily = overrides => request({ mode: "daily", approvedSha256: undefined, ...overrides });
+const pinFor = body => targetSha256({ runDate: body.runDate, currentFilter: original, current, candidates: ["201"],
+  additionOptions: body.expected.filter(id => !current.includes(id)), excludedProducts: [], excludedOptions: [], expected: body.expected });
+
+test("server pin: only the exactly recomputed daily target is written", async () => {
+  const body = daily();
+  const { state, deps } = harness();
+  const result = await applyNewCollectionFilter(body, { ...deps, targetPin: pinFor(body) });
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.posts.length, 1);
+});
+
+test("server pin: wrong, empty or malformed pins refuse before any backup or POST", async () => {
+  const body = daily();
+  for (const targetPin of ["0".repeat(64), "", "XYZ", pinFor(body).toUpperCase(), " " + pinFor(body).slice(1)]) {
+    const { state, deps } = harness();
+    assert.equal((await applyNewCollectionFilter(body, { ...deps, targetPin })).status, "TARGET_MISMATCH", JSON.stringify(targetPin));
+    assert.deepEqual([state.posts.length, state.backups.length], [0, 0]);
+  }
+});
+
+test("server pin: same count with one different addition option is refused even with a self-consistent approval", async () => {
+  const approved = daily();
+  const drifted = daily({ expected: [...current, "9201", "9203"] }); // approval recomputed for the drifted body
+  const { state, deps } = harness({ membersAfter: drifted.expected });
+  assert.equal(drifted.expected.length, approved.expected.length);
+  assert.equal((await applyNewCollectionFilter(drifted, { ...deps, targetPin: pinFor(approved) })).status, "TARGET_MISMATCH");
+  assert.deepEqual([state.posts.length, state.backups.length], [0, 0]);
+});
+
+test("server pin: a client-supplied target field is ignored", async () => {
+  const approved = daily();
+  const drifted = daily({ expected: [...current, "9201", "9203"] });
+  drifted.targetSha256 = pinFor(approved);
+  drifted.target = pinFor(approved);
+  const { state, deps } = harness({ membersAfter: drifted.expected });
+  assert.equal((await applyNewCollectionFilter(drifted, { ...deps, targetPin: pinFor(approved) })).status, "TARGET_MISMATCH");
+  assert.equal(state.posts.length, 0);
+  const unpinned = harness({ membersAfter: drifted.expected });
+  assert.equal((await applyNewCollectionFilter(drifted, unpinned.deps)).status, "VERIFIED", "no server pin: field has no effect");
+});
+
+test("no server pin: daily and initial writes are unchanged", async () => {
+  for (const body of [daily(), request()]) {
+    const { state, deps } = harness();
+    assert.equal((await applyNewCollectionFilter(body, deps)).status, "VERIFIED", body.mode);
+    assert.equal(state.posts.length, 1);
+  }
+});
+
+test("server pin: rollback stays exempt; initial is refused even when the recomputed value matches", async () => {
+  const applied = appendVerifiedNumbers(original, ["201"]);
+  const { state, deps } = harness();
+  state.filter = applied;
+  const back = { productSetId, mode: "rollback", runDate, currentFilterSha256: sha256(applied), filter: original, filterSha256: sha256(original), expected: current };
+  back.approval = approvalSha256({ mode: "rollback", runDate, currentFilter: applied, filter: original, expected: current });
+  assert.equal((await applyNewCollectionFilter(back, { ...deps, targetPin: "0".repeat(64) })).status, "VERIFIED");
+  const initial = request();
+  const second = harness();
+  assert.equal((await applyNewCollectionFilter(initial, { ...second.deps, targetPin: pinFor(initial) })).status, "TARGET_MISMATCH");
+  assert.deepEqual([second.state.posts.length, second.state.backups.length], [0, 0]);
 });

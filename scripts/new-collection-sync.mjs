@@ -104,12 +104,14 @@ export function targetSha256({ runDate, currentFilter, current, candidates, addi
     sorted(additionOptions), sorted(excludedProducts), sorted(excludedOptions), sorted(expected)]));
 }
 
-// A daily run is pinned by an explicit argument or by NEW_COLLECTION_TARGET_SHA256 being present, even empty. Both
-// given must agree. An empty, invalid or conflicting pin stays a pin (never undefined), so it fails closed.
+// A run is pinned by NEW_COLLECTION_TARGET_SHA256 being present (even empty), in any mode, or in daily mode by the
+// explicit argument; for initial that argument is the approval SHA and never a target. Both given must agree.
+// An empty, invalid or conflicting pin stays a pin (never undefined), so it fails closed; non-daily pins are refused.
 export function pinnedTarget(mode, argument, env) {
   const present = Object.hasOwn(env, "NEW_COLLECTION_TARGET_SHA256");
   const fromEnv = present ? String(env.NEW_COLLECTION_TARGET_SHA256 ?? "") : undefined;
-  if (mode !== "daily" || (argument === undefined && !present)) return undefined;
+  if (mode !== "daily") argument = undefined;
+  if (argument === undefined && !present) return undefined;
   if (argument !== undefined && fromEnv !== undefined && argument !== fromEnv) return "";
   return argument ?? fromEnv ?? "";
 }

@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { applyNewCollectionFilter } from "../scripts/new-collection-meta-write.mjs";
+import { stat } from "node:fs/promises";
 import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, pinnedTarget, planNewCollection, runNewCollection, sha256, targetSha256 } from "../scripts/new-collection-sync.mjs";
 
 const filter = JSON.stringify({ and: [
@@ -455,7 +457,10 @@ test("pin resolution: argument or present env key pins; empty, conflicting or no
   assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: "" }), "");
   assert.equal(pinnedTarget("daily", h, { NEW_COLLECTION_TARGET_SHA256: "b".repeat(64) }), "");
   assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: undefined }), "");
-  assert.equal(pinnedTarget("initial", h, { NEW_COLLECTION_TARGET_SHA256: h }), undefined);
+  // initial: the argument is the approval SHA, never a target; only the env key pins (and is then refused).
+  assert.equal(pinnedTarget("initial", h, {}), undefined);
+  assert.equal(pinnedTarget("initial", h, { NEW_COLLECTION_TARGET_SHA256: "b".repeat(64) }), "b".repeat(64));
+  assert.equal(pinnedTarget("initial", undefined, { NEW_COLLECTION_TARGET_SHA256: "" }), "");
   assert.equal(pinnedTarget("rollback", h, {}), undefined);
 });
 
@@ -532,4 +537,90 @@ test("unpinned daily and preview are unchanged; the plan reports its target", as
   const dry = await runNewCollection({ collect: async () => again.data, meta: {}, backupDir: "/nonexistent", target: "bad" });
   assert.equal(dry.status, "READY");
   assert.equal(again.state.writes, 0);
+});
+
+// Runner plan + Render gate together: the server recomputes the same target from the request and its own live read.
+function serverGate(data, plan, { targetPin }) {
+  const state = { filter: data.meta.filter, ids: new Set(data.meta.current.map(r => r.id)), posts: 0, backups: 0 };
+  const groups = () => new Map(data.meta.rows.map(r => [r.id, r.retailer_product_group_id]));
+  const deps = {
+    meta: {
+      readSet: async () => ({ filter: state.filter, ids: new Set(state.ids), groups: groups() }),
+      postFilter: async filter => { state.posts++; state.filter = filter; state.ids = new Set(plan.expected); return { success: true }; }
+    },
+    productMaster: async () => ({ complete: true, fetchedAt: new Date().toISOString() }),
+    saveBackup: async () => { state.backups++; return "server-backup.json"; },
+    targetPin, wait: async () => {}, verifyAttempts: 1, verifyDelayMs: 0
+  };
+  const body = (p = plan) => ({ productSetId: "648461198260362", mode: "daily", runDate: p.runDate, currentFilterSha256: sha256(data.meta.filter),
+    filter: p.filter, filterSha256: sha256(p.filter), approval: p.approval, sourcesSha256: p.sourcesSha256, expected: [...p.expected],
+    excludedProducts: p.excludedProducts, excludedOptions: p.excludedOptions });
+  return { state, deps, body };
+}
+
+// The Render gate accepts numeric Meta option IDs only; renumber the shared row objects (rows and current alike).
+function numeric(data) {
+  data.meta.rows.forEach((row, i) => { row.id = String(800000 + i); });
+  return planNewCollection(structuredClone(data), { mode: "daily" });
+}
+
+test("server recomputes exactly the runner plan's target and writes only that target", async t => {
+  const { data } = await targetCase(t);
+  const reviewed = numeric(data);
+  const gate = serverGate(data, reviewed, { targetPin: reviewed.targetSha256 });
+  const result = await applyNewCollectionFilter(gate.body(), gate.deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(gate.state.posts, 1);
+  const other = serverGate(data, reviewed, { targetPin: "0".repeat(64) });
+  assert.equal((await applyNewCollectionFilter(other.body(), other.deps)).status, "TARGET_MISMATCH");
+  assert.deepEqual([other.state.posts, other.state.backups], [0, 0]);
+});
+
+test("runner omits the target entirely: the server pin still refuses a different plan; states are reported per side", async t => {
+  const { data, state } = await targetCase(t);
+  const reviewed = numeric(data);
+  // The operator reviewed this plan, then one addition option was renamed (same counts) before an unpinned runner ran.
+  const approvedTarget = reviewed.targetSha256;
+  const addition = reviewed.additions[0].optionIds[0];
+  data.meta.rows.find(r => r.id === addition).id = "899999";
+  const drifted = planNewCollection(structuredClone(data), { mode: "daily" });
+  assert.equal(drifted.candidates.length, reviewed.candidates.length);
+  assert.notEqual(drifted.targetSha256, approvedTarget);
+  const gate = serverGate(data, drifted, { targetPin: approvedTarget });
+  const meta = {
+    readSet: async () => ({ filter: data.meta.filter, rows: data.meta.current }),
+    preview: async (_f, plan) => data.meta.rows.filter(row => plan.expected.has(row.id)),
+    writeFilter: async (filter, plan) => {
+      const reply = await applyNewCollectionFilter(gate.body(plan), gate.deps);
+      if (reply.status !== "VERIFIED") throw new Error("Meta write not verified: " + reply.status);
+    }
+  };
+  const dir = await mkdtemp(join(tmpdir(), "new-collection-omit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "648461198260362.initial-verified"), "verified");
+  const result = await runNewCollection({ collect: async () => data, meta, backupDir: dir, apply: true, target: undefined,
+    env: { NEW_COLLECTION_AUTOSYNC: "on" } });
+  assert.equal(result.status, "VERIFY_FAILED");
+  assert.match(result.error, /TARGET_MISMATCH/);
+  assert.deepEqual([gate.state.posts, gate.state.backups], [0, 0], "server: no POST, no server backup");
+  const files = await readdir(dir);
+  assert.ok((await stat(join(dir, "648461198260362.lock"))).isDirectory(), "runner keeps its failed lock");
+  assert.equal(files.filter(f => f.endsWith(".json")).length, 1, "runner backup written before the refused write");
+  assert.equal(files.filter(f => f.endsWith(".attempt")).length, 1);
+  assert.equal(state.writes, 0);
+});
+
+test("server pin refuses same-count different excluded options; runner plan and server agree on the drifted target", async t => {
+  const { data } = await targetCase(t);
+  const reviewed = numeric(data);
+  const excluded = reviewed.excludedOptions[0];
+  data.meta.rows.find(r => r.id === excluded).id = "899998"; // the same expired product now carries a different option
+  const drifted = planNewCollection(structuredClone(data), { mode: "daily" });
+  assert.equal(drifted.excludedOptions.length, reviewed.excludedOptions.length);
+  assert.notDeepEqual(drifted.excludedOptions, reviewed.excludedOptions);
+  const refused = serverGate(data, drifted, { targetPin: reviewed.targetSha256 });
+  assert.equal((await applyNewCollectionFilter(refused.body(), refused.deps)).status, "TARGET_MISMATCH");
+  assert.deepEqual([refused.state.posts, refused.state.backups], [0, 0]);
+  const agreed = serverGate(data, drifted, { targetPin: drifted.targetSha256 });
+  assert.equal((await applyNewCollectionFilter(agreed.body(), agreed.deps)).status, "VERIFIED");
 });

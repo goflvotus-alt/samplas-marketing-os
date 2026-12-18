@@ -2,7 +2,7 @@
 // One set, one filter, bound to the approval the operator reviewed; the live set is backed up first,
 // re-read after the write, and restored when the result is not exactly what was approved.
 import { isDeepStrictEqual } from "node:util";
-import { appendVerifiedNumbers, approvalSha256, compareMembers, filterParts, includedProductNumbers, kstDate, productSetId, sha256 } from "./new-collection-sync.mjs";
+import { appendVerifiedNumbers, approvalSha256, compareMembers, filterParts, includedProductNumbers, kstDate, productSetId, sha256, targetSha256 } from "./new-collection-sync.mjs";
 
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const refuse = (httpStatus, status, detail) => ({ ok: false, httpStatus, status, ...(detail ? { detail } : {}) });
@@ -28,7 +28,7 @@ function validate(body) {
 }
 
 // meta.readSet() → { filter, ids: Set }, meta.postFilter(filter) → Graph body; productMaster() → Render's ECOUNT product master.
-export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, verifyEcountSource, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
+export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, verifyEcountSource, targetPin, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
   const invalid = validate(body);
   if (invalid) return refuse(400, "INVALID_REQUEST", invalid);
   if (busy) return refuse(409, "BUSY");
@@ -87,6 +87,15 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       }
       const removed = new Set([...live.ids].filter(id => !expected.has(id)));
       if (!isDeepStrictEqual(removed, approvedOptions)) return refuse(409, "WOULD_REMOVE_MEMBERS");
+    }
+    // STEP 10-B: with NEW_COLLECTION_TARGET_SHA256 set on the server (even empty), only that exact daily target is
+    // written. The target is recomputed here from the validated request and the live read; no client value is used.
+    if (!rollback && targetPin !== undefined) {
+      const liveAdded = new Set(filterParts(live.filter).added);
+      const serverTarget = targetSha256({ runDate: body.runDate, currentFilter: live.filter, current: live.ids,
+        candidates: filterParts(body.filter).added.filter(id => !liveAdded.has(id)),
+        additionOptions: body.expected.filter(id => !live.ids.has(id)), excludedProducts, excludedOptions, expected: body.expected });
+      if (body.mode !== "daily" || !hex(targetPin) || targetPin !== serverTarget) return refuse(409, "TARGET_MISMATCH");
     }
     if (!rollback && verifyEcountSource &&
         (!Array.isArray(body.ecountSourceHashes) || body.ecountSourceHashes.length !== 3 || !body.ecountSourceHashes.every(hex) ||

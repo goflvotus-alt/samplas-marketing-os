@@ -9977,6 +9977,7 @@ function newCollectionWriteDeps() {
     },
     productMaster: async () => JSON.parse(await readFile(join(workDir, PRODUCT_MASTER_FILE), "utf8")),
     verifyEcountSource: (hashes, brandHashes) => assertNewCollectionSourcesUnchanged(workDir, hashes, brandHashes),
+    targetPin: Object.hasOwn(env, "NEW_COLLECTION_TARGET_SHA256") ? String(env.NEW_COLLECTION_TARGET_SHA256 ?? "") : undefined,
     async findBackup(target, proposed) {
       const dir = join(workDir, "new-collection-backups");
       for (const name of await fsReaddir(dir)) {
