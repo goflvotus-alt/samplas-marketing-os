@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
-import { additionFilter, appendVerifiedNumbers, approvalSha256, catalogId, compareMembers, kstDate, planNewCollection, productSetId, runNewCollection, sha256 } from "./new-collection-sync.mjs";
+import { additionFilter, appendVerifiedNumbers, approvalSha256, catalogId, compareMembers, kstDate, pinnedTarget, planNewCollection, productSetId, runNewCollection, sha256 } from "./new-collection-sync.mjs";
 import { assertNewCollectionSourcesUnchanged, BrandSourceError, EcountSourceError } from "./new-collection-ecount-source.mjs";
 import { loadEnv, renderAuthHeaders, renderBaseUrl } from "./upload-work-snapshots-to-render.mjs";
 
@@ -23,6 +23,7 @@ if (!(mode === "permissions" || (mode === "rollback" && snapshotDir) || (["initi
 // Meta goes through Production only (its stored token): reads via /api/meta/graph-read, the one write via
 // /api/meta/new-collection/filter. No Meta token on this machine is read or needed.
 const env = await loadEnv();
+const target = pinnedTarget(mode, approval, env);
 const base = renderBaseUrl(env);
 const sourceProof = ["daily", "initial"].includes(mode)
   ? await readFile(join(snapshotDir, "source-proof.json"), "utf8").then(JSON.parse).catch(error => {
@@ -201,7 +202,7 @@ try {
     if (!r.previewOk || r.listMismatch) process.exitCode = 1;
   } else {
     const approvedProducts = mode === "initial" ? JSON.parse(await readFile(join(snapshotDir, "approved-initial.json"), "utf8")) : undefined;
-    const result = await runNewCollection({ mode, collect, meta, backupDir, apply: action === "--apply", approval, approvedProducts });
+    const result = await runNewCollection({ mode, collect, meta, backupDir, apply: action === "--apply", approval, approvedProducts, target });
     const { expected, filter, ...report } = result;
     console.log(JSON.stringify({ ...report, expectedOptions: expected?.size }, null, 2));
     if (result.status === "VERIFY_FAILED") process.exitCode = 1;

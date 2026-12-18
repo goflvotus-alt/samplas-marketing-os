@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
+import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, pinnedTarget, planNewCollection, runNewCollection, sha256, targetSha256 } from "../scripts/new-collection-sync.mjs";
 
 const filter = JSON.stringify({ and: [
   { retailer_product_group_id: { is_any: ["1", "2"] } },
@@ -396,4 +396,140 @@ test("same-day rerun preserves earlier records, writes only fresh changes, and r
   assert.equal(await readFile(legacyAttempt, "utf8"), result.backup);
   assert.equal(await readFile(initial, "utf8"), "initial verified backup");
   assert.equal(await readFile(repeated.backup + ".attempt", "utf8"), repeated.backup);
+});
+
+// STEP 10-B target-bound apply: two additions and two expirations on top of one kept member.
+async function targetCase(t, { adds = 2, expires = 2 } = {}) {
+  const data = fixture();
+  const backupDir = await mkdtemp(join(tmpdir(), "new-collection-target-"));
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
+  await writeFile(join(backupDir, "648461198260362.initial-verified"), "verified");
+  const old = data.meta.current[0], example = data.ecount.rows[0], product = data.cafe24.rows[0];
+  data.ecount.rows = []; data.cafe24.rows = []; data.meta.rows = [old]; data.policy.rows[0].approvedProductNumbers = [];
+  for (let i = 0; i < adds + expires; i++) {
+    const id = String(100 + i), code = example.code.slice(0, 8) + id, expired = i >= adds, row = option("option-" + id, id);
+    data.ecount.rows.push({ ...example, productNo: id, code, barcode: code });
+    data.cafe24.rows.push({ ...product, productNo: id, identityKey: id, createdDate: expired ? "2020-01-01T12:00:00+09:00" : product.createdDate });
+    data.meta.rows.push(row);
+    data.policy.rows[0].approvedProductNumbers.push(id);
+    if (expired) data.meta.current.push(row);
+  }
+  const state = { raw: data.meta.filter, current: data.meta.current, writes: 0, collects: 0 };
+  const meta = {
+    readSet: async () => ({ filter: state.raw, rows: state.current }),
+    preview: async (_filter, plan) => data.meta.rows.filter(row => plan.expected.has(row.id)),
+    writeFilter: async (filter, plan) => {
+      state.writes++;
+      state.raw = filter;
+      state.current = data.meta.rows.filter(row => plan.expected.has(row.id));
+    }
+  };
+  const reviewed = planNewCollection(structuredClone(data), { mode: "daily" });
+  const run = (target, options = {}) => runNewCollection({ collect: async () => { state.collects++; return options.collect?.(state.collects) ?? data; },
+    meta, backupDir, apply: true, target, mode: options.mode ?? "daily", approvedProducts: options.approvedProducts,
+    env: { NEW_COLLECTION_AUTOSYNC: "on", NEW_COLLECTION_INITIAL: "on" } });
+  const backups = async () => (await readdir(backupDir)).filter(name => name !== "648461198260362.initial-verified");
+  return { data, state, reviewed, run, backups };
+}
+
+test("target hash binds run date, live filter and every current, added, excluded and expected ID, order-independently", () => {
+  const base = { runDate: "2026-12-18", currentFilter: filter, current: ["c1", "c2", "x1"], candidates: ["101", "102"],
+    additionOptions: ["a1", "a2"], excludedProducts: ["9"], excludedOptions: ["x1"], expected: ["a1", "a2", "c1", "c2"] };
+  const hash = targetSha256(base);
+  assert.match(hash, /^[0-9a-f]{64}$/);
+  const shuffled = Object.fromEntries(Object.entries(base).map(([k, v]) => [k, Array.isArray(v) ? [...v].reverse() : v]));
+  assert.equal(targetSha256(shuffled), hash);
+  const changes = {
+    runDate: "2026-12-19", currentFilter: filter + " ", current: ["c1", "c3", "x1"], candidates: ["101", "103"],
+    additionOptions: ["a1", "a3"], excludedProducts: ["8"], excludedOptions: ["x2"], expected: ["a1", "a2", "c1", "c3"]
+  };
+  for (const [key, value] of Object.entries(changes)) assert.notEqual(targetSha256({ ...base, [key]: value }), hash, key);
+});
+
+test("pin resolution: argument or present env key pins; empty, conflicting or non-daily handling fails closed", () => {
+  const h = "a".repeat(64);
+  assert.equal(pinnedTarget("daily", undefined, {}), undefined);
+  assert.equal(pinnedTarget("daily", h, {}), h);
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: h }), h);
+  assert.equal(pinnedTarget("daily", h, { NEW_COLLECTION_TARGET_SHA256: h }), h);
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: "" }), "");
+  assert.equal(pinnedTarget("daily", h, { NEW_COLLECTION_TARGET_SHA256: "b".repeat(64) }), "");
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: undefined }), "");
+  assert.equal(pinnedTarget("initial", h, { NEW_COLLECTION_TARGET_SHA256: h }), undefined);
+  assert.equal(pinnedTarget("rollback", h, {}), undefined);
+});
+
+test("pinned daily apply writes once only for the exact reviewed target", async t => {
+  const { state, reviewed, run, backups } = await targetCase(t);
+  assert.equal(reviewed.candidates.length, 2);
+  assert.equal(reviewed.excludedOptions.length, 2);
+  const result = await run(reviewed.targetSha256);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.writes, 1);
+  assert.equal((await backups()).length, 2); // backup + attempt record kept
+});
+
+test("every pin failure stops before the lock with zero writes and no backup", async t => {
+  for (const pin of ["", "XYZ", "A".repeat(64), "0".repeat(64), " ".repeat(64)]) {
+    const { state, run, backups } = await targetCase(t);
+    const result = await run(pin);
+    assert.equal(result.status, "TARGET_MISMATCH", JSON.stringify(pin));
+    assert.equal(state.writes, 0);
+    assert.deepEqual(await backups(), []);
+  }
+  const { state, reviewed, run } = await targetCase(t);
+  assert.equal((await run(reviewed.targetSha256, { mode: "initial", approvedProducts: reviewed.candidates })).status, "TARGET_MISMATCH");
+  assert.equal(state.writes, 0);
+});
+
+test("same counts with one different ID, or a changed current or expected member, are refused", async t => {
+  const mutations = {
+    "addition option renamed": data => { const row = data.meta.rows.find(r => r.id === "option-100"); row.id = "option-100b"; },
+    "excluded option renamed": data => {
+      const row = data.meta.rows.find(r => r.id === "option-103"); row.id = "option-103b"; data.meta.current = data.meta.rows.filter(r => data.meta.current.includes(r));
+    },
+    "addition product swapped": data => {
+      const i = data.cafe24.rows.findIndex(r => r.productNo === "101");
+      data.cafe24.rows[i] = { ...data.cafe24.rows[i], productNo: "199", identityKey: "199" };
+      data.ecount.rows.find(r => r.productNo === "101").productNo = "199";
+      Object.assign(data.meta.rows.find(r => r.id === "option-101"), { id: "option-199", retailer_product_group_id: "199", productNo: "199" });
+      data.policy.rows[0].approvedProductNumbers.push("199");
+    },
+    "extra current member": data => { const extra = option("kept-2", "1", "out of stock"); data.meta.rows.push(extra); data.meta.current.push(extra); }
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    const { data, state, reviewed, run, backups } = await targetCase(t);
+    mutate(data);
+    state.current = data.meta.current;
+    const fresh = planNewCollection(structuredClone(data), { mode: "daily" });
+    if (name !== "extra current member") {
+      assert.equal(fresh.candidates.length, reviewed.candidates.length, name);
+      assert.equal(fresh.excludedOptions.length, reviewed.excludedOptions.length, name);
+    }
+    assert.notEqual(fresh.targetSha256, reviewed.targetSha256, name);
+    assert.equal((await run(reviewed.targetSha256)).status, "TARGET_MISMATCH", name);
+    assert.equal(state.writes, 0, name);
+    assert.deepEqual(await backups(), [], name);
+  }
+});
+
+test("a target that changes inside the lock is refused before any write", async t => {
+  const { data, state, reviewed, run, backups } = await targetCase(t);
+  const changed = structuredClone(data);
+  changed.meta.rows.find(r => r.id === "option-100").availability = "out of stock";
+  await assert.rejects(run(reviewed.targetSha256, { collect: n => n === 1 ? data : changed }), /Dry-run changed/);
+  assert.equal(state.writes, 0);
+  assert.deepEqual(await backups(), []);
+  assert.equal(state.raw, data.meta.filter);
+});
+
+test("unpinned daily and preview are unchanged; the plan reports its target", async t => {
+  const { state, reviewed, run } = await targetCase(t);
+  assert.match(reviewed.targetSha256, /^[0-9a-f]{64}$/);
+  assert.equal((await run(undefined)).status, "VERIFIED");
+  assert.equal(state.writes, 1);
+  const again = await targetCase(t);
+  const dry = await runNewCollection({ collect: async () => again.data, meta: {}, backupDir: "/nonexistent", target: "bad" });
+  assert.equal(dry.status, "READY");
+  assert.equal(again.state.writes, 0);
 });

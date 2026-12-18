@@ -92,3 +92,14 @@ test("cgroup v1 uses usage_in_bytes minus total_inactive_file", async t => {
     "memory.stat": `inactive_file ${1 * MiB}\ntotal_inactive_file ${300 * MiB}\n` } });
   assert.deepEqual(await readServiceMemory(root), { used: 100 * MiB, limit: 512 * MiB });
 });
+
+test("the supervised child and its own children inherit the pinned target unchanged", async () => {
+  const pin = "c".repeat(64);
+  const script = `import { execFileSync } from "node:child_process";
+    process.stdout.write(execFileSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env.NEW_COLLECTION_TARGET_SHA256 ?? null))"],
+      { env: { ...process.env } }));`;
+  const run = await superviseRun(["--input-type=module", "-e", script],
+    { env: { ...process.env, NEW_COLLECTION_TARGET_SHA256: pin }, timeoutMs: 10_000, graceMs: 80 });
+  assert.equal(run.code, 0);
+  assert.equal(JSON.parse(run.stdout), pin);
+});
