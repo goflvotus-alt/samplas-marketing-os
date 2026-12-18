@@ -95,6 +95,27 @@ export function approvalSha256({ mode, runDate, currentFilter, filter, expected,
   return sha256(JSON.stringify(input));
 }
 
+// STEP 10-B: an operator-reviewed target, independent of when the sources were read (sourcesSha256 carries the
+// read times, so the approval changes on every collection). Binds the KST run date, the live filter, every current,
+// added, excluded and expected option and every added and excluded product number, each sorted.
+export function targetSha256({ runDate, currentFilter, current, candidates, additionOptions, excludedProducts, excludedOptions, expected }) {
+  const sorted = values => [...values].sort();
+  return sha256(JSON.stringify(["new-collection-target-v1", runDate, sha256(currentFilter), sorted(current), sorted(candidates),
+    sorted(additionOptions), sorted(excludedProducts), sorted(excludedOptions), sorted(expected)]));
+}
+
+// A run is pinned by NEW_COLLECTION_TARGET_SHA256 being present (even empty), in any mode, or in daily mode by the
+// explicit argument; for initial that argument is the approval SHA and never a target. Both given must agree.
+// An empty, invalid or conflicting pin stays a pin (never undefined), so it fails closed; non-daily pins are refused.
+export function pinnedTarget(mode, argument, env) {
+  const present = Object.hasOwn(env, "NEW_COLLECTION_TARGET_SHA256");
+  const fromEnv = present ? String(env.NEW_COLLECTION_TARGET_SHA256 ?? "") : undefined;
+  if (mode !== "daily") argument = undefined;
+  if (argument === undefined && !present) return undefined;
+  if (argument !== undefined && fromEnv !== undefined && argument !== fromEnv) return "";
+  return argument ?? fromEnv ?? "";
+}
+
 export function kstDate(value) {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul" }).format(value);
 }
@@ -245,16 +266,23 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
   // Every non-Meta input as read: any change between the reviewed dry-run and the locked re-plan changes the approval.
   const sourcesSha256 = sha256(JSON.stringify(["ecount", "cafe24", "garage", "discount", "policy"].map(key => [key, sources[key].at, sources[key].rows])));
   const approval = approvalSha256({ mode, runDate, currentFilter: meta.filter, filter, expected, approvedSha256, sourcesSha256, excludedProducts, excludedOptions });
-  return { runDate, metaAt: sources.meta.at, seasons, candidates, additions, removals, holds, filter, expected, approval, approvedSha256, sourcesSha256, listMismatch, excludedProducts, excludedOptions,
+  const target = targetSha256({ runDate, currentFilter: meta.filter, current: members(meta.current), candidates,
+    additionOptions: additions.flatMap(row => row.optionIds), excludedProducts, excludedOptions, expected });
+  return { runDate, metaAt: sources.meta.at, seasons, candidates, additions, removals, holds, filter, expected, approval, targetSha256: target, approvedSha256, sourcesSha256, listMismatch, excludedProducts, excludedOptions,
     status: listMismatch ? "LIST_MISMATCH" : candidates.length || excludedProducts.length ? "READY" : "NO_CHANGES" };
 }
 
 export async function runNewCollection({
-  collect, meta, backupDir, mode = "daily", apply = false, approval, approvedProducts,
+  collect, meta, backupDir, mode = "daily", apply = false, approval, approvedProducts, target,
   env = process.env
 }) {
   if (!["initial", "daily"].includes(mode)) throw new Error("Invalid run mode");
   const plan = planNewCollection(await collect(), { mode, approvedProducts });
+  // A pinned run (any target value given, even empty) writes only the exact reviewed target and never falls back to
+  // an unpinned daily write. Without a target the scheduled daily run is unchanged.
+  if (apply && target !== undefined && (mode !== "daily" || !/^[0-9a-f]{64}$/.test(target) || target !== plan.targetSha256)) {
+    return { ...plan, status: "TARGET_MISMATCH" };
+  }
   if (!apply || plan.status === "NO_CHANGES" || plan.status === "LIST_MISMATCH") return plan;
   const initialMarker = join(backupDir, productSetId + ".initial-verified");
   const initialCompleted = await readFile(initialMarker, "utf8").catch(error => {
@@ -278,7 +306,8 @@ export async function runNewCollection({
     // Recollect inside the lock so any changed evidence invalidates the earlier plan.
     const sources = await collect();
     const fresh = planNewCollection(sources, { mode, approvedProducts });
-    if (fresh.listMismatch || fresh.approval !== plan.approval) throw new Error("Dry-run changed");
+    if (fresh.listMismatch || fresh.approval !== plan.approval ||
+        (target !== undefined && fresh.targetSha256 !== target)) throw new Error("Dry-run changed");
     const before = await meta.readSet();
     const baseline = members(before.rows);
     if (before.filter !== sources.meta.filter ||

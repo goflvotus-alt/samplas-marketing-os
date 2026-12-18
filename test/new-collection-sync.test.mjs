@@ -3,7 +3,9 @@ import { test } from "node:test";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, planNewCollection, runNewCollection, sha256 } from "../scripts/new-collection-sync.mjs";
+import { applyNewCollectionFilter } from "../scripts/new-collection-meta-write.mjs";
+import { stat } from "node:fs/promises";
+import { activeSeasons, filterParts, kstDate, registrationWindow, appendVerifiedNumbers, compareMembers, pinnedTarget, planNewCollection, runNewCollection, sha256, targetSha256 } from "../scripts/new-collection-sync.mjs";
 
 const filter = JSON.stringify({ and: [
   { retailer_product_group_id: { is_any: ["1", "2"] } },
@@ -396,4 +398,229 @@ test("same-day rerun preserves earlier records, writes only fresh changes, and r
   assert.equal(await readFile(legacyAttempt, "utf8"), result.backup);
   assert.equal(await readFile(initial, "utf8"), "initial verified backup");
   assert.equal(await readFile(repeated.backup + ".attempt", "utf8"), repeated.backup);
+});
+
+// STEP 10-B target-bound apply: two additions and two expirations on top of one kept member.
+async function targetCase(t, { adds = 2, expires = 2 } = {}) {
+  const data = fixture();
+  const backupDir = await mkdtemp(join(tmpdir(), "new-collection-target-"));
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
+  await writeFile(join(backupDir, "648461198260362.initial-verified"), "verified");
+  const old = data.meta.current[0], example = data.ecount.rows[0], product = data.cafe24.rows[0];
+  data.ecount.rows = []; data.cafe24.rows = []; data.meta.rows = [old]; data.policy.rows[0].approvedProductNumbers = [];
+  for (let i = 0; i < adds + expires; i++) {
+    const id = String(100 + i), code = example.code.slice(0, 8) + id, expired = i >= adds, row = option("option-" + id, id);
+    data.ecount.rows.push({ ...example, productNo: id, code, barcode: code });
+    data.cafe24.rows.push({ ...product, productNo: id, identityKey: id, createdDate: expired ? "2020-01-01T12:00:00+09:00" : product.createdDate });
+    data.meta.rows.push(row);
+    data.policy.rows[0].approvedProductNumbers.push(id);
+    if (expired) data.meta.current.push(row);
+  }
+  const state = { raw: data.meta.filter, current: data.meta.current, writes: 0, collects: 0 };
+  const meta = {
+    readSet: async () => ({ filter: state.raw, rows: state.current }),
+    preview: async (_filter, plan) => data.meta.rows.filter(row => plan.expected.has(row.id)),
+    writeFilter: async (filter, plan) => {
+      state.writes++;
+      state.raw = filter;
+      state.current = data.meta.rows.filter(row => plan.expected.has(row.id));
+    }
+  };
+  const reviewed = planNewCollection(structuredClone(data), { mode: "daily" });
+  const run = (target, options = {}) => runNewCollection({ collect: async () => { state.collects++; return options.collect?.(state.collects) ?? data; },
+    meta, backupDir, apply: true, target, mode: options.mode ?? "daily", approvedProducts: options.approvedProducts,
+    env: { NEW_COLLECTION_AUTOSYNC: "on", NEW_COLLECTION_INITIAL: "on" } });
+  const backups = async () => (await readdir(backupDir)).filter(name => name !== "648461198260362.initial-verified");
+  return { data, state, reviewed, run, backups };
+}
+
+test("target hash binds run date, live filter and every current, added, excluded and expected ID, order-independently", () => {
+  const base = { runDate: "2026-12-18", currentFilter: filter, current: ["c1", "c2", "x1"], candidates: ["101", "102"],
+    additionOptions: ["a1", "a2"], excludedProducts: ["9"], excludedOptions: ["x1"], expected: ["a1", "a2", "c1", "c2"] };
+  const hash = targetSha256(base);
+  assert.match(hash, /^[0-9a-f]{64}$/);
+  const shuffled = Object.fromEntries(Object.entries(base).map(([k, v]) => [k, Array.isArray(v) ? [...v].reverse() : v]));
+  assert.equal(targetSha256(shuffled), hash);
+  const changes = {
+    runDate: "2026-12-19", currentFilter: filter + " ", current: ["c1", "c3", "x1"], candidates: ["101", "103"],
+    additionOptions: ["a1", "a3"], excludedProducts: ["8"], excludedOptions: ["x2"], expected: ["a1", "a2", "c1", "c3"]
+  };
+  for (const [key, value] of Object.entries(changes)) assert.notEqual(targetSha256({ ...base, [key]: value }), hash, key);
+});
+
+test("pin resolution: argument or present env key pins; empty, conflicting or non-daily handling fails closed", () => {
+  const h = "a".repeat(64);
+  assert.equal(pinnedTarget("daily", undefined, {}), undefined);
+  assert.equal(pinnedTarget("daily", h, {}), h);
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: h }), h);
+  assert.equal(pinnedTarget("daily", h, { NEW_COLLECTION_TARGET_SHA256: h }), h);
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: "" }), "");
+  assert.equal(pinnedTarget("daily", h, { NEW_COLLECTION_TARGET_SHA256: "b".repeat(64) }), "");
+  assert.equal(pinnedTarget("daily", undefined, { NEW_COLLECTION_TARGET_SHA256: undefined }), "");
+  // initial: the argument is the approval SHA, never a target; only the env key pins (and is then refused).
+  assert.equal(pinnedTarget("initial", h, {}), undefined);
+  assert.equal(pinnedTarget("initial", h, { NEW_COLLECTION_TARGET_SHA256: "b".repeat(64) }), "b".repeat(64));
+  assert.equal(pinnedTarget("initial", undefined, { NEW_COLLECTION_TARGET_SHA256: "" }), "");
+  assert.equal(pinnedTarget("rollback", h, {}), undefined);
+});
+
+test("pinned daily apply writes once only for the exact reviewed target", async t => {
+  const { state, reviewed, run, backups } = await targetCase(t);
+  assert.equal(reviewed.candidates.length, 2);
+  assert.equal(reviewed.excludedOptions.length, 2);
+  const result = await run(reviewed.targetSha256);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.writes, 1);
+  assert.equal((await backups()).length, 2); // backup + attempt record kept
+});
+
+test("every pin failure stops before the lock with zero writes and no backup", async t => {
+  for (const pin of ["", "XYZ", "A".repeat(64), "0".repeat(64), " ".repeat(64)]) {
+    const { state, run, backups } = await targetCase(t);
+    const result = await run(pin);
+    assert.equal(result.status, "TARGET_MISMATCH", JSON.stringify(pin));
+    assert.equal(state.writes, 0);
+    assert.deepEqual(await backups(), []);
+  }
+  const { state, reviewed, run } = await targetCase(t);
+  assert.equal((await run(reviewed.targetSha256, { mode: "initial", approvedProducts: reviewed.candidates })).status, "TARGET_MISMATCH");
+  assert.equal(state.writes, 0);
+});
+
+test("same counts with one different ID, or a changed current or expected member, are refused", async t => {
+  const mutations = {
+    "addition option renamed": data => { const row = data.meta.rows.find(r => r.id === "option-100"); row.id = "option-100b"; },
+    "excluded option renamed": data => {
+      const row = data.meta.rows.find(r => r.id === "option-103"); row.id = "option-103b"; data.meta.current = data.meta.rows.filter(r => data.meta.current.includes(r));
+    },
+    "addition product swapped": data => {
+      const i = data.cafe24.rows.findIndex(r => r.productNo === "101");
+      data.cafe24.rows[i] = { ...data.cafe24.rows[i], productNo: "199", identityKey: "199" };
+      data.ecount.rows.find(r => r.productNo === "101").productNo = "199";
+      Object.assign(data.meta.rows.find(r => r.id === "option-101"), { id: "option-199", retailer_product_group_id: "199", productNo: "199" });
+      data.policy.rows[0].approvedProductNumbers.push("199");
+    },
+    "extra current member": data => { const extra = option("kept-2", "1", "out of stock"); data.meta.rows.push(extra); data.meta.current.push(extra); }
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    const { data, state, reviewed, run, backups } = await targetCase(t);
+    mutate(data);
+    state.current = data.meta.current;
+    const fresh = planNewCollection(structuredClone(data), { mode: "daily" });
+    if (name !== "extra current member") {
+      assert.equal(fresh.candidates.length, reviewed.candidates.length, name);
+      assert.equal(fresh.excludedOptions.length, reviewed.excludedOptions.length, name);
+    }
+    assert.notEqual(fresh.targetSha256, reviewed.targetSha256, name);
+    assert.equal((await run(reviewed.targetSha256)).status, "TARGET_MISMATCH", name);
+    assert.equal(state.writes, 0, name);
+    assert.deepEqual(await backups(), [], name);
+  }
+});
+
+test("a target that changes inside the lock is refused before any write", async t => {
+  const { data, state, reviewed, run, backups } = await targetCase(t);
+  const changed = structuredClone(data);
+  changed.meta.rows.find(r => r.id === "option-100").availability = "out of stock";
+  await assert.rejects(run(reviewed.targetSha256, { collect: n => n === 1 ? data : changed }), /Dry-run changed/);
+  assert.equal(state.writes, 0);
+  assert.deepEqual(await backups(), []);
+  assert.equal(state.raw, data.meta.filter);
+});
+
+test("unpinned daily and preview are unchanged; the plan reports its target", async t => {
+  const { state, reviewed, run } = await targetCase(t);
+  assert.match(reviewed.targetSha256, /^[0-9a-f]{64}$/);
+  assert.equal((await run(undefined)).status, "VERIFIED");
+  assert.equal(state.writes, 1);
+  const again = await targetCase(t);
+  const dry = await runNewCollection({ collect: async () => again.data, meta: {}, backupDir: "/nonexistent", target: "bad" });
+  assert.equal(dry.status, "READY");
+  assert.equal(again.state.writes, 0);
+});
+
+// Runner plan + Render gate together: the server recomputes the same target from the request and its own live read.
+function serverGate(data, plan, { targetPin }) {
+  const state = { filter: data.meta.filter, ids: new Set(data.meta.current.map(r => r.id)), posts: 0, backups: 0 };
+  const groups = () => new Map(data.meta.rows.map(r => [r.id, r.retailer_product_group_id]));
+  const deps = {
+    meta: {
+      readSet: async () => ({ filter: state.filter, ids: new Set(state.ids), groups: groups() }),
+      postFilter: async filter => { state.posts++; state.filter = filter; state.ids = new Set(plan.expected); return { success: true }; }
+    },
+    productMaster: async () => ({ complete: true, fetchedAt: new Date().toISOString() }),
+    saveBackup: async () => { state.backups++; return "server-backup.json"; },
+    targetPin, wait: async () => {}, verifyAttempts: 1, verifyDelayMs: 0
+  };
+  const body = (p = plan) => ({ productSetId: "648461198260362", mode: "daily", runDate: p.runDate, currentFilterSha256: sha256(data.meta.filter),
+    filter: p.filter, filterSha256: sha256(p.filter), approval: p.approval, sourcesSha256: p.sourcesSha256, expected: [...p.expected],
+    excludedProducts: p.excludedProducts, excludedOptions: p.excludedOptions });
+  return { state, deps, body };
+}
+
+// The Render gate accepts numeric Meta option IDs only; renumber the shared row objects (rows and current alike).
+function numeric(data) {
+  data.meta.rows.forEach((row, i) => { row.id = String(800000 + i); });
+  return planNewCollection(structuredClone(data), { mode: "daily" });
+}
+
+test("server recomputes exactly the runner plan's target and writes only that target", async t => {
+  const { data } = await targetCase(t);
+  const reviewed = numeric(data);
+  const gate = serverGate(data, reviewed, { targetPin: reviewed.targetSha256 });
+  const result = await applyNewCollectionFilter(gate.body(), gate.deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(gate.state.posts, 1);
+  const other = serverGate(data, reviewed, { targetPin: "0".repeat(64) });
+  assert.equal((await applyNewCollectionFilter(other.body(), other.deps)).status, "TARGET_MISMATCH");
+  assert.deepEqual([other.state.posts, other.state.backups], [0, 0]);
+});
+
+test("runner omits the target entirely: the server pin still refuses a different plan; states are reported per side", async t => {
+  const { data, state } = await targetCase(t);
+  const reviewed = numeric(data);
+  // The operator reviewed this plan, then one addition option was renamed (same counts) before an unpinned runner ran.
+  const approvedTarget = reviewed.targetSha256;
+  const addition = reviewed.additions[0].optionIds[0];
+  data.meta.rows.find(r => r.id === addition).id = "899999";
+  const drifted = planNewCollection(structuredClone(data), { mode: "daily" });
+  assert.equal(drifted.candidates.length, reviewed.candidates.length);
+  assert.notEqual(drifted.targetSha256, approvedTarget);
+  const gate = serverGate(data, drifted, { targetPin: approvedTarget });
+  const meta = {
+    readSet: async () => ({ filter: data.meta.filter, rows: data.meta.current }),
+    preview: async (_f, plan) => data.meta.rows.filter(row => plan.expected.has(row.id)),
+    writeFilter: async (filter, plan) => {
+      const reply = await applyNewCollectionFilter(gate.body(plan), gate.deps);
+      if (reply.status !== "VERIFIED") throw new Error("Meta write not verified: " + reply.status);
+    }
+  };
+  const dir = await mkdtemp(join(tmpdir(), "new-collection-omit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "648461198260362.initial-verified"), "verified");
+  const result = await runNewCollection({ collect: async () => data, meta, backupDir: dir, apply: true, target: undefined,
+    env: { NEW_COLLECTION_AUTOSYNC: "on" } });
+  assert.equal(result.status, "VERIFY_FAILED");
+  assert.match(result.error, /TARGET_MISMATCH/);
+  assert.deepEqual([gate.state.posts, gate.state.backups], [0, 0], "server: no POST, no server backup");
+  const files = await readdir(dir);
+  assert.ok((await stat(join(dir, "648461198260362.lock"))).isDirectory(), "runner keeps its failed lock");
+  assert.equal(files.filter(f => f.endsWith(".json")).length, 1, "runner backup written before the refused write");
+  assert.equal(files.filter(f => f.endsWith(".attempt")).length, 1);
+  assert.equal(state.writes, 0);
+});
+
+test("server pin refuses same-count different excluded options; runner plan and server agree on the drifted target", async t => {
+  const { data } = await targetCase(t);
+  const reviewed = numeric(data);
+  const excluded = reviewed.excludedOptions[0];
+  data.meta.rows.find(r => r.id === excluded).id = "899998"; // the same expired product now carries a different option
+  const drifted = planNewCollection(structuredClone(data), { mode: "daily" });
+  assert.equal(drifted.excludedOptions.length, reviewed.excludedOptions.length);
+  assert.notDeepEqual(drifted.excludedOptions, reviewed.excludedOptions);
+  const refused = serverGate(data, drifted, { targetPin: reviewed.targetSha256 });
+  assert.equal((await applyNewCollectionFilter(refused.body(), refused.deps)).status, "TARGET_MISMATCH");
+  assert.deepEqual([refused.state.posts, refused.state.backups], [0, 0]);
+  const agreed = serverGate(data, drifted, { targetPin: drifted.targetSha256 });
+  assert.equal((await applyNewCollectionFilter(agreed.body(), agreed.deps)).status, "VERIFIED");
 });
