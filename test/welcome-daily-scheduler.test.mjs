@@ -207,7 +207,7 @@ test("RUNNING is written before the collection starts", async () => {
 });
 
 // The real engine through the scheduler, then the existing history route: what a daily report can and cannot see.
-test("real engine: daily snapshot saved, readable through the existing history route; run state is only in the state file", async () => {
+test("real engine: daily snapshot saved and readable through the existing history route", async () => {
   const issue = { coupon_no: WELCOME.couponNo, issue_no: "6087000000000000001", member_id: "test2", issued_date: "2026-12-19T17:35:00+09:00",
     expiration_date: "2027-03-19T23:59:59+09:00", used_coupon: "F" };
   const up = {
@@ -238,7 +238,6 @@ test("real engine: daily snapshot saved, readable through the existing history r
   assert.equal(res.status, 200);
   const daily = res.body.data.snapshots.filter(s => s.point.startsWith("DAILY:"));
   assert.deepEqual(daily.map(s => [s.point, s.completeness]), [["DAILY:2026-12-20", "COMPLETE"], ["DAILY:2026-12-21", "COMPLETE"]]);
-  // Finding for the report: the route keeps only the GARAGE payload fields, so the WELCOME figures are not in it.
-  h.welcomePayloadKeys = Object.keys(daily[0].payload);
-  assert.equal(h.welcomePayloadKeys.includes("cohort"), false);
+  // STEP 07-H-2: WELCOME snapshots carry the WELCOME figures through the history route.
+  assert.equal(daily[0].payload.cohort.welcomeIssuedMembers, 0);
 });

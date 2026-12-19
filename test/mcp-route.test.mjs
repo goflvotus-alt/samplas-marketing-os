@@ -137,12 +137,12 @@ test("protected resource metadata advertises samplas.read, the coupon, member an
   } finally { await t.close(); }
 });
 
-test("MCP initialize, exactly 16 read-only tools with samplas.read security, tool execution", async () => {
+test("MCP initialize, exactly 17 read-only tools with samplas.read security, tool execution", async () => {
   const t = await setup();
   try {
     const client = await connect(t.resourceUrl, await t.sign());
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 16);
+    assert.equal(tools.length, 17);
     for (const tool of tools) {
       assert.equal(tool.annotations.readOnlyHint, true, tool.name);
       assert.equal(tool.inputSchema.type, "object", tool.name);
@@ -258,7 +258,7 @@ test("wire format: initialize, id preservation, notifications, unknown method, m
 
     const list = await (await rpc(t, token, { jsonrpc: "2.0", id: 42, method: "tools/list", params: {} })).json();
     assert.equal(list.id, 42);
-    assert.equal(list.result.tools.length, 16);
+    assert.equal(list.result.tools.length, 17);
     for (const tool of list.result.tools) {
       assert.equal(tool.inputSchema.type, "object", tool.name);
       assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
