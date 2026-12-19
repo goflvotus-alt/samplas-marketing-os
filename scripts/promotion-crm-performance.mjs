@@ -438,7 +438,7 @@ export const crmPayload = result => Object.fromEntries(CRM_FIELDS.map(k => [k, r
 // may be a purchase (paid T, canceled F or M). Gateway reads are memoised, so an order STEP 3 read is not read again.
 // One explicit point (asOf, default the collection start) is passed to every step. A failed coupon read does not stop
 // the purchase figures: that coupon's attribution stays unverified. No retry: a failed read stays failed.
-export async function collectCrmConversion(up, { campaignId = null, audience, baselineStatus, window, asOf, followUpDays, now = Date.now }) {
+export async function collectCrmConversion(up, { campaignId = null, audience, baselineStatus, window, asOf, followUpDays, now = Date.now, ledgers = new Map() }) {
   const collectionStartedAt = now();
   const point = asOf ?? iso(collectionStartedAt);
   // Memo only for order detail and order coupon rows (/api/coupon-director/orders/...), which STEP 3 and STEP 4 both
@@ -455,7 +455,7 @@ export async function collectCrmConversion(up, { campaignId = null, audience, ba
   const customers = audience.filter(r => r.classification === "CUSTOMER");
   const couponResults = [];
   for (const couponNo of [...new Set(customers.map(r => String(r.couponNo)))].sort()) {
-    try { couponResults.push(await collectCouponPerformance(reader, { couponNo, audience, window, asOf: point, now })); }
+    try { couponResults.push(await collectCouponPerformance(reader, { couponNo, audience, window, asOf: point, now, ledger: ledgers.get(couponNo) ?? null })); }
     catch (e) { if (!(e instanceof AnalyticsError || e instanceof ToolError)) throw e; } // missing result: attribution unverified
   }
   const until = kstDay(timeOf(point));
@@ -481,6 +481,8 @@ export async function collectCrmConversion(up, { campaignId = null, audience, ba
       } catch { orderCoupons.set(id, { status: "FAILED" }); }
     }
   }
-  return computeCrmConversion({ campaignId, audience, baselineStatus, memberOrders, orderDetails, orderCoupons, couponResults, window, asOf: point,
+  const result = computeCrmConversion({ campaignId, audience, baselineStatus, memberOrders, orderDetails, orderCoupons, couponResults, window, asOf: point,
     collectedAt: now(), collectionStartedAt, followUpDays });
+  result.internal.couponResults = couponResults; // per-issue usage and discount (WELCOME engine); internal, never sent out
+  return result;
 }

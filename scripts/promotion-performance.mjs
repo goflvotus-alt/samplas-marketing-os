@@ -284,8 +284,9 @@ export function combineCampaignOrders(results) {
 // Live read through the coupon gateway: the full ledger (pages + issued_count stability), then for each related
 // order of a used customer issue its detail (embed=items) and its coupon rows. A 404 is NOT_FOUND; any other
 // failure, or a full detail page, is FAILED (the read is then PARTIAL, never zero).
-export async function collectCouponPerformance(up, { couponNo, audience, window, asOf, now = Date.now }) {
-  const collected = await collectLedger(up, String(couponNo));
+// ledger: an already read { ledger } (WELCOME reads the audience members' rows by member_id); default: the full ledger.
+export async function collectCouponPerformance(up, { couponNo, audience, window, asOf, now = Date.now, ledger = null }) {
+  const collected = ledger ?? await collectLedger(up, String(couponNo));
   const customerIssues = new Set(audience.filter(r => String(r.couponNo) === String(couponNo) && r.classification === "CUSTOMER").map(r => r.issueNo));
   const orderIds = [...new Set(collected.ledger.rows.filter(r => customerIssues.has(String(r.issue_no)) && r.used_coupon === "T")
     .map(r => String(r.related_order_id ?? "")).filter(id => ORDER_ID.test(id)))].sort();

@@ -53,7 +53,10 @@ const routes = [
     start_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value), end_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value) },
     path: () => "/coupons", key: "coupons", project: body => pickAll(body.coupons, couponFields) },
   // member_id is a documented issue-ledger filter (docs 2026-06-01); STEP 07 uses it for the duplicate check.
-  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value) },
+  // since_issue_no: documented (docs 2026, "쿠폰 발급내역 조회") as the way past the offset maximum 8000. Exact semantics and
+  // sort order are not live-verified: WELCOME checks every row against it and the issued_count before using the rows.
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value),
+    since_issue_no: value => digits.test(value) },
     path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
     path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },

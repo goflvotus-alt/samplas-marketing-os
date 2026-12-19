@@ -1,0 +1,356 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { initAnalyticsStore, snapshotHistory } from "../scripts/promotion-analytics.mjs";
+import { WELCOME, CALC_VERSION, aggregate, collectWelcome, loadRecords, periodRange } from "../scripts/welcome-performance.mjs";
+import { ToolError } from "../scripts/mcp/upstream.mjs";
+
+const C = WELCOME.couponNo;
+const DAY = 86_400_000;
+const T0 = Date.parse("2026-12-19T01:00:00Z");
+const kst = t => new Date(t + 9 * 3_600_000).toISOString().replace("Z", "+09:00");
+const issueNo = i => `6087${String(i).padStart(15, "0")}`;
+const member = i => `cust${i}`;
+let seq = 0;
+const order = (m, at, { pay = 100000, canceled = "F", status = "N40", coupon = 0 } = {}) => {
+  seq++;
+  const id = `20261220-${String(seq).padStart(7, "0")}`;
+  return { order_id: id, member_id: m, paid: "T", canceled, order_date: kst(at),
+    initial_order_amount: { payment_amount: String(pay), coupon_discount_price: String(coupon) },
+    actual_order_amount: { payment_amount: String(pay), coupon_discount_price: String(coupon) },
+    items: [{ order_item_code: `${id}-01`, order_status: status, payment_amount: String(pay) }] };
+};
+
+// Fake gateways. Members: [{ id, signup, orders, use: orderId }]. Ledger paging honours the gateway offset cap (8000).
+function world(members, { extraLedger = [], failPage = null, since = "ok" } = {}) {
+  const calls = { total: 0, customers: 0, ledgerPages: 0 };
+  const ledger = () => [...members.map((m, i) => {
+    const used = m.use ? m.orders.find(o => o.order_id === m.use) : null;
+    return { coupon_no: C, issue_no: m.issue ?? issueNo(i), member_id: m.id, issued_date: kst(m.signup + 1000), expiration_date: kst(m.signup + 90 * DAY),
+      used_coupon: used ? "T" : "F", ...(used ? { used_date: used.order_date, related_order_id: used.order_id } : {}) };
+  }), ...extraLedger].filter(r => !r.deleted);
+  const orders = () => members.flatMap(m => m.orders);
+  const up = {
+    async getCouponJson(path, p) {
+      calls.total++;
+      if (path === "/api/coupon-director/coupons") return { coupons: [{ coupon_no: C, coupon_name: "WELCOME", issued_count: String(ledger().length) }] };
+      if (path.endsWith("/issues")) {
+        if (p.offset > 8000) throw new Error("offset over gateway cap");
+        let rows = ledger();
+        if (p.member_id) rows = rows.filter(r => r.member_id === p.member_id);
+        else calls.ledgerPages++;
+        if (p.since_issue_no && since === "ok") rows = rows.filter(r => BigInt(r.issue_no) > BigInt(p.since_issue_no));
+        if (failPage !== null && !p.member_id && p.offset === failPage) { failPage = null; return { issues: [] }; } // a page lost once
+        return { issues: rows.slice(p.offset, p.offset + p.limit) };
+      }
+      if (path === "/api/coupon-director/orders/coupons") {
+        const m = members.find(x => x.use === p.order_id);
+        const o = orders().find(x => x.order_id === p.order_id);
+        return { coupons: m ? [{ order_id: o.order_id, order_item_code: `${o.order_id}-01`, coupon_no: C, coupon_value_final: o.actual_order_amount.coupon_discount_price }] : [] };
+      }
+      const o = orders().find(x => path.endsWith(x.order_id));
+      if (o) return { order: o };
+      throw new Error(`unexpected ${path}`);
+    },
+    async getMemberJson(path, p) {
+      calls.total++;
+      if (path === "/api/member-director/customers") {
+        calls.customers++;
+        const m = members.find(x => x.id === p.member_id);
+        return { customers: m ? [{ member_id: m.id, created_date: kst(m.signup) }] : [] };
+      }
+      const s = Date.parse(`${p.start_date}T00:00:00+09:00`), e = Date.parse(`${p.end_date}T23:59:59+09:00`);
+      const rows = orders().filter(o => o.member_id === p.member_id && Date.parse(o.order_date) >= s && Date.parse(o.order_date) <= e)
+        .map(({ items, ...o }) => o);
+      return { orders: rows.slice(p.offset, p.offset + p.limit) };
+    }
+  };
+  return { up, calls, ledger };
+}
+const store = () => {
+  const db = initAnalyticsStore(join(mkdtempSync(join(tmpdir(), "welcome-")), "a.sqlite"));
+  return db;
+};
+const run = (db, up, at, opts = {}) => collectWelcome({ db, up, now: () => at, ...opts });
+const many = n => Array.from({ length: n }, (_, i) => ({ id: member(i), signup: T0 + (i % 50) * 3_600_000, orders: [] }));
+
+test("0 members: COMPLETE, empty cohort, rates null (never 0 of 0)", async () => {
+  const db = store();
+  const r = await run(db, world([]).up, T0 + DAY);
+  assert.equal(r.status, "COMPLETE");
+  const p = snapshotHistory(db, WELCOME.campaignId, `DAILY:2026-12-20`, CALC_VERSION)[0].payload;
+  assert.deepEqual([p.cohort.welcomeIssuedMembers, p.cohort.couponUsageRate, p.cohort.conversionWithinDays[7].conversionRate], [0, null, null]);
+  assert.deepEqual(p.allSignupsReference, { value: null, status: "NOT_COLLECTED" });
+});
+
+test("1 member: coupon purchase on D+3, refund-free; D+7 decided only after maturity; discount confirmed", async () => {
+  const db = store();
+  const m = { id: "cust1", signup: T0, orders: [] };
+  m.orders.push(order("cust1", T0 + 3 * DAY, { pay: 90000, coupon: 10000 }));
+  m.use = m.orders[0].order_id;
+  const w = world([m]);
+  await run(db, w.up, T0 + 5 * DAY);
+  let rec = loadRecords(db)[0];
+  assert.deepEqual([rec.couponUsed, rec.firstPurchaseAmount, rec.conversions[7], rec.discountConfirmedSubtotal], [true, 90000, null, 10000]);
+  let agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 5 * DAY).toISOString() })), { from: "2026-12-19", to: "2026-12-31" });
+  assert.equal(agg.cohort.conversionWithinDays[7].maturedMembers, 0, "D+7 not matured: not in the denominator");
+  // matured later but not re-read yet: undecided, rate null
+  agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 8 * DAY).toISOString() })), { from: "2026-12-19", to: "2026-12-31" });
+  assert.deepEqual([agg.cohort.conversionWithinDays[7].undecidedMembers, agg.cohort.conversionWithinDays[7].conversionRate], [1, null]);
+  await run(db, w.up, T0 + 8 * DAY);
+  rec = loadRecords(db)[0];
+  assert.equal(rec.conversions[7], true);
+  assert.equal(w.calls.customers, 1, "signup date read once, not every run");
+  agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 8 * DAY).toISOString() })), { from: "2026-12-19", to: "2026-12-31" });
+  assert.deepEqual([agg.cohort.conversionWithinDays[7].conversionRate, agg.cohort.couponUserGroup.purchasingMembers, agg.financialStatus, agg.causalLift], [1, 1, "UNVERIFIED", null]);
+});
+
+test("cancel and partial claim: canceled order is no purchase; partial claim counts as purchase with amount unverified", async () => {
+  const db = store();
+  const a = { id: "cust1", signup: T0, orders: [order("cust1", T0 + DAY, { canceled: "T" })] };
+  const b = { id: "cust2", signup: T0, orders: [] };
+  const o = order("cust2", T0 + DAY, { canceled: "M" });
+  o.items.push({ order_item_code: `${o.order_id}-02`, order_status: "C40", payment_amount: "1" });
+  b.orders.push(o);
+  await run(db, world([a, b]).up, T0 + 10 * DAY);
+  const [ra, rb] = loadRecords(db);
+  assert.deepEqual([ra.purchaser, ra.conversions[7]], [false, false]);
+  assert.deepEqual([rb.purchaser, rb.purchases[0].amount, rb.conversions[7]], [true, null, true]);
+  const agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 10 * DAY).toISOString() })), { from: "2026-12-19", to: "2026-12-19" });
+  assert.equal(agg.cohort.nonCouponUserGroup.amountUnverifiedOrders, 1);
+});
+
+test("test members and duplicate issues: test2/test1234/test12345 never aggregated; one member with two issues counted once", async () => {
+  const db = store();
+  const ms = [{ id: "test2", signup: T0, orders: [] }, { id: "test1234", signup: T0, orders: [] }, { id: "test12345", signup: T0, orders: [] },
+    { id: "cust1", signup: T0, orders: [] }];
+  const w = world(ms, { extraLedger: [{ coupon_no: C, issue_no: issueNo(99), member_id: "cust1", issued_date: kst(T0 + 2000), expiration_date: kst(T0 + 90 * DAY), used_coupon: "F" }] });
+  const r = await run(db, w.up, T0 + DAY);
+  assert.deepEqual([r.members, r.testMembers, r.duplicateIssues, r.read], [4, 3, 1, 1]);
+  const p = snapshotHistory(db, WELCOME.campaignId, "DAILY:2026-12-20", CALC_VERSION)[0].payload;
+  assert.equal(p.cohort.welcomeIssuedMembers, 1);
+  assert.equal(JSON.stringify(p).includes("cust1"), false, "no member ID in the snapshot");
+});
+
+test("missing page and rerun: a lost ledger page makes the run PARTIAL and stores nothing from it; the rerun completes without duplicates", async () => {
+  const db = store();
+  const w = world(many(300), { failPage: 200 });
+  const r1 = await run(db, w.up, T0 + DAY, { maxMembers: 300 });
+  assert.equal(r1.status, "PARTIAL");
+  assert.ok(r1.reasons.includes("LEDGER_INCOMPLETE"));
+  const r2 = await run(db, w.up, T0 + DAY + 60_000, { maxMembers: 300 });
+  assert.deepEqual([r2.members, r2.missingFromLedger], [300, 0]);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM welcome_members").get().n, 300, "no duplicates after rerun");
+});
+
+test("interrupted run: a failure mid-collection writes no member records; the next run reads them", async () => {
+  const db = store();
+  const w = world(many(5));
+  const broken = { ...w.up, async getMemberJson(path, p) { if (path.endsWith("/orders")) throw new Error("network down"); return w.up.getMemberJson(path, p); } };
+  await assert.rejects(run(db, broken, T0 + DAY));
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM welcome_members WHERE doc IS NOT NULL").get().n, 0);
+  const r = await run(db, w.up, T0 + DAY);
+  assert.equal(r.read, 5);
+});
+
+test("batch limit and incremental: 1,000 members over runs; PARTIAL until all read; later runs read the ledger from the checkpoint only", async () => {
+  const db = store();
+  const w = world(many(1000));
+  const r1 = await run(db, w.up, T0 + DAY, { maxMembers: 400 });
+  assert.deepEqual([r1.status, r1.ledgerMode, r1.read, r1.pending], ["PARTIAL", "FULL", 400, 600]);
+  await run(db, w.up, T0 + DAY + 1, { maxMembers: 400 });
+  const pagesBefore = w.calls.ledgerPages;
+  const r3 = await run(db, w.up, T0 + DAY + 2, { maxMembers: 400 });
+  assert.deepEqual([r3.ledgerMode, r3.newIssues, w.calls.ledgerPages - pagesBefore], ["INCREMENTAL", 0, 1], "one page from the checkpoint, not 11");
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM welcome_members WHERE last_read_at IS NULL").get().n, 0, "every member read once after 3 runs");
+  assert.equal(r3.status, "COMPLETE");
+});
+
+test("milestone schedule: members are re-read only after a milestone (D+7, 14, 30, 60, 90, 120), not every run", async () => {
+  const db = store();
+  const w = world(many(10));
+  assert.equal((await run(db, w.up, T0 + 3 * DAY)).read, 10);
+  assert.equal((await run(db, w.up, T0 + 4 * DAY)).read, 0, "no milestone passed");
+  assert.equal((await run(db, w.up, T0 + 9 * DAY)).read, 10, "D+7 passed");
+  assert.equal((await run(db, w.up, T0 + 10 * DAY)).read, 0);
+});
+
+test("after D+120: non-purchaser CLOSED; purchaser FINAL, a later refund is picked up by the monthly re-read; CLOSED after D+365", async () => {
+  const db = store();
+  const buyer = { id: "cust1", signup: T0, orders: [order("cust1", T0 + 5 * DAY)] };
+  const none = { id: "cust2", signup: T0, orders: [] };
+  const w = world([buyer, none]);
+  await run(db, w.up, T0 + 125 * DAY);
+  let rs = loadRecords(db);
+  assert.deepEqual(rs.map(r => r.status), ["FINAL", "CLOSED"]);
+  assert.equal(rs[0].conversions[7], true);
+  buyer.orders[0].canceled = "T"; // refunded at D+140
+  assert.equal((await run(db, w.up, T0 + 140 * DAY)).read, 0, "within 30 days of the last read");
+  assert.equal((await run(db, w.up, T0 + 156 * DAY)).read, 1, "monthly re-read of the purchaser only");
+  rs = loadRecords(db);
+  assert.deepEqual([rs[0].conversions[7], rs[0].purchaser], [false, false], "the cancel changes the conversion after FINAL");
+  assert.equal(rs[0].status, "CLOSED", "no purchase left: closed");
+  const b2 = { id: "cust3", signup: T0, orders: [order("cust3", T0 + 5 * DAY)] };
+  const db2 = store();
+  const w2 = world([b2]);
+  await run(db2, w2.up, T0 + 125 * DAY);
+  await run(db2, w2.up, T0 + 366 * DAY);
+  assert.equal(loadRecords(db2)[0].status, "CLOSED", "re-read up to D+365, then closed");
+  assert.equal((await run(db2, w2.up, T0 + 400 * DAY)).read, 0);
+});
+
+test("8,000 members: ledger fully read within the gateway offset cap", async () => {
+  const db = store();
+  const r = await run(db, world(many(8000)).up, T0 + DAY, { maxMembers: 1 });
+  assert.equal(r.reasons.some(x => x.startsWith("LEDGER")), false);
+  assert.deepEqual([r.newIssues, r.members], [8000, 8000]);
+});
+
+test("10,000 members: past the offset cap, since_issue_no continues the read when Cafe24 applies it; if not, PARTIAL", async () => {
+  const ok = await run(store(), world(many(10000)).up, T0 + DAY, { maxMembers: 1 });
+  assert.equal(ok.reasons.some(x => x.startsWith("LEDGER")), false);
+  assert.deepEqual([ok.newIssues, ok.members], [10000, 10000]);
+  const db = store();
+  const bad = await run(db, world(many(10000), { since: "ignored" }).up, T0 + DAY, { maxMembers: 1 });
+  assert.equal(bad.status, "PARTIAL");
+  assert.ok(bad.reasons.includes("LEDGER_OVER_OFFSET_LIMIT"));
+  assert.equal(bad.members, 0, "nothing stored from an unverified read");
+});
+
+test("since_issue_no not applied but within the offset range: falls back to the full read (reconciliation); a deleted issue is reported", async () => {
+  const db = store();
+  const ms = many(50);
+  const w = world(ms, { since: "ignored" });
+  await run(db, w.up, T0 + DAY);
+  ms.push({ id: "cust50", signup: T0 + 2 * DAY, orders: [] });
+  const r = await run(db, w.up, T0 + 3 * DAY);
+  assert.deepEqual([r.ledgerMode, r.newIssues, r.status === "PARTIAL"], ["FULL_RECONCILE", 1, false]);
+  ms[0].issue = "6087999999999999999"; ms[0].deleted = true; // issue removed from the ledger
+  const w2 = world(ms);
+  const r2 = await run(db, w2.up, T0 + 4 * DAY);
+  assert.ok(r2.reasons.includes("STORED_ISSUE_MISSING_FROM_LEDGER"));
+});
+
+// Ledger view without some issue numbers (e.g. recalled by the admin): issued_count and every page drop them.
+const without = (up, gone) => ({ ...up, async getCouponJson(path, p) {
+  const b = await up.getCouponJson(path, path.endsWith("/issues") ? { ...p, offset: 0, limit: 1e6 } : p);
+  if (b.coupons) return { coupons: b.coupons.map(c => ({ ...c, issued_count: String(Number(c.issued_count) - gone.size) })) };
+  if (b.issues) return { issues: b.issues.filter(r => !gone.has(r.issue_no)).slice(p.offset, p.offset + p.limit) };
+  return b;
+} });
+
+test("defect A: a stored issue removed from the ledger is marked missing (kept), new members keep being stored, later runs go back to incremental", async () => {
+  const db = store();
+  const ms = many(3);
+  await run(db, world(ms).up, T0 + DAY);
+  ms.push({ id: "cust3", signup: T0 + 2 * DAY, orders: [] });
+  const gone = new Set([issueNo(0)]);
+  const w = world(ms);
+  const r1 = await run(db, without(w.up, gone), T0 + 3 * DAY);
+  assert.deepEqual([r1.ledgerMode, r1.inserted, r1.members, r1.storedIssues, r1.missingFromLedger, r1.issuedCount], ["FULL_RECONCILE", 1, 4, 4, 1, 3],
+    "cumulative stored issues 4, current ledger 3, one missing");
+  assert.equal(r1.status, "UNVERIFIED", "missing issue: reported, not PARTIAL (a complete read)");
+  assert.ok(r1.reasons.includes("STORED_ISSUE_MISSING_FROM_LEDGER"));
+  const row = db.prepare("SELECT issues FROM welcome_members WHERE member_id = 'cust0'").get();
+  assert.equal(JSON.parse(row.issues)[0].missing, true, "history kept, only marked");
+  ms.push({ id: "cust4", signup: T0 + 4 * DAY, orders: [] });
+  const r2 = await run(db, without(w.up, gone), T0 + 5 * DAY);
+  assert.deepEqual([r2.ledgerMode, r2.inserted, r2.members, r2.missingFromLedger], ["INCREMENTAL", 1, 5, 1], "repeated runs: incremental again, no reconcile loop");
+  const r3 = await run(db, without(w.up, gone), T0 + 9 * DAY);
+  assert.deepEqual([r3.due, r3.read], [3, 3], "cust1-3 past D+7 are read; the missing-only cust0 is not due and blocks nobody");
+});
+
+test("defect A: a missing issue that reappears is unmarked, never stored twice", async () => {
+  const db = store();
+  const ms = many(3);
+  const w = world(ms);
+  await run(db, w.up, T0 + DAY);
+  await run(db, without(w.up, new Set([issueNo(1)])), T0 + 2 * DAY);
+  const r = await run(db, w.up, T0 + 3 * DAY);
+  assert.deepEqual([r.ledgerMode, r.reappeared, r.missingFromLedger, r.storedIssues, r.inserted], ["FULL_RECONCILE", 1, 0, 3, 0]);
+  assert.equal(JSON.parse(db.prepare("SELECT issues FROM welcome_members WHERE member_id = 'cust1'").get().issues).length, 1);
+});
+
+test("defect A: a transient API failure or short read is not a missing issue: nothing marked, nothing stored", async () => {
+  const db = store();
+  const ms = many(250);
+  await run(db, world(ms).up, T0 + DAY, { maxMembers: 1000 });
+  ms.push({ id: "cust250", signup: T0 + 2 * DAY, orders: [] });
+  // since_issue_no not applied, and the page at offset 100 comes back empty on every read: the full read is short
+  const base = world(ms, { since: "ignored" }).up;
+  const lossy = { ...base, async getCouponJson(path, p) { return path.endsWith("/issues") && !p.member_id && p.offset === 100 ? { issues: [] } : base.getCouponJson(path, p); } };
+  const r = await run(db, lossy, T0 + 3 * DAY, { maxMembers: 1000 });
+  assert.deepEqual([r.status, r.missingFromLedger, r.inserted, r.members], ["PARTIAL", 0, 0, 250]);
+  assert.ok(r.reasons.includes("LEDGER_INCOMPLETE"));
+  const failing = { ...world(ms).up, async getCouponJson(path, p) { if (path.endsWith("/issues") && !p.member_id) throw new ToolError("UPSTREAM_UNAVAILABLE", "down"); return world(ms).up.getCouponJson(path, p); } };
+  await assert.rejects(run(db, failing, T0 + 4 * DAY));
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM welcome_members").get().n, 250);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM welcome_members WHERE issues LIKE '%missing%'").get().n, 0);
+});
+
+test("defect B: undecided at D+120 stays OPEN (null, never false), is re-read monthly and recovers when decided", async () => {
+  const db = store();
+  const m = { id: "cust1", signup: T0, orders: [] };
+  const o = order("cust1", T0 + 5 * DAY);
+  o.items[0].order_status = "X99"; // unknown status: undecided
+  m.orders.push(o);
+  const w = world([m]);
+  await run(db, w.up, T0 + 125 * DAY);
+  let rec = loadRecords(db)[0];
+  assert.deepEqual([rec.status, rec.conversions[7], rec.purchaser], ["OPEN", null, null]);
+  assert.equal((await run(db, w.up, T0 + 140 * DAY)).read, 0, "not within 30 days");
+  o.items[0].order_status = "N40";
+  assert.equal((await run(db, w.up, T0 + 156 * DAY)).read, 1, "monthly re-read");
+  rec = loadRecords(db)[0];
+  assert.deepEqual([rec.status, rec.conversions[7]], ["FINAL", true]);
+});
+
+test("defect B: still undecided at D+365 ends as UNDECIDED_CLOSED (apart from CLOSED), conversions stay null, no more reads", async () => {
+  const db = store();
+  const m = { id: "cust1", signup: T0, orders: [] };
+  const o = order("cust1", T0 + 5 * DAY);
+  o.items[0].order_status = "X99";
+  m.orders.push(o);
+  const w = world([m, { id: "cust2", signup: T0, orders: [] }]);
+  await run(db, w.up, T0 + 125 * DAY);
+  const r = await run(db, w.up, T0 + 366 * DAY);
+  const rec = loadRecords(db).find(x => x.memberId === "cust1");
+  assert.deepEqual([rec.status, rec.conversions[7]], ["UNDECIDED_CLOSED", null]);
+  assert.deepEqual(r.byStatus, { OPEN: 0, FINAL: 0, CLOSED: 1, UNDECIDED_CLOSED: 1 });
+  assert.equal((await run(db, w.up, T0 + 400 * DAY)).read, 0);
+});
+
+test("periods: months add up to the quarter and the year for counts; rates recomputed from numerator/denominator", () => {
+  const recs = [];
+  const asOf = "2028-01-01T00:00:00.000Z";
+  const days = ["2027-01-05", "2027-02-10", "2027-02-11", "2027-03-30", "2027-07-01"];
+  days.forEach((d, i) => recs.push({ memberId: `m${i}`, classification: "CUSTOMER", measurable: true, signupAt: `${d}T03:00:00.000Z`, asOf,
+    couponUsed: i % 2 === 0, conversions: { 7: i < 2, 14: i < 2, 30: i < 3, 60: i < 3, 90: i < 3 }, purchaser: i < 3,
+    purchases: i < 3 ? [{ at: `${d}T05:00:00.000Z`, amount: 1000 * (i + 1), coupon: i % 2 === 0 }] : [], firstPurchaseAt: i < 3 ? `${d}T05:00:00.000Z` : null,
+    firstPurchaseAmount: i < 3 ? 1000 * (i + 1) : null, repeatCount: i < 3 ? 0 : null, discountConfirmedSubtotal: 0, discountUnconfirmedUses: 0 }));
+  recs.push({ memberId: "test2", classification: "TEST", measurable: true, signupAt: "2027-01-06T00:00:00.000Z", asOf, couponUsed: true, conversions: { 7: true }, purchases: [] });
+  const of = r => aggregate(recs, r);
+  const months = ["2027-01-15", "2027-02-15", "2027-03-15"].map(d => of(periodRange("month", d)));
+  const q = of(periodRange("quarter", "2027-02-15"));
+  const y = of(periodRange("year", "2027-06-01"));
+  const s = (xs, f) => xs.reduce((a, x) => a + f(x), 0);
+  assert.equal(s(months, m => m.cohort.welcomeIssuedMembers), q.cohort.welcomeIssuedMembers);
+  assert.equal(s(months, m => m.cohort.conversionWithinDays[30].convertedMembers), q.cohort.conversionWithinDays[30].convertedMembers);
+  assert.equal(s(months, m => m.transaction.paidAmountConfirmedSubtotal), q.transaction.paidAmountConfirmedSubtotal);
+  assert.equal(q.cohort.conversionWithinDays[7].conversionRate, 2 / 4, "pooled 2/4, not the mean of monthly rates (1, 0.5, 0)");
+  assert.equal(y.cohort.welcomeIssuedMembers, 5, "test member excluded");
+  assert.deepEqual(of({ from: "2027-02-10", to: "2027-02-10" }).cohort.welcomeIssuedMembers, 1, "custom range");
+});
+
+test("store: the welcome table is added to the existing analytics store, no other table changed", () => {
+  const db = store();
+  const before = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
+  return run(db, world([]).up, T0).then(() => {
+    const after = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
+    assert.deepEqual(after.filter(n => !before.includes(n)), ["welcome_members"]);
+    assert.ok(db instanceof DatabaseSync);
+  });
+});
