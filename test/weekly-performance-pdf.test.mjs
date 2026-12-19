@@ -52,6 +52,21 @@ test("pdf: 4 A4 pages with the Korean font, long text cut and counted, all-faile
   assert.ok(!validatePdf(Buffer.from("%PDF-1.3\nbroken")).ok);
 });
 
+// Latin text drawn in Helvetica, read back from an uncompressed PDF (kerning gaps inside TJ arrays removed).
+const shownLatin = (buf) => buf.toString("latin1").replace(/>\s*-?[\d.]+\s*</g, "");
+const has = (pdf, text) => pdf.includes("<" + Buffer.from(text, "latin1").toString("hex") + ">");
+
+test("pdf: Meta CTR fraction shown as percent, NAVER CTR percent points unchanged", async () => {
+  const d = await collectPerformance({ range, fetchers: fetchers({ weekSince: range.since }), now: at });
+  const camps = [...d.meta.model.campaigns].sort((a, b) => (b.spend || 0) - (a.spend || 0));
+  Object.assign(d.meta.model.summary, { ctr: 0.0501 }); Object.assign(d.meta.model.previousSummary, { ctr: 0.0545 });
+  camps[0].ctr = 0.0778; d.naver.model.summary.ctr = 0.2634;
+  const pdf = shownLatin((await renderPerformancePdf(d, { compress: false })).buffer);
+  for (const text of ["5.01%", "5.45%", "7.78%", "0.26%"]) assert.ok(has(pdf, text), text);
+  assert.ok(!has(pdf, "0.05%") && !has(pdf, "0.08%"), "Meta CTR must not be shown as a raw fraction");
+  assert.equal(wow(5.01, 5.45), wow(0.0501, 0.0545), "CTR week-over-week is the same ratio after scaling");
+});
+
 function fakeDropbox() {
   const files = new Map(), calls = { upload: 0 };
   const fetchImpl = async (url, init) => {
