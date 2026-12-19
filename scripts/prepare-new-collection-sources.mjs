@@ -37,6 +37,13 @@ const normalizeName = value => String(value ?? "").normalize("NFKC").toUpperCase
   .replace(/\[[^\]]*\]/g, "").replace(/[^A-Z0-9가-힣]+/g, " ").trim();
 const snapshot = (at, complete, rows) => ({ at, completeness: complete ? "COMPLETE" : "PARTIAL", rows });
 
+// GINZI (B0000BFV): DIRECTOR instruction, never added automatically; only an operator list entry can include it.
+const autoReviewHeld = new Set(["B0000BFV"]);
+// A brand formally approved in Brand Master (confirmed + active) whose sourcing master says WHOLESALE counts as reviewed.
+// Missing or unknown sourcing (route fallback null), HYBRID, CONSIGNMENT or a suggested/inactive entry stays unreviewed.
+export const autoReviewedBrand = row => row?.active === true && row.nameSource === "confirmed" &&
+  row.sourcing_type === "WHOLESALE" && !autoReviewHeld.has(row.brand_code);
+
 export async function prepareSources({ ecount, cafe24, garage, brand, policy, approvedCarnet, discount, brandList, brandAliases, reviewedBrands }) {
   const completeCafe24 = cafe24.stoppedReason === "end_of_catalog" &&
     cafe24.products?.length > 0 && new Set(cafe24.products.map(p => p.product_no)).size === cafe24.products.length;
@@ -67,7 +74,7 @@ export async function prepareSources({ ecount, cafe24, garage, brand, policy, ap
   if (approved.some(id => !/^[1-9]\d*$/.test(id)) || new Set(approved).size !== approved.length) {
     throw new Error("Invalid CARNET approval list");
   }
-  // Brands without a commercial-policy row count only when an operator reviewed them (a new master entry is not enough).
+  // Brands without a commercial-policy row count only when an operator listed them or autoReviewedBrand holds.
   if (!Array.isArray(reviewedBrands) || reviewedBrands.some(code => typeof code !== "string" || !code)) {
     throw new Error("Invalid reviewed brand list");
   }
@@ -88,7 +95,7 @@ export async function prepareSources({ ecount, cafe24, garage, brand, policy, ap
       const carnet = row.brand_code === "B00000KU";
       return { brandCode: row.brand_code, commercial, master,
         conflict: !carnet && commercial !== null && commercial !== master,
-        reviewed: commercial !== null || reviewedBrands.includes(row.brand_code),
+        reviewed: commercial !== null || reviewedBrands.includes(row.brand_code) || autoReviewedBrand(row),
         approvedProductNumbers: carnet ? approved : [] };
     }))
   };

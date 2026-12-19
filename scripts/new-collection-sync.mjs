@@ -69,6 +69,20 @@ export function activeSeasons(day) {
     : [label(year, 3), label(year, 1)];
 }
 
+// The season right after the current one (Dec 2026 -> 271): new products registered ahead of their season may join.
+// Only this one season; anything later is held as SEASON_NOT_ACTIVE.
+export function nextSeason(day) {
+  const year = Number(day.slice(0, 4));
+  return Number(day.slice(5, 7)) < 7 ? String(year % 100).padStart(2, "0") + "3" : String((year + 1) % 100).padStart(2, "0") + "1";
+}
+
+// Finer, non-overlapping cause for every hold (reason stays as before for existing readers).
+const holdCause = {
+  BRAND_UNREVIEWED: "BRAND_UNREVIEWED", BRAND_POLICY: "SOURCING_UNVERIFIED", SIX_MONTHS_ELAPSED: "SIX_MONTHS_ELAPSED",
+  CAFE24_MATCH_OR_RELISTING: "CAFE24_MATCH_FAILED", CAFE24_REGISTRATION_UNKNOWN: "CAFE24_MATCH_FAILED",
+  CAFE24_STATUS: "CAFE24_NOT_SELLABLE", GARAGE: "GARAGE", META_AD_ELIGIBILITY: "META_AD_ELIGIBILITY"
+};
+
 function barcodeSeason(barcode) {
   return typeof barcode === "string" && !barcode.startsWith("POP")
     ? /^[A-Z0-9]{3}(\d{3})[A-Z]{2}\d+$/.exec(barcode)?.[1] : undefined;
@@ -192,6 +206,7 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
   const expected = members(meta.current);
   const runDate = kstDate(now);
   const seasons = activeSeasons(runDate);
+  const entrySeasons = [...seasons, nextSeason(runDate)];
   for (const id of new Set([...currentGroups.keys(), ...listed, ...byProduct.keys()])) {
     if (!productNumber(id) || excluded.has(id)) continue;
     const current = currentGroups.get(id) ?? [];
@@ -205,28 +220,36 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
     const [rule] = rules;
     const tags = new Set(matches.map(row => barcodeSeason(row.barcode)));
     const [season] = tags;
-    if (!existing && !matches.some(row => seasons.includes(barcodeSeason(row.barcode)) ||
-        (row.barcode?.startsWith("POP") && seasons.includes(row.barcode.slice(3, 6))))) continue;
+    const seasonOf = row => row.barcode?.startsWith("POP") ? row.barcode.slice(3, 6) : barcodeSeason(row.barcode);
+    if (!existing && !matches.some(row => entrySeasons.includes(seasonOf(row)))) {
+      // Past seasons stay silent (thousands of old rows); a linked product from a later season is recorded.
+      const later = matches.map(seasonOf).filter(tag => /^\d{3}$/.test(tag ?? "") && tag > entrySeasons.at(-1));
+      if (!later.length) continue;
+      holds.push({ productNo: id, brandCode: product?.brandCode ?? null, name: product?.name ?? null, barcodes: [...new Set(matches.map(row => row.barcode).filter(Boolean))].sort(),
+        season: [...new Set(later)].length === 1 ? later[0] : null, registered: null, expires: null, current: false, reason: "ECOUNT_MATCH_OR_SEASON", cause: "SEASON_NOT_ACTIVE" });
+      continue;
+    }
     const carnet = product?.brandCode === "B00000KU" &&
       Array.isArray(rule?.approvedProductNumbers) && rule.approvedProductNumbers.includes(id);
     const date = registrationWindow(product?.createdDate, runDate);
     const detail = { productNo: id, brandCode: product?.brandCode ?? null, name: product?.name ?? options[0]?.name ?? null,
       barcodes: [...new Set(matches.map(row => row.barcode).filter(Boolean))].sort(),
       season: tags.size === 1 ? season ?? null : null, registered: date?.registered ?? null, expires: date?.expires ?? null };
-    let reason;
+    let reason, cause;
     if (!product?.identityKey || !product.brandCode || cafeByNumber.get(id).length !== 1 ||
         cafeByIdentity.get(product.identityKey).length !== 1) reason = "CAFE24_MATCH_OR_RELISTING";
     else if (!date || product.registrationConflict === true) reason = "CAFE24_REGISTRATION_UNKNOWN";
     else if (tags.size !== 1 || !season || matches.some(row => row.exact !== true ||
-        codes.get(row.code).length !== 1 || barcodeSeason(row.code) !== season)) reason = "ECOUNT_MATCH_OR_SEASON";
-    else if (options.some(row => row.productNo !== id)) reason = "META_MATCH_OR_STOCK";
+        codes.get(row.code).length !== 1 || barcodeSeason(row.code) !== season)) [reason, cause] = ["ECOUNT_MATCH_OR_SEASON", "ECOUNT_MATCH_FAILED"];
+    else if (options.some(row => row.productNo !== id)) [reason, cause] = ["META_MATCH_OR_STOCK", "META_MATCH_FAILED"];
     else if (existing && date.expires <= runDate) {
       removals.push({ ...detail, reason: "SIX_MONTHS_ELAPSED", optionIds: current.map(row => row.id) });
       for (const row of current) expected.delete(row.id);
       continue;
     } else if (existing && (current.length || added.has(id))) continue;
     else if (date.expires <= runDate) reason = "SIX_MONTHS_ELAPSED";
-    else if (!seasons.includes(season) || matches.some(row => row.consignment !== false)) reason = "ECOUNT_MATCH_OR_SEASON";
+    else if (!entrySeasons.includes(season)) [reason, cause] = ["ECOUNT_MATCH_OR_SEASON", "SEASON_NOT_ACTIVE"];
+    else if (matches.some(row => row.consignment !== false)) [reason, cause] = ["ECOUNT_MATCH_OR_SEASON", "SOURCING_UNVERIFIED"];
     else if (rules.length !== 1 || rule.conflict !== false ||
         (!carnet && (rule.master !== "WHOLESALE" || ![null, "WHOLESALE"].includes(rule.commercial)))) reason = "BRAND_POLICY";
     else if (!carnet && rule.reviewed !== true) reason = "BRAND_UNREVIEWED";
@@ -234,7 +257,7 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
     else if (garageNumbers.has(id) || matches.some(row => discountedCodes.has(row.code))) reason = "GARAGE";
     else {
       const stock = options.filter(row => row.availability === inStock);
-      if (!stock.length) reason = "META_MATCH_OR_STOCK";
+      if (!stock.length) [reason, cause] = ["META_MATCH_OR_STOCK", options.length ? "META_OUT_OF_STOCK" : "META_CATALOG_MISSING"];
       else if (stock.some(row => row.eligible !== true)) reason = "META_AD_ELIGIBILITY";
       else {
         candidates.push(id);
@@ -243,7 +266,7 @@ export function planNewCollection(sources, { now = new Date(), mode = "daily", a
         continue;
       }
     }
-    holds.push({ ...detail, current: !!current.length, reason });
+    holds.push({ ...detail, current: !!current.length, reason, cause: cause ?? holdCause[reason] });
   }
   candidates.sort();
   const excludedProducts = removals.map(row => row.productNo).sort();
@@ -338,7 +361,7 @@ export async function runNewCollection({
       }
       await rmdir(lock);
       return { status: "VERIFIED", backup, comparison, metaAt: fresh.metaAt, additions: fresh.additions,
-        excludedProducts: fresh.excludedProducts, excludedOptions: fresh.excludedOptions };
+        excludedProducts: fresh.excludedProducts, excludedOptions: fresh.excludedOptions, holds: fresh.holds };
     } catch (error) {
       return { status: "VERIFY_FAILED", backup, lock, error: error.message };
     }
