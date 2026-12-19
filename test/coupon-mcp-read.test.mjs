@@ -102,7 +102,8 @@ test("issued_count as Cafe24 sends it (digit string) is counted; malformed stays
 test("a page after offset 0 is PARTIAL, and no issues gives a null usage rate, not 0", async () => {
   const later = await runReadTool("get_coupon_usage", { couponNo: "123", offset: 100 }, fake);
   assert.equal(later.meta.completeness, "PARTIAL");
-  const none = { async getCouponJson() { return { ok: true, issues: [] }; } };
+  const none = { async getCouponJson(path) { return path.endsWith("/issues") ? { ok: true, issues: [] } :
+    { ok: true, coupons: [{ coupon_no: "123", issued_count: "0" }] }; } };
   const perf = await runReadTool("get_coupon_performance", { couponNo: "123" }, none);
   assert.deepEqual([perf.data.issued, perf.data.used, perf.data.usageRate], [0, 0, null]);
 });

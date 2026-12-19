@@ -48,12 +48,17 @@ export const pick = (row, fields) => Object.fromEntries(fields.filter(field => r
 export const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
 
 const routes = [
+  { pattern: /^coupons\/count$/, query: { shop_no: paging.shop_no }, path: () => "/coupons/count", key: "count",
+    project: body => /^\d{1,15}$/.test(String(body.count ?? "")) ? Number(body.count) : null },
   // start_date/end_date (created-date search, docs 2026-06-01) let STEP 07 find a coupon whose create response was lost.
   { pattern: /^coupons$/, query: { ...paging, coupon_no: value => value.split(",").every(part => digits.test(part)),
     start_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value), end_date: value => /^\d{4}-\d{2}-\d{2}$/.test(value) },
     path: () => "/coupons", key: "coupons", project: body => pickAll(body.coupons, couponFields) },
   // member_id is a documented issue-ledger filter (docs 2026-06-01); STEP 07 uses it for the duplicate check.
-  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value) },
+  { pattern: /^coupons\/(\d{1,30})\/issues$/, query: { ...paging, member_id: value => /^[A-Za-z0-9][A-Za-z0-9_.@-]{1,59}$/.test(value),
+    since_issue_no: value => /^\d{1,40}$/.test(value) },
+    check: params => Object.hasOwn(params, "since_issue_no") && Object.hasOwn(params, "offset") ?
+      "since_issue_no and offset cannot be combined" : null,
     path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
     path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },
@@ -115,5 +120,5 @@ export async function handleCouponReadRequest(req, res, url, { credential, other
   const rows = Array.isArray(raw) ? raw : [raw];
   const names = list => [...new Set(list.flatMap(row => row && typeof row === "object" ? Object.keys(row) : []))].sort();
   const cafe24Fields = { [route.key]: names(rows), ...(route.key === "order" ? { items: names(raw.items || []) } : {}) };
-  return send(res, 200, { ok: true, source: "cafe24", [route.key]: data, count: Array.isArray(data) ? data.length : 1, cafe24Fields });
+  return send(res, 200, { ok: true, source: "cafe24", [route.key]: data, count: route.key === "count" ? data : Array.isArray(data) ? data.length : 1, cafe24Fields });
 }

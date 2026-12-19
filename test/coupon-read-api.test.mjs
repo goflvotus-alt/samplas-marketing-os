@@ -164,3 +164,21 @@ test("coupon route passes the raw issuance-status fields and keeps the response 
   const bare = await call("/api/coupon-director/coupons", { cafe24Get: async () => ({ coupons: [{ coupon_no: couponNo }] }) });
   assert.deepEqual(bare.body.coupons[0], { coupon_no: couponNo });
 });
+
+test("ledger routes forward official since_issue_no as a string and enforce its offset exclusion", async () => {
+  const prefix = `/api/coupon-director/coupons/${couponNo}/issues`;
+  const cursor = "6086947427401826960";
+  const ok = await call(`${prefix}?shop_no=1&limit=100&since_issue_no=${cursor}`);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.calls[0][1].since_issue_no, cursor);
+  assert.equal((await call(`${prefix}?since_issue_no=${cursor}&offset=0`)).status, 400);
+  assert.equal((await call(`${prefix}?since_issue_no=C1`)).status, 400);
+  const count = await call("/api/coupon-director/coupons/count?shop_no=1", {
+    cafe24Get: async (path, params) => {
+      assert.deepEqual([path, params], ["/coupons/count", { shop_no: "1" }]);
+      return { count: "121" };
+    }
+  });
+  assert.equal(count.status, 200);
+  assert.equal(count.body.count, 121);
+});
