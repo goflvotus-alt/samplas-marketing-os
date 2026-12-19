@@ -198,12 +198,18 @@ test("scheduled NO_CHANGES persists; a later calendar day can run again", async 
   let at = due;
   let runs = 0;
   const scheduler = createNewCollectionServerScheduler({ workDir: f.workDir, mode: "apply", readMemory: null, now: () => new Date(at),
-    run: async () => { runs++; return { status: "NO_CHANGES", additions: [], excludedProducts: [], excludedOptions: [] }; } });
+    run: async () => { runs++; return { status: "NO_CHANGES", additions: [], excludedProducts: [], excludedOptions: [],
+      holds: [{ current: false, cause: "SEASON_NOT_ACTIVE" }, { current: false, cause: "BRAND_UNREVIEWED" }, { current: true, cause: "BRAND_UNREVIEWED" }] }; } });
   await f.saveMaster(master);
   await scheduler.tick();
   await scheduler.tick();
   assert.equal(runs, 1);
-  assert.equal((await scheduler.status()).status, "NO_CHANGES");
+  const saved = await scheduler.status();
+  assert.equal(saved.status, "NO_CHANGES");
+  // Held new products stay visible on NO_CHANGES, counted once per cause; current members are not counted.
+  assert.equal(saved.heldNew.SEASON_NOT_ACTIVE, 1);
+  assert.equal(saved.heldNew.BRAND_UNREVIEWED, 1);
+  assert.equal(saved.heldNew.META_OUT_OF_STOCK, 0);
   at = "2026-12-17T02:35:00.000Z";
   await f.saveMaster({ ...master, fetchedAt: "2026-12-17T02:29:00.000Z" });
   await scheduler.tick();

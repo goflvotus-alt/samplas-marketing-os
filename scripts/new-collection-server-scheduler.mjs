@@ -69,6 +69,12 @@ export async function verifyNewCollectionServerInputs(config, workDir, rootDir) 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const timestamp = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const length = value => Array.isArray(value) ? value.length : null;
+// Products not in the set and held today, per cause: visible even on NO_CHANGES. Fixed keys only.
+const holdCauses = ["BRAND_UNREVIEWED", "SEASON_NOT_ACTIVE", "ECOUNT_MATCH_FAILED", "SOURCING_UNVERIFIED", "META_CATALOG_MISSING",
+  "META_OUT_OF_STOCK", "META_MATCH_FAILED", "META_AD_ELIGIBILITY", "CAFE24_MATCH_FAILED", "CAFE24_NOT_SELLABLE", "GARAGE", "SIX_MONTHS_ELAPSED"];
+const heldNew = holds => Array.isArray(holds)
+  ? Object.fromEntries(holdCauses.map(cause => [cause, holds.filter(row => row?.current === false && row.cause === cause).length]))
+  : null;
 
 export function newCollectionServerMode(env, workDir) {
   if (env.RENDER !== "true" || !workDir.startsWith("/var/data/") || !env.CAFE24_PROXY_BASIC_AUTH) return "off";
@@ -123,6 +129,7 @@ export function createNewCollectionServerScheduler({ workDir, mode, port, now = 
       addedProducts: count(record?.addedProducts), addedOptions: count(record?.addedOptions),
       excludedProducts: count(record?.excludedProducts), excludedOptions: count(record?.excludedOptions),
       removed: count(record?.removed), missing: count(record?.missing), unexpected: count(record?.unexpected),
+      heldNew: record?.heldNew ? Object.fromEntries(holdCauses.map(cause => [cause, count(record.heldNew[cause])])) : null,
       freeBytes: count(record?.freeBytes), minimumFreeBytes, retryCount: count(record?.retryCount), nextRetryAt: timestamp(record?.nextRetryAt),
       verified: record?.verified === true, failedLock: await locked(failedLock),
       schedulerLock: await locked(schedulerLock), dailyLock: await locked(dailyLock)
@@ -207,7 +214,7 @@ export function createNewCollectionServerScheduler({ workDir, mode, port, now = 
         } : {}),
         sourceAt: timestamp(result.serverEcountAt) ?? sourceAt, verified,
         sourceComplete: sourceDetails.ecount.complete, sources: sourceDetails, addedProducts: length(result.additions), addedOptions: result.additions?.reduce((total, item) => total + (length(item.optionIds) ?? 0), 0),
-        excludedProducts: length(result.excludedProducts), excludedOptions: length(result.excludedOptions),
+        excludedProducts: length(result.excludedProducts), excludedOptions: length(result.excludedOptions), heldNew: heldNew(result.holds),
         removed: count(result.removed) ?? length(result.comparison?.removed),
         missing: length(result.missing ?? result.comparison?.missing), unexpected: length(result.unexpected ?? result.comparison?.unexpected) });
     } finally {

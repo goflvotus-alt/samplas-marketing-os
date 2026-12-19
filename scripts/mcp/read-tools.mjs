@@ -183,7 +183,7 @@ export const READ_TOOLS = [
       const body = await up.getJson(NEW_COLLECTION_STATUS_PATH);
       const fields = ["today", "runDate", "lastRunDate", "previousRunUnresolved", "mode", "status", "runMode",
         "runningOverdue", "errorCode", "recovery", "updatedAt", "sourceAt", "sourceComplete", "sourceProducts", "addedProducts", "addedOptions", "excludedProducts",
-        "excludedOptions", "removed", "missing", "unexpected", "verified", "failedLock", "schedulerLock", "dailyLock",
+        "excludedOptions", "removed", "missing", "unexpected", "heldNew", "verified", "failedLock", "schedulerLock", "dailyLock",
         "freeBytes", "minimumFreeBytes", "retryCount", "nextRetryAt"];
       const data = Object.fromEntries(fields.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]]));
       data.sources = Object.fromEntries(["ecount", "cafe24", "garage", "discount", "policy", "meta"]

@@ -624,3 +624,29 @@ test("server pin refuses same-count different excluded options; runner plan and 
   const agreed = serverGate(data, drifted, { targetPin: drifted.targetSha256 });
   assert.equal((await applyNewCollectionFilter(agreed.body(), agreed.deps)).status, "VERIFIED");
 });
+
+test("STEP 11-B: Brand Master WHOLESALE approval reviews a brand (GINZI held); next season may enter, later is held visibly", async () => {
+  const { autoReviewedBrand } = await import("../scripts/prepare-new-collection-sources.mjs");
+  const brand = { brand_code: "B0000BGC", active: true, nameSource: "confirmed", sourcing_type: "WHOLESALE" };
+  assert.equal(autoReviewedBrand(brand), true);
+  for (const change of [{ brand_code: "B0000BFV" }, { active: false }, { nameSource: "suggested" }, { sourcing_type: "HYBRID" },
+    { sourcing_type: "CONSIGNMENT" }, { sourcing_type: null }, { sourcing_type: "UNKNOWN" }]) {
+    assert.equal(autoReviewedBrand({ ...brand, ...change }), false, JSON.stringify(change));
+  }
+  const now = new Date("2026-12-19T05:00:00Z");
+  const withSeason = season => {
+    const data = fixture();
+    for (const key of ["ecount", "cafe24", "policy", "garage", "discount", "meta"]) data[key].at = new Date(now - 60000).toISOString();
+    data.cafe24.rows[0].createdDate = "2026-12-15T10:00:00+09:00";
+    Object.assign(data.ecount.rows[0], { code: `RAN${season}AC001`, barcode: `RAN${season}AC001` });
+    return data;
+  };
+  assert.deepEqual(planNewCollection(withSeason("263"), { now }).candidates, ["2"]);
+  assert.deepEqual(planNewCollection(withSeason("271"), { now }).candidates, ["2"]);
+  const later = planNewCollection(withSeason("273"), { now });
+  assert.deepEqual(later.candidates, []);
+  const held = later.holds.find(row => row.productNo === "2");
+  assert.deepEqual([held.reason, held.cause, held.season, held.current], ["ECOUNT_MATCH_OR_SEASON", "SEASON_NOT_ACTIVE", "273", false]);
+  // Past seasons stay unrecorded.
+  assert.deepEqual(planNewCollection(withSeason("253"), { now }).holds.filter(row => row.productNo === "2"), []);
+});
