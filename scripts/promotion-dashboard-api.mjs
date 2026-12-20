@@ -7,6 +7,9 @@
 //   GET /api/promotion-analytics/campaigns/:id                   campaign, coupon terms, audience, initial BASELINE (store only)
 //   GET /api/promotion-analytics/campaigns/:id/observation       current coupon (STEP 3) and CRM (STEP 4) figures (live Cafe24 GET)
 //   GET /api/promotion-analytics/campaigns/:id/history           stored BASELINE and performance snapshots (store only)
+//   GET /api/promotion-analytics/campaigns/welcome-signup/daily[?day=YYYY-MM-DD]
+//                                                                one KST day of the WELCOME daily collection: scheduler run
+//                                                                state, that day's DAILY snapshot and stored issue counts
 //
 // Access is decided by the caller-supplied authorized(req) (server.mjs: real loopback, operator session or the
 // configured internal Basic credential). It is checked on every request, so API_READ_AUTH=off never opens it.
@@ -16,6 +19,10 @@ import { CALC_VERSION as BASELINE_CALC_VERSION } from "./promotion-analytics-ops
 import { PERFORMANCE_FIELDS, collectCouponPerformance, performancePayload } from "./promotion-performance.mjs";
 import { CRM_FIELDS, DEFAULT_FOLLOW_UP_DAYS, collectCrmConversion, crmPayload, initialBaselineStatus } from "./promotion-crm-performance.mjs";
 import { ToolError, createUpstream } from "./mcp/upstream.mjs";
+import { CALC_VERSION as WELCOME_CALC_VERSION, WELCOME, WINDOWS as WELCOME_WINDOWS, MILESTONES as WELCOME_MILESTONES, kstDay } from "./welcome-performance.mjs";
+import { RUN_AFTER_KST, parseWelcomeConfig } from "./welcome-daily-scheduler.mjs";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export const PROMOTION_DASHBOARD_PREFIX = "/api/promotion-analytics/";
 // Small campaigns only (STEP 6 owns large collection). Calls count real upstream GETs; reads served from the shared
@@ -35,6 +42,8 @@ const AUDIENCE_FIELDS = ["audienceStatus", "issuedCouponCount", "uniqueCustomerC
 const TERMS_FIELDS = ["couponNo", "name", "benefit", "amountBasis", "minPurchase", "sites", "scope", "products", "categories", "memberGrade", "period",
   "perMember", "perOrder", "download"];
 const SNAPSHOT_PAYLOAD_FIELDS = [...new Set([...BASELINE_FIELDS, ...PERFORMANCE_FIELDS, ...CRM_FIELDS])];
+// welcome-performance aggregate() keys: cohort and transaction figures are counts and sums only (no member ID).
+const WELCOME_PAYLOAD_FIELDS = ["from", "to", "cohort", "transaction", "allSignupsReference", "financialStatus", "netSales", "causalLift"];
 const READ_ORDER = ["COMPLETE", "PARTIAL", "UNAVAILABLE"];
 const CALC_ORDER = ["COMPLETE", "UNVERIFIED", "PARTIAL", "INCONSISTENT", "UNAVAILABLE"];
 const worst = (order, values) => values.reduce((a, b) => (order.indexOf(b) > order.indexOf(a) ? b : a), order[0]);
@@ -132,7 +141,7 @@ function history(db, id, now) {
   const keys = db.prepare("SELECT DISTINCT point, calc_version FROM snapshots WHERE campaign_id = ? ORDER BY point, calc_version").all(id);
   const snapshots = keys.flatMap(k => snapshotHistory(db, id, k.point, k.calc_version).map(s => ({ point: k.point, calcVersion: k.calc_version, revision: s.revision,
     asOf: s.asOf, collectedAt: s.collectedAt, source: s.source, readCompleteness: s.readCompleteness, completeness: s.completeness, unverified: s.unverified,
-    payload: pick(s.payload, SNAPSHOT_PAYLOAD_FIELDS) })));
+    payload: pick(s.payload, k.calc_version === WELCOME_CALC_VERSION ? WELCOME_PAYLOAD_FIELDS : SNAPSHOT_PAYLOAD_FIELDS) })));
   const storedPoints = new Set(snapshots.map(s => s.point));
   const points = reportingPoints(c.campaignStartAt, c.reportingWindows).map(x => ({ ...x, reached: Date.parse(x.asOf) <= now, stored: storedPoints.has(x.point) }));
   return { data: { campaignId: id, snapshots, reportingPoints: points }, meta: meta({ collectedAt: at }) };
@@ -301,6 +310,108 @@ async function observe({ storePath, upstream, now, limits, id }) {
     collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement: live.ledgerAgreement, baselineStatus: baselineView.status } };
 }
 
+// ---- WELCOME daily status (STEP 07-H-2) -------------------------------------------------------------------------------
+// Read-only. Two separate records for one KST day, never mixed with another day:
+//  - scheduler: the day's state file of the WELCOME daily scheduler, and its config (welcome-scheduler.json).
+//  - snapshot: that day's DAILY:<day> snapshot. A revision whose asOf is the scheduler's collection asOf is SCHEDULED,
+//    any other is MANUAL. reportable is true only for a SUCCEEDED scheduled run with a COMPLETE scheduled snapshot.
+// The latest collection of any day is shown apart (latestCollection) and is never the day's result.
+const DAY_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
+const RUN_STATES = ["RUNNING", "SUCCEEDED", "PARTIAL", "UNVERIFIED", "FAILED", "NEEDS_REVIEW"];
+const CODE = /^[A-Z0-9_]{1,64}$/;
+const safeCode = v => (typeof v === "string" && CODE.test(v) ? v : null);
+const isIsoTime = v => typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : null;
+const readText = path => { try { return { text: readFileSync(path, "utf8") }; } catch (e) { return e?.code === "ENOENT" ? { missing: true } : { unreadable: true }; } };
+
+function welcomeScheduler(dir, day, now) {
+  const cfg = readText(join(dir, "welcome-scheduler.json"));
+  const parsed = cfg.text === undefined ? null : parseWelcomeConfig(cfg.text);
+  const config = cfg.missing ? "ABSENT" : cfg.unreadable || parsed.error ? "INVALID" : parsed.enabled ? "ENABLED" : "DISABLED";
+  const raw = readText(join(dir, "scheduler", "runs", WELCOME.campaignId, "daily", `${day}.json`));
+  let state = null, problem = null;
+  if (raw.unreadable) problem = "STATE_UNREADABLE";
+  else if (raw.text !== undefined) {
+    try { const s = JSON.parse(raw.text); if (s && s.day === day && RUN_STATES.includes(s.state)) state = s; else problem = "STATE_INVALID"; }
+    catch { problem = "STATE_INVALID"; }
+  }
+  const scheduledAt = Date.parse(`${day}T${RUN_AFTER_KST}:00+09:00`);
+  // DISABLED: no config or enabled false; CONFIG_INVALID and STATE_INVALID/UNREADABLE are never shown as NOT_RUN.
+  const status = state ? state.state : problem ?? (config === "ENABLED" ? "NOT_RUN" : config === "INVALID" ? "CONFIG_INVALID" : "DISABLED");
+  return { status, config, scheduledAt: iso(scheduledAt), scheduledTimePassed: now >= scheduledAt,
+    code: safeCode(state?.code) ?? problem, startedAt: isIsoTime(state?.startedAt), endedAt: isIsoTime(state?.endedAt),
+    collectionAsOf: isIsoTime(state?.result?.asOf), ledgerMode: safeCode(state?.result?.ledgerMode),
+    reasons: Array.isArray(state?.result?.reasons) ? state.result.reasons.map(safeCode).filter(Boolean).slice(0, 20) : [] };
+}
+
+// Stored WELCOME issues issued up to the end of the day (KST), from the current store: counts only.
+function welcomeIssues(db, day) {
+  const none = { status: "NOT_COLLECTED", source: "welcome_members (current store)", totalIssues: null, testIssues: null, customerIssues: null,
+    newIssues: null, newTestIssues: null, newCustomerIssues: null, missingFromLedgerIssues: null, issuedAtUnknownIssues: null };
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'welcome_members'").get()) return none;
+  const start = Date.parse(`${day}T00:00:00+09:00`), end = start + DAY;
+  const n = { ...none, status: "COLLECTED", totalIssues: 0, testIssues: 0, customerIssues: 0, newIssues: 0, newTestIssues: 0, newCustomerIssues: 0,
+    missingFromLedgerIssues: 0, issuedAtUnknownIssues: 0 };
+  for (const r of db.prepare("SELECT classification, issues FROM welcome_members").all()) {
+    const test = r.classification === "TEST";
+    for (const i of JSON.parse(r.issues)) {
+      const t = Date.parse(i.issuedAt);
+      if (!Number.isFinite(t)) { n.issuedAtUnknownIssues++; continue; }
+      if (t >= end) continue;
+      n.totalIssues++; test ? n.testIssues++ : n.customerIssues++;
+      if (i.missing) n.missingFromLedgerIssues++;
+      if (t >= start) { n.newIssues++; test ? n.newTestIssues++ : n.newCustomerIssues++; }
+    }
+  }
+  return n;
+}
+
+// D+n conversion with its counts. DECIDED: a rate (0 is a real 0). NO_MATURED_MEMBERS: nobody has reached D+n.
+// UNDECIDED: some matured member is undecided, so no rate. NOT_COLLECTED: no snapshot, or not a window of the engine.
+function welcomeConversion(cohort) {
+  const days = [...new Set([...WELCOME_WINDOWS, WELCOME_MILESTONES.at(-1)])];
+  return Object.fromEntries(days.map(d => {
+    const c = cohort?.conversionWithinDays?.[d];
+    if (!c) return [`D+${d}`, { maturedMembers: null, convertedMembers: null, undecidedMembers: null, conversionRate: null, status: "NOT_COLLECTED" }];
+    const status = c.conversionRate !== null ? "DECIDED" : c.maturedMembers === 0 ? "NO_MATURED_MEMBERS" : "UNDECIDED";
+    return [`D+${d}`, { maturedMembers: c.maturedMembers, convertedMembers: c.convertedMembers, undecidedMembers: c.undecidedMembers, conversionRate: c.conversionRate, status }];
+  }));
+}
+
+function welcomeDaily(db, dir, day, today, now) {
+  const at = iso(now);
+  const scheduler = welcomeScheduler(dir, day, now);
+  const revisions = snapshotHistory(db, WELCOME.campaignId, `DAILY:${day}`, WELCOME_CALC_VERSION)
+    .map(s => ({ ...s, origin: scheduler.collectionAsOf && s.asOf === scheduler.collectionAsOf ? "SCHEDULED" : "MANUAL" }));
+  const chosen = revisions.find(s => s.origin === "SCHEDULED") ?? revisions.at(-1) ?? null;
+  const latest = db.prepare("SELECT point FROM snapshots WHERE campaign_id = ? AND calc_version = ? AND point LIKE 'DAILY:%' ORDER BY point DESC LIMIT 1")
+    .get(WELCOME.campaignId, WELCOME_CALC_VERSION);
+  const latestRev = latest ? snapshotHistory(db, WELCOME.campaignId, latest.point, WELCOME_CALC_VERSION).at(-1) : null;
+  const p = chosen?.payload ?? null;
+  const c = p?.cohort ?? null;
+  const reportable = scheduler.status === "SUCCEEDED" && chosen?.origin === "SCHEDULED" && chosen.completeness === "COMPLETE";
+  const data = {
+    reportDay: day, isToday: day === today, reportable,
+    scheduler,
+    snapshot: chosen ? { point: `DAILY:${day}`, revision: chosen.revision, origin: chosen.origin, asOf: chosen.asOf, collectedAt: chosen.collectedAt,
+      readCompleteness: chosen.readCompleteness, completeness: chosen.completeness, unverified: chosen.unverified,
+      revisions: revisions.map(s => ({ revision: s.revision, origin: s.origin, asOf: s.asOf, completeness: s.completeness })) } : null,
+    latestCollection: latestRev ? { day: latest.point.slice(6), revision: latestRev.revision, asOf: latestRev.asOf, completeness: latestRev.completeness } : null,
+    issues: welcomeIssues(db, day),
+    performance: {
+      status: p ? "COLLECTED" : "NOT_COLLECTED", testMembersExcluded: true, cohortFrom: p?.from ?? null, cohortTo: p?.to ?? null,
+      customerCohortMembers: c?.welcomeIssuedMembers ?? null, signupUnverifiedMembers: c?.signupUnverifiedMembers ?? null,
+      firstPurchaseMembers: c?.firstPurchaseMembers ?? null, couponUsers: c?.couponUsers ?? null, couponUsageUndecided: c?.couponUsageUndecided ?? null,
+      firstPurchaseAmountConfirmedSubtotal: c?.firstPurchaseAmountConfirmedSubtotal ?? null,
+      discountConfirmedSubtotal: c?.discountConfirmedSubtotal ?? null, discountUnconfirmedUses: c?.discountUnconfirmedUses ?? null,
+      financialStatus: p?.financialStatus ?? "UNVERIFIED", netSales: null,
+      allSignups: p?.allSignupsReference ?? { value: null, status: "NOT_COLLECTED" },
+      conversion: welcomeConversion(c)
+    }
+  };
+  return { data, meta: meta({ asOf: chosen?.asOf ?? null, collectedAt: at, readCompleteness: chosen ? chosen.readCompleteness : "UNAVAILABLE",
+    completeness: chosen ? chosen.completeness : "UNAVAILABLE", unverified: chosen ? chosen.unverified : ["NO_SNAPSHOT_FOR_DAY"] }) };
+}
+
 // One live Cafe24 collection at a time per gate. A dashboard observation of the same campaign joins the running
 // dashboard observation (key and joinable equal); anything else is refused while one runs: never queued and never
 // merged, so two different asOf are never one run. The STEP 6-A snapshot collector uses the same gate (not joinable).
@@ -323,9 +434,18 @@ export function createPromotionDashboardApi({ authorized, storePath, upstream, n
     try {
       if (typeof authorized !== "function" || authorized(req) !== true) return failure(res, 401, "UNAUTHORIZED");
       if (req.method !== "GET") { res.setHeader("Allow", "GET"); return failure(res, 405, "METHOD_NOT_ALLOWED"); }
-      if ([...url.searchParams.keys()].length) return failure(res, 400, "QUERY_NOT_ACCEPTED");
       const parts = url.pathname.slice(PROMOTION_DASHBOARD_PREFIX.length).split("/");
-      if (parts[0] !== "campaigns" || parts.length > 3 || (parts.length === 3 && !["observation", "history"].includes(parts[2]))) return failure(res, 404, "NOT_FOUND");
+      const welcomeDailyRoute = parts.length === 3 && parts[0] === "campaigns" && parts[1] === WELCOME.campaignId && parts[2] === "daily";
+      const queryKeys = [...url.searchParams.keys()];
+      if (queryKeys.length && !(welcomeDailyRoute && queryKeys.length === 1 && queryKeys[0] === "day")) return failure(res, 400, "QUERY_NOT_ACCEPTED");
+      if (parts[0] !== "campaigns" || parts.length > 3 || (parts.length === 3 && !["observation", "history"].includes(parts[2]) && !welcomeDailyRoute)) return failure(res, 404, "NOT_FOUND");
+      if (welcomeDailyRoute) {
+        const today = kstDay(now());
+        const day = url.searchParams.get("day") ?? today;
+        const dayStart = Date.parse(`${day}T00:00:00+09:00`);
+        if (!DAY_FORMAT.test(day) || !Number.isFinite(dayStart) || kstDay(dayStart) !== day || day > today) return failure(res, 400, "INVALID_DAY");
+        return send(res, 200, { ok: true, ...withStore(storePath, db => welcomeDaily(db, dirname(storePath), day, today, now())) });
+      }
       if (parts.length === 1) {
         const at = iso(now());
         return send(res, 200, { ok: true, data: { campaigns: withStore(storePath, db => listCampaigns(db, at)) }, meta: meta({ asOf: at, collectedAt: at }) });

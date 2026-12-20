@@ -1,7 +1,7 @@
 // Phase 1 read tools for the ChatGPT MCP plugin. Every number comes from an existing Marketing OS
 // GET route; tools only validate input, trim, select by equality on returned fields and wrap the
 // result (spec §6, plan §4). No sales, coverage, status, sellable, NAVER or discount logic lives here.
-import { NEW_COLLECTION_STATUS_PATH, CAFE24_ANALYTICS_ORDER_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
+import { NEW_COLLECTION_STATUS_PATH, CAFE24_ANALYTICS_ORDER_PATH, WELCOME_DAILY_PATH, ToolError, capPayload, envelope } from "./upstream.mjs";
 import { COUPON_TOOLS } from "./coupon-tools.mjs";
 import { MEMBER_TOOLS } from "./member-tools.mjs";
 import { COUPON_WRITE_TOOLS } from "./coupon-write-tools.mjs";
@@ -173,6 +173,22 @@ const CRM_TOOLS = [
 ];
 
 export const READ_TOOLS = [
+  {
+    name: "get_welcome_daily_status",
+    title: "WELCOME daily collection and performance",
+    requiredScopes: ["samplas.read"],
+    description: "One KST day (default today) of the WELCOME signup coupon daily collection: scheduler run status (DISABLED, NOT_RUN, RUNNING, SUCCEEDED, PARTIAL, UNVERIFIED, FAILED, NEEDS_REVIEW, CONFIG_INVALID, STATE_INVALID), that day's snapshot (SCHEDULED or MANUAL), stored issue counts and cohort figures without test members. Report the day as done only when reportable is true; never present latestCollection or another day as this day's result. null means not collected or undecided, never 0; amounts stay UNVERIFIED; all signups is NOT_COLLECTED.",
+    input: object({ day: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "KST day YYYY-MM-DD; default today (KST); never a future day" } }),
+    async run({ day }, up) {
+      const body = await up.getJson(WELCOME_DAILY_PATH, { day });
+      const data = body.data ?? {};
+      return envelope("get_welcome_daily_status", data, {
+        source: WELCOME_DAILY_PATH, dataAsOf: body.meta?.asOf ?? null,
+        completeness: data.reportable ? "COMPLETE" : data.snapshot ? "PARTIAL" : "UNAVAILABLE",
+        notes: ["read-only: this tool never starts a collection or changes the scheduler"]
+      });
+    }
+  },
   {
     name: "get_new_collection_sync_status",
     title: "NEW COLLECTION sync status",

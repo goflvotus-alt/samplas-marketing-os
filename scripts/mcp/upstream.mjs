@@ -4,6 +4,7 @@
 
 export const NEW_COLLECTION_STATUS_PATH = "/api/meta/new-collection/status";
 export const CAFE24_ANALYTICS_ORDER_PATH = "/api/diagnostics/cafe24-analytics-orderdetails";
+export const WELCOME_DAILY_PATH = "/api/promotion-analytics/campaigns/welcome-signup/daily";
 
 export const ALLOWED_UPSTREAM_PATHS = new Set([
   "/api/sales/total",
@@ -18,6 +19,7 @@ export const ALLOWED_UPSTREAM_PATHS = new Set([
   "/api/advertising/overview",
   CAFE24_ANALYTICS_ORDER_PATH,
   NEW_COLLECTION_STATUS_PATH,
+  WELCOME_DAILY_PATH,
   "/api/crm/monthly",
   "/api/crm/cohort",
   "/api/crm/acquisition",
