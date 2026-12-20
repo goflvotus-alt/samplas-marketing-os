@@ -314,3 +314,34 @@ test("MCP get_welcome_daily_status through the real route and client", async () 
     for (const s of servers) { s.closeAllConnections(); await new Promise(r => s.close(r)); }
   }
 });
+
+test("07-J-6 added fields: new snapshot exposes A/B/C, an old snapshot keeps old fields and gives null for the new ones", async () => {
+  const w = world();
+  w.clock.t = KST("2026-12-20T10:00:00");
+  await w.manual();
+  const asOf = "2026-12-20T03:47:00.000Z";
+  const rec = (x = {}) => ({ classification: "CUSTOMER", signupAt: "2026-12-19T21:15:00+09:00", issuedAt: "2026-12-19T21:15:00+09:00", measurable: true, asOf, conversions: {}, purchaser: false, couponUsed: false, couponUseCount: 0, purchases: [], ...x });
+  const payload = aggregate([rec(), rec({ purchaser: true, firstPurchaseAt: "2026-12-20T01:28:00+09:00", firstPurchaseAmount: 174000,
+    purchases: [{ at: "2026-12-20T01:28:00+09:00", amount: 174000, coupon: false }] }), rec()], { from: "2026-12-19", to: "2026-12-20" });
+  const { firstPurchaseRateToDate, couponOrderPaid, ...oldCohort } = payload.cohort;
+  const db = openAnalyticsStore(w.storePath);
+  const save = (point, pl) => saveSnapshot(db, { campaignId: WELCOME.campaignId, point, calcVersion: CALC_VERSION, asOf, source: "test",
+    readCompleteness: "COMPLETE", completeness: "COMPLETE", unverified: [], payload: pl, now: Date.parse(asOf) });
+  save("DAILY:2026-12-20", payload);
+  save("DAILY:2026-12-19", { ...payload, cohort: oldCohort });
+  db.close();
+  w.clock.t = KST("2026-12-20T12:00:00");
+  const p = (await w.daily("2026-12-20")).body.data.performance;
+  assert.equal(p.firstPurchaseMembers, 1, "old fields unchanged");
+  assert.deepEqual(p.firstPurchaseRateToDate, { firstPurchaseMembers: 1, members: 3, undecidedMembers: 0, rate: 1 / 3, status: "COMPLETE" });
+  assert.deepEqual([p.couponUsageRate, p.couponUsageDenominator, p.couponUsageUndecided, p.transactionCouponOrders], [0, 3, 0, 0], "real zeros");
+  assert.deepEqual([p.couponOrderPaid.orders, p.couponOrderPaid.paidAmountConfirmedSubtotal, p.couponOrderPaid.status], [0, 0, "COMPLETE"]);
+  assert.deepEqual(p.financial, { discountConfirmedSubtotal: 0, discountUnconfirmedUses: 0, discountBurdenAfterClaims: null, couponOrderNetSales: null, financialStatus: "UNVERIFIED" });
+  assert.equal(p.netSales, null);
+  const old = (await w.daily("2026-12-19")).body.data.performance;
+  assert.equal(old.firstPurchaseMembers, 1);
+  assert.deepEqual([old.firstPurchaseRateToDate, old.couponOrderPaid], [null, null], "not in the old snapshot: null, never 0");
+  assert.equal(old.couponUsageRate, 0);
+  const none = (await w.daily("2026-12-18")).body.data.performance;
+  assert.deepEqual([none.status, none.couponUsageRate, none.transactionCouponOrders, none.couponOrderPaid, none.financial.financialStatus], ["NOT_COLLECTED", null, null, null, "UNVERIFIED"]);
+});

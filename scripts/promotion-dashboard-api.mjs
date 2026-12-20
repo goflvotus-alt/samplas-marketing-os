@@ -405,7 +405,14 @@ function welcomeDaily(db, dir, day, today, now) {
       discountConfirmedSubtotal: c?.discountConfirmedSubtotal ?? null, discountUnconfirmedUses: c?.discountUnconfirmedUses ?? null,
       financialStatus: p?.financialStatus ?? "UNVERIFIED", netSales: null,
       allSignups: p?.allSignupsReference ?? { value: null, status: "NOT_COLLECTED" },
-      conversion: welcomeConversion(c)
+      conversion: welcomeConversion(c),
+      // Added fields (STEP 07-J-6). A: first purchase, B: coupon use, C: financial. null = not in this snapshot.
+      firstPurchaseRateToDate: c?.firstPurchaseRateToDate ?? null,
+      couponUsageRate: c?.couponUsageRate ?? null, couponUsageDenominator: c?.welcomeIssuedMembers ?? null,
+      transactionCouponOrders: p?.transaction?.couponOrders ?? null,
+      couponOrderPaid: c?.couponOrderPaid ?? null,
+      financial: { discountConfirmedSubtotal: c?.discountConfirmedSubtotal ?? null, discountUnconfirmedUses: c?.discountUnconfirmedUses ?? null,
+        discountBurdenAfterClaims: null, couponOrderNetSales: null, financialStatus: p?.financialStatus ?? "UNVERIFIED" }
     }
   };
   return { data, meta: meta({ asOf: chosen?.asOf ?? null, collectedAt: at, readCompleteness: chosen ? chosen.readCompleteness : "UNAVAILABLE",
