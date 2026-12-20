@@ -2022,10 +2022,12 @@ const server = isMainModule ? createServer(async (req, res) => {
     .then((tick) => tick()).catch(() => { promotionSnapshotTick = null; console.error("[PROMOTION_SNAPSHOT_SCHEDULER] check failed"); }), 60000);
   // WELCOME daily collection (11:00 KST, once a day): armed only by welcome-scheduler.json in the analytics store folder
   // {"enabled": true}; same run lock and observation gate as the snapshot scheduler (scripts/welcome-daily-scheduler.mjs).
+  // Its 60 s timer starts 30 s after the snapshot scheduler's: an enabled snapshot tick holds the shared run lock across
+  // its file reads, so same-second ticks left every WELCOME tick RUN_LOCK_BUSY (STEP 07-I).
   let welcomeDailyTick = null;
-  setInterval(() => (welcomeDailyTick ||= import("./scripts/welcome-daily-scheduler.mjs").then((m) => m.createWelcomeDailyScheduler({ workDir, env,
+  setTimeout(() => setInterval(() => (welcomeDailyTick ||= import("./scripts/welcome-daily-scheduler.mjs").then((m) => m.createWelcomeDailyScheduler({ workDir, env,
     load: () => import("./scripts/promotion-dashboard-api.mjs").then((d) => ({ gate: promotionGateOf(d) })) })))
-    .then((tick) => tick()).catch(() => { welcomeDailyTick = null; console.error("[WELCOME_DAILY_SCHEDULER] check failed"); }), 60000);
+    .then((tick) => tick()).catch(() => { welcomeDailyTick = null; console.error("[WELCOME_DAILY_SCHEDULER] check failed"); }), 60000), 30000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
