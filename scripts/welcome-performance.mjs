@@ -153,7 +153,8 @@ export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], l
   const signup = timeOf(signupAt);
   const issuedAt = Math.min(...ledgerRows.map(r => timeOf(r.issued_date)).filter(t => t !== null));
   const measurable = signup !== null && Number.isFinite(issuedAt) && issuedAt >= signup && issuedAt - signup <= MAX_SIGNUP_TO_ISSUE_MS;
-  const buys = (crm?.orders ?? []).filter(o => PURCHASE.has(o.state));
+  // One entry per order: a repeated order row is never counted twice.
+  const buys = [...new Map((crm?.orders ?? []).filter(o => PURCHASE.has(o.state)).map((o, i) => [o.orderId ?? `#${i}`, o])).values()];
   const historyComplete = crm?.historyComplete === true;
   const first = crm?.first ?? null;
   // Coupon use: any issue USED (with its use time from the ledger); UNUSED only when every issue is UNUSED.
@@ -177,7 +178,7 @@ export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], l
     : crm?.purchaser === true && !ended ? "FINAL" : "CLOSED";
   return {
     memberId, issueNos, signupAt: signup === null ? null : iso(signup), issuedAt: Number.isFinite(issuedAt) ? iso(issuedAt) : null, measurable,
-    couponUsed, couponUsedAt: usedAt === null ? null : iso(usedAt),
+    couponUsed, couponUseCount: used.length, couponUsedAt: usedAt === null ? null : iso(usedAt),
     discountConfirmedSubtotal: confirmedDiscounts.reduce((a, b) => a + b, 0), discountUnconfirmedUses: used.length - confirmedDiscounts.length,
     purchases: buys.map(o => ({ at: iso(o.at), amount: o.amount ?? null, coupon: o.attribution === "CAMPAIGN_COUPON_ORDER" ? true : o.attribution === "NO_CAMPAIGN_COUPON_ORDER" ? false : null })),
     firstPurchaseAt: first ? iso(first.at) : null, firstPurchaseAmount: first?.amount ?? null,
@@ -213,6 +214,27 @@ export function aggregate(records, { from, to }) {
   const repeatKnown = firsts.filter(r => r.repeatCount !== null);
   const events = cust.flatMap(r => (r.purchases ?? []).map(p => ({ ...p, t: timeOf(p.at) }))).filter(p => inDay(p.t, from, to));
   const uses = cust.filter(r => inDay(timeOf(r.couponUsedAt), from, to));
+  // WELCOME coupon orders of the cohort: purchases attributed CAMPAIGN_COUPON_ORDER only (a coupon user's other orders
+  // and other coupons' orders are out). Amount = Cafe24 payment_amount (shipping included, after every discount); a
+  // purchase without a confirmed amount (partial claim, mismatch) is counted as unverified, never as 0. A use with no
+  // attributed purchase (order undecided or unread) and a purchase whose attribution is undecided keep it PARTIAL.
+  const purchasesOf = r => r.purchases ?? [];
+  const couponBuys = cohort.flatMap(r => purchasesOf(r).filter(p => p.coupon === true));
+  const unresolvedUses = cohort.reduce((a, r) => a + Math.max(0, (r.couponUseCount ?? (r.couponUsed ? 1 : 0)) - purchasesOf(r).filter(p => p.coupon === true).length), 0);
+  const couponOrderPaid = {
+    orders: couponBuys.length, shippingIncluded: true,
+    paidAmountConfirmedSubtotal: couponBuys.map(p => p.amount).filter(a => a !== null).reduce((a, b) => a + b, 0),
+    amountUnverifiedOrders: couponBuys.filter(p => p.amount === null).length,
+    attributionUnverifiedOrders: cohort.flatMap(r => purchasesOf(r).filter(p => p.coupon === null)).length,
+    usesWithoutAttributedOrder: unresolvedUses
+  };
+  couponOrderPaid.status = cohort.some(r => r.couponUsed === null) || couponOrderPaid.amountUnverifiedOrders || couponOrderPaid.attributionUnverifiedOrders || unresolvedUses ? "PARTIAL" : "COMPLETE";
+  // First purchase to date: members with any first purchase / cohort members. Mixed observation lengths, so it is not
+  // a D+n rate. A member whose history is undecided keeps the rate null (PARTIAL); no members = NO_MEMBERS.
+  const undecidedBuyers = cohort.filter(r => !r.firstPurchaseAt && r.purchaser !== false).length;
+  const firstPurchaseRateToDate = { firstPurchaseMembers: firsts.length, members: cohort.length, undecidedMembers: undecidedBuyers,
+    rate: cohort.length && !undecidedBuyers ? firsts.length / cohort.length : null,
+    status: !cohort.length ? "NO_MEMBERS" : undecidedBuyers ? "PARTIAL" : "COMPLETE" };
   return {
     from, to,
     cohort: {
@@ -225,7 +247,8 @@ export function aggregate(records, { from, to }) {
       repeatRate: repeatKnown.length === firsts.length ? ratio(repeatKnown.filter(r => r.repeatCount > 0).length, firsts.length) : null,
       couponUserGroup: group(cohort.filter(r => r.couponUsed === true)), nonCouponUserGroup: group(cohort.filter(r => r.couponUsed === false)),
       discountConfirmedSubtotal: cohort.reduce((a, r) => a + (r.discountConfirmedSubtotal ?? 0), 0),
-      discountUnconfirmedUses: cohort.reduce((a, r) => a + (r.discountUnconfirmedUses ?? 0), 0)
+      discountUnconfirmedUses: cohort.reduce((a, r) => a + (r.discountUnconfirmedUses ?? 0), 0),
+      firstPurchaseRateToDate, couponOrderPaid
     },
     transaction: {
       couponUses: uses.length, purchaseOrders: events.length, couponOrders: events.filter(p => p.coupon === true).length,

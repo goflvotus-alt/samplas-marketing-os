@@ -354,3 +354,102 @@ test("store: the welcome table is added to the existing analytics store, no othe
     assert.ok(db instanceof DatabaseSync);
   });
 });
+
+// ---- STEP 07-J-6: first purchase vs coupon use vs financial fields ----------------------------------------------
+const aggAt = (db, at) => aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(at).toISOString() })), { from: "2026-12-19", to: "2026-12-31" }).cohort;
+
+test("07-J-6 0 issued members: coupon orders 0 (COMPLETE), first purchase rate null (NO_MEMBERS)", async () => {
+  const db = store();
+  await run(db, world([]).up, T0 + DAY);
+  const c = aggAt(db, T0 + DAY);
+  assert.deepEqual(c.firstPurchaseRateToDate, { firstPurchaseMembers: 0, members: 0, undecidedMembers: 0, rate: null, status: "NO_MEMBERS" });
+  assert.deepEqual(c.couponOrderPaid, { orders: 0, shippingIncluded: true, paidAmountConfirmedSubtotal: 0, amountUnverifiedOrders: 0,
+    attributionUnverifiedOrders: 0, usesWithoutAttributedOrder: 0, status: "COMPLETE" });
+});
+
+test("07-J-6 3 members, 1 first purchase 174,000 without coupon, 0 coupon use: first purchase only, coupon 0", async () => {
+  const db = store();
+  const ms = many(3);
+  ms[1].orders.push(order(ms[1].id, T0 + 2 * 3_600_000, { pay: 174000 }));
+  await run(db, world(ms).up, T0 + DAY);
+  const c = aggAt(db, T0 + DAY);
+  assert.deepEqual([c.firstPurchaseMembers, c.firstPurchaseAmountConfirmedSubtotal, c.couponUsers, c.couponUsageRate], [1, 174000, 0, 0]);
+  assert.deepEqual(c.firstPurchaseRateToDate, { firstPurchaseMembers: 1, members: 3, undecidedMembers: 0, rate: 1 / 3, status: "COMPLETE" });
+  assert.equal(c.couponOrderPaid.orders, 0);
+  assert.equal(c.couponOrderPaid.paidAmountConfirmedSubtotal, 0);
+  assert.equal(c.couponOrderPaid.status, "COMPLETE");
+  assert.equal(c.discountConfirmedSubtotal, 0);
+  assert.equal(c.conversionWithinDays[7].conversionRate, null, "D+n unchanged: D+7 not matured");
+});
+
+test("07-J-6 only the WELCOME coupon order counts: the user's other order, other coupons' orders and test members are out", async () => {
+  const db = store();
+  const user = { id: "cust1", signup: T0, orders: [] };
+  user.orders.push(order("cust1", T0 + 3_600_000, { pay: 90000, coupon: 10000 }), order("cust1", T0 + 7_200_000, { pay: 50000 }));
+  user.use = user.orders[0].order_id;
+  const other = { id: "cust2", signup: T0, orders: [order("cust2", T0 + 3_600_000, { pay: 70000, coupon: 7000 })] };
+  const tester = { id: "test2", signup: T0, orders: [order("test2", T0 + 3_600_000, { pay: 30000, coupon: 3000 })] };
+  tester.use = tester.orders[0].order_id;
+  const w = world([user, other, tester]);
+  const base = w.up.getCouponJson;
+  w.up.getCouponJson = async (path, p) => path === "/api/coupon-director/orders/coupons" && p.order_id === other.orders[0].order_id
+    ? { coupons: [{ order_id: p.order_id, order_item_code: `${p.order_id}-01`, coupon_no: "6000000000000000001", coupon_value_final: "7000" }] }
+    : base(path, p);
+  await run(db, w.up, T0 + DAY);
+  const c = aggAt(db, T0 + DAY);
+  assert.equal(c.welcomeIssuedMembers, 2, "test member not aggregated");
+  assert.deepEqual([c.couponOrderPaid.orders, c.couponOrderPaid.paidAmountConfirmedSubtotal, c.couponOrderPaid.status], [1, 90000, "COMPLETE"]);
+  assert.equal(c.discountConfirmedSubtotal, 10000, "coupon discount kept apart from the paid amount");
+  assert.equal(c.couponUsers, 1);
+  assert.equal(c.firstPurchaseRateToDate.firstPurchaseMembers, 2, "first purchase counts any order, coupon or not");
+});
+
+test("07-J-6 partial claim, full cancel and unread order: never 0, PARTIAL with unverified counts", async () => {
+  const db = store();
+  const part = { id: "cust1", signup: T0, orders: [order("cust1", T0 + 3_600_000, { pay: 90000, coupon: 10000 })] };
+  part.orders[0].canceled = "M";
+  part.orders[0].items.push({ order_item_code: `${part.orders[0].order_id}-02`, order_status: "R40", payment_amount: "10000" });
+  part.use = part.orders[0].order_id;
+  const cancel = { id: "cust2", signup: T0, orders: [order("cust2", T0 + 3_600_000, { pay: 80000, coupon: 8000, canceled: "T" })] };
+  cancel.use = cancel.orders[0].order_id;
+  const w = world([part, cancel]);
+  await run(db, w.up, T0 + DAY);
+  const c = aggAt(db, T0 + DAY);
+  assert.equal(c.couponOrderPaid.orders, 1, "the partially claimed order is a coupon purchase; the canceled one is not");
+  assert.equal(c.couponOrderPaid.amountUnverifiedOrders, 1);
+  assert.equal(c.couponOrderPaid.paidAmountConfirmedSubtotal, 0);
+  assert.equal(c.couponOrderPaid.usesWithoutAttributedOrder, 1, "the canceled order's use has no purchase");
+  assert.equal(c.couponOrderPaid.status, "PARTIAL");
+  // an order whose detail cannot be read: purchase undecided, rate null
+  const db2 = store();
+  const u = { id: "cust3", signup: T0, orders: [order("cust3", T0 + 3_600_000, { pay: 60000 })] };
+  const w2 = world([u]);
+  const base = w2.up.getCouponJson;
+  w2.up.getCouponJson = async (path, p) => { if (path.endsWith(u.orders[0].order_id)) throw new ToolError("UPSTREAM_UNAVAILABLE", "down"); return base(path, p); };
+  await run(db2, w2.up, T0 + DAY);
+  const c2 = aggAt(db2, T0 + DAY);
+  assert.deepEqual([c2.firstPurchaseRateToDate.rate, c2.firstPurchaseRateToDate.status, c2.firstPurchaseRateToDate.undecidedMembers], [null, "PARTIAL", 1]);
+});
+
+test("07-J-6 pure aggregate: undecided usage, duplicate order rows and old records without the new fields", () => {
+  const asOf = "2026-12-21T00:00:00.000Z";
+  const rec = (x = {}) => ({ classification: "CUSTOMER", signupAt: "2026-12-19T10:00:00.000Z", issuedAt: "2026-12-19T10:00:00.000Z", measurable: true, asOf, conversions: {}, ...x });
+  const c = aggregate([rec({ couponUsed: null, purchaser: null })], { from: "2026-12-19", to: "2026-12-31" }).cohort;
+  assert.deepEqual([c.couponUsageRate, c.couponUsageUndecided, c.couponOrderPaid.status, c.firstPurchaseRateToDate.status], [null, 1, "PARTIAL", "PARTIAL"]);
+  // an old record (no couponUseCount) that used the coupon but has no attributed purchase stays PARTIAL
+  const old = aggregate([rec({ couponUsed: true, purchaser: false, purchases: [] })], { from: "2026-12-19", to: "2026-12-31" }).cohort;
+  assert.deepEqual([old.couponOrderPaid.usesWithoutAttributedOrder, old.couponOrderPaid.status], [1, "PARTIAL"]);
+});
+
+test("07-J-6 memberRecord: a repeated order row is one purchase", async () => {
+  const { memberRecord } = await import("../scripts/welcome-performance.mjs");
+  const o = { orderId: "20261220-0000001", at: T0 + 3_600_000, state: "VALID", amount: 90000, attribution: "CAMPAIGN_COUPON_ORDER" };
+  const r = memberRecord({ memberId: "cust1", issueNos: ["1"], signupAt: new Date(T0).toISOString(), asOf: new Date(T0 + DAY).toISOString(),
+    crm: { orders: [o, { ...o }], historyComplete: true, purchaser: true, first: o, repeats: [] },
+    issues: [{ issueNo: "1", usage: "USED", order: "VALID", detail: "CONFIRMED", discount: 10000 }],
+    ledgerRows: [{ issue_no: "1", issued_date: new Date(T0 + 1000).toISOString(), used_date: new Date(T0 + 3_600_000).toISOString() }] });
+  assert.equal(r.purchases.length, 1);
+  assert.equal(r.couponUseCount, 1);
+  const c = aggregate([{ ...r, classification: "CUSTOMER", asOf: new Date(T0 + DAY).toISOString() }], { from: "2026-12-19", to: "2026-12-31" }).cohort;
+  assert.deepEqual([c.couponOrderPaid.orders, c.couponOrderPaid.paidAmountConfirmedSubtotal, c.couponOrderPaid.status], [1, 90000, "COMPLETE"]);
+});
