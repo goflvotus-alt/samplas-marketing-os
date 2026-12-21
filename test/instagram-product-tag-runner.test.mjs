@@ -1153,3 +1153,31 @@ test("NEW ARRIVALS preflight shares identical catalog reads across slides", asyn
   assert.ok([...calls.values()].every((count) => count === 1));
   assert.equal(state.posts.length, 0);
 });
+
+test("EDITORIAL scoped tags: untagged slides allowed, attested post tagged once with WRITES off; other folders never", async () => {
+  const ED = "EDITORIAL-XMAS-PARTY-MOOD";
+  const manifest = { folderName: ED, items: [1, 2, 3].map((order) => ({ order, savedAsset: `assets/0${order}.jpg` })) };
+  const proposal = { schemaVersion: 1, folderName: ED, brand: "SAMPLAS EDITORIAL", preparedBy: "test", mappings: [
+    { slideIndex: 2, savedAsset: "assets/02.jpg", productNo: 101, brand: "TAEGLOBAL", x: 0.5, y: 0.5, confidence: 1, reviewRequired: false, evidence: "cart card" }] };
+  let t = Date.parse(SLOT) - 3600e3;
+  const { graph, state } = naGraph();
+  const dir = await mkdtemp(join(tmpdir(), "ed-auto-"));
+  const svc = createProductTagService({ graph, dropbox: { readFeedFolder: async () => ({ location: "READY", path: `/F/READY/${ED}`, manifest, mapping: null }) },
+    getCafe24Product: cafe24, env: { INSTAGRAM_PRODUCT_TAG_WRITES: "off", INSTAGRAM_PRODUCT_TAG_AUTOMAP_DISABLED: "x", INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO: "on" },
+    now: () => t, store: createPostStore(join(dir, "posts")), preflightStore: createPostStore(join(dir, "preflight")) });
+  const schedule = { slotIso: SLOT, captionSha256: captionSha256(CAPTION) };
+  // Same proposal under a non-EDITORIAL name: no attestation.
+  assert.deepEqual((await svc.preflight({ proposal: { ...proposal, folderName: "XMAS-PARTY-MOOD" }, manifest: { ...manifest, folderName: "XMAS-PARTY-MOOD" }, attest: true, schedule })).problems, ["attestation_folder_invalid"]);
+  const pre = await svc.preflight({ proposal, manifest, attest: true, schedule });
+  assert.deepEqual([pre.ok, pre.attested, pre.required], [true, true, 1]);
+  await svc.register({ folderName: ED, slotIso: SLOT, caption: CAPTION, slideCount: 3, mappingProposal: proposal });
+  t = Date.parse(SLOT) + 6 * 60e3;
+  // The global autorun never touches it (writes are off there).
+  assert.deepEqual(await svc.tick(), []);
+  const [run] = await svc.newArrivalsTick();
+  assert.deepEqual([run.folderName, run.ok, run.record.tags.state, run.record.tags.writeRuns], [ED, true, "TAG_VERIFIED", 1]);
+  assert.deepEqual(state.posts.map((p) => [p.child, p.tags]), [["c2", ["P101"]]]);
+  t += 60e3;
+  assert.deepEqual(await svc.newArrivalsTick(), []);
+  assert.equal(state.posts.length, 1);
+});

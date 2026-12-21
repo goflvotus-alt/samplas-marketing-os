@@ -36,6 +36,8 @@ const SLOT_EARLY_MS = 5 * 60 * 1000;
 const SLOT_LATE_MS = 24 * 60 * 60 * 1000;
 const FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const NEW_ARRIVALS_RE = /^NEW-ARRIVALS-\d{8}$/;
+// Pre-attested scoped writes: NEW ARRIVALS episodes and approved EDITORIAL posts (writes stay off for every other record).
+const SCOPED_RE = /^(?:NEW-ARRIVALS-\d{8}|EDITORIAL-[A-Z0-9]+(?:-[A-Z0-9]+)*)$/;
 export const NEW_ARRIVALS_DELAY_MS = 5 * 60 * 1000;
 const proposalSha = (proposal) => captionSha256(JSON.stringify(proposal));
 const manifestSha = (manifest) => captionSha256(JSON.stringify(manifest));
@@ -678,7 +680,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
   const preflightCheck = async ({ proposal, manifest, attest = false, schedule, deadline } = {}) => {
     const check = () => preflightProposal({ proposal, manifest, graph: limitedGraph(), getCafe24Product, now: now(), ...(deadline ? { deadline } : {}) });
     if (!attest) return check();
-    if (!NEW_ARRIVALS_RE.test(String(proposal?.folderName))) return { ok: false, problems: ["attestation_folder_invalid"], items: [] };
+    if (!SCOPED_RE.test(String(proposal?.folderName))) return { ok: false, problems: ["attestation_folder_invalid"], items: [] };
     return serial(proposal.folderName, async () => {
       const slot = Date.parse(schedule?.slotIso);
       if (!preflightStore || !Number.isFinite(slot) || slot <= now() ||
@@ -702,7 +704,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
 
   const newArrivalsAttestation = async (record) => {
     if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO !== "on" || now() < graphCooldownUntil ||
-        !NEW_ARRIVALS_RE.test(record?.folderName) || !record.mappingProposal ||
+        !SCOPED_RE.test(record?.folderName) || !record.mappingProposal ||
         isTagJobDone(record) || isTagJobHeld(record) || (record.tags?.writeRuns || 0) > 0) return null;
     const slot = Date.parse(record.slotIso), elapsed = now() - slot;
     if (!(elapsed >= NEW_ARRIVALS_DELAY_MS && elapsed <= SLOT_LATE_MS)) return null;
@@ -717,7 +719,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
     const out = [];
     if (env.INSTAGRAM_PRODUCT_TAG_NEW_ARRIVALS_AUTO !== "on" || now() < graphCooldownUntil) return out;
     for (const name of await store.list()) {
-      if (!NEW_ARRIVALS_RE.test(name)) continue;
+      if (!SCOPED_RE.test(name)) continue;
       const result = await runLocked(name, {}, true);
       if (result.step !== "new_arrivals_not_due") out.push({ folderName: name, ...result });
       if (now() < graphCooldownUntil) break;
@@ -809,7 +811,7 @@ export function createProductTagService({ graph, dropbox, getCafe24Product, stor
       for (const name of await store.list()) {
         const r = await store.get(name);
         // Skip finished posts, posts not due yet, and posts still missing two days after their slot.
-        if (!r || /^NEW-ARRIVALS-/i.test(r.folderName) || isTagJobDone(r) || isTagJobHeld(r) || Date.parse(r.slotIso) > now()) continue;
+        if (!r || SCOPED_RE.test(r.folderName) || /^NEW-ARRIVALS-/i.test(r.folderName) || isTagJobDone(r) || isTagJobHeld(r) || Date.parse(r.slotIso) > now()) continue;
         if (r.publish?.state === "NOT_FOUND" && now() - Date.parse(r.slotIso) > 48 * 3600e3) continue;
         out.push({ folderName: name, ...(await run(name)) });
       }

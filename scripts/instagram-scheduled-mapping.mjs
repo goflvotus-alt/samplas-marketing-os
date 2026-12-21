@@ -73,7 +73,7 @@ export async function preflightProposal({proposal,manifest,graph:rawGraph,getCaf
   const problems=validateScheduledProposal(clean,manifest?.folderName,manifest?.items?.length);
   const covered=new Set(mappings.map(m=>m?.slideIndex));
   if (!Array.isArray(manifest?.items) || manifest.items.length < 1 || manifest.items.length > 20 ||
-      manifest.items.some((item,i)=>item?.order!==i+1 || (!covered.has(i+1) && !(i===0 && item.id==='na-grid-cover')))) {
+      manifest.items.some((item,i)=>item?.order!==i+1 || (!covered.has(i+1) && !(i===0 && item.id==='na-grid-cover') && !/^EDITORIAL-/.test(manifest.folderName)))) {
     problems.push('required_slide_missing');
   }
   const keys=mappings.map(m=>JSON.stringify([m?.slideIndex,m?.productNo]));
