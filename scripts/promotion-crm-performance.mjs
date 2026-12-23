@@ -10,7 +10,7 @@
 import { cafe24OrderAmount } from "./cafe24-order-amount.mjs";
 import { collectOrders } from "./promotion-analytics-ops.mjs";
 import { AnalyticsError } from "./promotion-analytics.mjs";
-import { COLLECT_GRACE_MS, collectCouponPerformance, strictMoney } from "./promotion-performance.mjs";
+import { COLLECT_GRACE_MS, collectCouponPerformance, rowCouponNo, strictMoney } from "./promotion-performance.mjs";
 import { ToolError } from "./mcp/upstream.mjs";
 
 export const CALC_VERSION = "crm-conversion-v1";
@@ -101,16 +101,16 @@ const DETAIL_PAGE = 100;
 // issuesByCoupon: Map couponNo -> this member's STEP 3 issues of that coupon (null: a coupon without a usable result).
 // Each campaign coupon is checked on its own: its ledger link to this order and its own row on the order must agree.
 // A link of coupon A and a row of coupon B never make a coupon order. A row without a coupon number is not "another
-// coupon": it leaves the order unverified.
+// coupon": it leaves the order unverified. The number is rowCouponNo (coupon_no, or coupon_code as Cafe24 sends it).
 function attribution(issuesByCoupon, orderId, read, couponNos) {
   if (issuesByCoupon === null) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED" };
   if (read?.status !== "OK" || !Array.isArray(read.rows) || read.rows.length >= DETAIL_PAGE) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", unread: true };
   if (read.rows.some(r => r?.order_id != null && String(r.order_id) !== orderId)) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", inconsistent: true };
-  if (read.rows.some(r => !/^\d{1,30}$/.test(String(r?.coupon_no ?? "")))) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", unknownCoupon: true };
+  if (read.rows.some(r => rowCouponNo(r) === null)) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", unknownCoupon: true };
   let matched = false;
   for (const no of couponNos) {
     const linked = issuesByCoupon.get(no).some(i => i.link === "LINKED" && i.orderId === orderId && !i.inconsistent);
-    const row = read.rows.some(r => String(r.coupon_no) === no);
+    const row = read.rows.some(r => rowCouponNo(r) === no);
     if (linked !== row) return { attribution: "COUPON_ATTRIBUTION_UNVERIFIED", disagree: true };
     matched ||= linked;
   }
