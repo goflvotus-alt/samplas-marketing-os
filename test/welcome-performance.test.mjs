@@ -478,7 +478,9 @@ const partial = ({ refundStatus = "T", refund = "36000", undone = "F", claimStat
 };
 const full = () => {
   const o = order("cust9", T0 + DAY, { pay: 90000, canceled: "T", status: "C40", coupon: 10000 });
-  Object.assign(o, { cancellation: [{ claim_code: "C1", undone: "F", coupon_discount_amount: "10000" }], return: [], refunds: [{ status: "T", refund_amount: "90000" }] });
+  // R-5-B: a completed full cancel leaves 0 actual payment and 0 actual coupon discount (SYNTHETIC: not live-verified).
+  Object.assign(o, { actual_order_amount: { payment_amount: "0", coupon_discount_price: "0" },
+    cancellation: [{ claim_code: "C1", undone: "F", coupon_discount_amount: "10000" }], return: [], refunds: [{ status: "T", refund_amount: "90000" }] });
   return o;
 };
 const rec = (couponOrders, extra = {}) => ({ memberId: "cust9", classification: "CUSTOMER", signupAt: new Date(T0).toISOString(), issuedAt: new Date(T0).toISOString(),
@@ -595,4 +597,69 @@ test("K-5 regressions: missing refund fields, point incentive apart, test member
   assert.deepEqual([f.pointIncentiveSubtotal, f.discountBurdenConfirmedSubtotal, f.historicalCouponOrders], [900, 10000, 1], "적립 예정액 apart; test member out");
   assert.deepEqual(mergeCouponOrders([{ hash: "a", state: "FULL_CLAIM" }], [{ hash: "b", state: "VALID" }, { hash: "b", state: "VALID" }]).map(x => [x.hash, x.linked]), [["a", false], ["b", true]]);
   assert.equal(fin(rec([{ hash: "h", ...e }], { couponUseUnlinked: 1 })).status, "UNVERIFIED", "a use without a linked order");
+});
+
+// ---- STEP 07-K-5-R-5-B: unconfirmed is null (not 0); full and partial claims need their own source -----------------
+const v2o = (hash, paid, disc, state = "VALID") => ({ hash, current: true, state, initialPaid: paid, paid, paidExShipping: paid, initialDiscount: disc, discount: disc, pointIncentive: 0 });
+const v1rec = memberId => { const { couponOrders: _, couponUseUnlinked: __, ...r } = rec([], { memberId, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 90000, coupon: true }] }); return r; };
+const money = f => [f.initialPaidConfirmedSubtotal, f.paidAfterClaimsConfirmedSubtotal, f.paidExShippingConfirmedSubtotal, f.initialDiscountConfirmedSubtotal, f.discountBurdenConfirmedSubtotal];
+
+test("R-5-B ①: v1-only coupon members: every confirmed figure null, counts null, no guessed order count", () => {
+  const f = fin(v1rec("a"), v1rec("b"));
+  assert.deepEqual(money(f), [null, null, null, null, null]);
+  assert.deepEqual([f.validCouponOrders, f.validCouponMembers, f.membersWithoutFinance, f.paidAfterClaimsUnconfirmedOrders, f.discountBurdenUnconfirmedOrders, f.status],
+    [null, null, 2, 0, 0, "UNVERIFIED"], "v1 members stay in membersWithoutFinance, never added to the order counts");
+});
+
+test("R-5-B ①: v1 and v2 mixed: the confirmed v2 subtotal stays, the v1 member is its own indicator", () => {
+  const f = fin(v1rec("a"), rec([v2o("h", 81000, 9000)], { memberId: "b" }));
+  assert.deepEqual(money(f), [81000, 81000, 81000, 9000, 9000]);
+  assert.deepEqual([f.membersWithoutFinance, f.paidAfterClaimsUnconfirmedOrders, f.validCouponOrders, f.status], [1, 0, null, "UNVERIFIED"]);
+});
+
+test("R-5-B ①: attribution undecided only: null figures and null counts; indicators not double-counted", () => {
+  const r = fin(rec([], { memberId: "a", couponUsed: null, couponUseCount: 0 }), rec([], { memberId: "b", couponUseUnlinked: 1 }),
+    rec([], { memberId: "c", couponUseCount: 0, couponUsed: false, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 50000, coupon: null }] }));
+  const all = aggregate([rec([], { memberId: "a", couponUsed: null, couponUseCount: 0 }), rec([], { memberId: "b", couponUseUnlinked: 1 }),
+    rec([], { memberId: "c", couponUseCount: 0, couponUsed: false, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 50000, coupon: null }] })], RANGE).cohort;
+  assert.deepEqual(money(r), [null, null, null, null, null]);
+  assert.deepEqual([r.validCouponOrders, r.validCouponMembers, r.paidAfterClaimsUnconfirmedOrders, r.status], [null, null, 0, "UNVERIFIED"]);
+  // One use without an attributed order (b) and one undecided purchase (c): each counted once, in its own indicator.
+  assert.deepEqual([all.couponOrderPaid.usesWithoutAttributedOrder, all.couponOrderPaid.attributionUnverifiedOrders], [1, 1]);
+});
+
+test("R-5-B ①: real 0 stays 0: no-use members, and a full refund confirmed by its source", () => {
+  assert.deepEqual(money(fin(rec([], { memberId: "a", couponUsed: false, couponUseCount: 0 }), rec([], { memberId: "b", couponUsed: false, couponUseCount: 0 }))), [0, 0, 0, 0, 0]);
+  const e = couponOrderFinance(full(), 10000);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.paidExShippingConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.status], [0, 0, 0, "COMPLETE"]);
+});
+
+test("R-5-B ③: full cancel: paid 0 only when refunds equal the initial payment and the actual payment is 0", () => {
+  const p = (mut = o => o) => { const e = couponOrderFinance(mut(full()), 10000); return [e.state, e.paid, e.paidExShipping, e.discount, e.reason]; };
+  assert.deepEqual(p(), ["FULL_CLAIM", 0, 0, 0, null], "90,000 of 90,000 refunded");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "50000" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "50,000 of 90,000");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "refund amount missing");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "40000" }, { status: "T", refund_amount: "40000" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "refunds add up to 80,000");
+  assert.deepEqual(p(o => ({ ...o, actual_order_amount: { payment_amount: "40000", coupon_discount_price: "0" } })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "actual payment not 0");
+});
+
+test("R-5-B ③: full cancel: discount 0 only with claims whose coupon discount equals the initial and 0 actual; paid and discount apart", () => {
+  const p = (mut = o => o) => { const e = couponOrderFinance(mut(full()), 10000); return [e.state, e.paid, e.discount, e.reason]; };
+  assert.deepEqual(p(o => ({ ...o, cancellation: [], return: [] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "no claim record: paid only");
+  assert.deepEqual(p(o => ({ ...o, cancellation: [{ undone: "F", coupon_discount_amount: "3000" }] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "claimed 3,000 of 10,000");
+  assert.deepEqual(p(o => ({ ...o, actual_order_amount: { payment_amount: "0", coupon_discount_price: "10000" } })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "actual coupon discount left");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "50000" }] })), ["FULL_CLAIM", null, 0, "REFUND_AMOUNT_MISMATCH"], "discount only");
+  const f = fin(rec([{ hash: "h", ...couponOrderFinance({ ...full(), cancellation: [], return: [] }, 10000) }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.discountBurdenUnconfirmedOrders, f.validCouponOrders, f.status], [0, null, 1, 0, "PARTIAL"]);
+});
+
+test("R-5-B ③: partial cancel: discount needs a claim and must equal the actual coupon discount; paid check unchanged", () => {
+  const e = mut => { const o = partial(); mut(o); return couponOrderFinance(o, 10000); };
+  const none = e(o => { o.cancellation = []; });
+  assert.deepEqual([none.state, none.paid, none.discount, none.reason], ["PARTIAL_CLAIM", 54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "no claim: never the full initial discount");
+  const off = e(o => { o.actual_order_amount.coupon_discount_price = "8000"; });
+  assert.deepEqual([off.paid, off.discount, off.reason], [54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "10,000 - 4,000 = 6,000 is not the actual 8,000");
+  const bad = e(o => { o.refunds[0].refund_amount = "30000"; });
+  assert.deepEqual([bad.paid, bad.discount, bad.reason], [null, 6000, "REFUND_AMOUNT_MISMATCH"], "paid and discount judged apart");
 });

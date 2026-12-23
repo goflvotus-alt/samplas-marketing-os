@@ -34,7 +34,7 @@ const SYNTH = [synth("20261220-9000001", NON_COUPON, "2026-12-20T01:28:41+09:00"
 // Fake gateways over the fixture. Ledger rows and orders appear at their own times (a run sees only what existed).
 // hook(kind, params) runs before each read and may throw (a failed read); calls counts reads per member.
 // claims: the claim-embed read returns empty claim arrays (SYNTHETIC: no live claim read exists); off = the live shape.
-function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = () => {}, extraLedger = [], extraOrders = [], claims = false } = {}) {
+function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = () => {}, extraLedger = [], extraOrders = [], claims = false, memberIssues = (m, rows) => rows } = {}) {
   const orders = [...Object.values(LIVE.orders), ...SYNTH, ...extraOrders].map(clone); // order() applies at read time
   const calls = [];
   let now = 0;
@@ -48,7 +48,7 @@ function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = 
       if (path === "/api/coupon-director/coupons") return { coupons: [{ coupon_no: C, issued_count: String(ledger().length) }] };
       if (path.endsWith("/issues")) {
         let rows = ledger();
-        if (p.member_id) rows = rows.filter(r => r.member_id === p.member_id);
+        if (p.member_id) rows = memberIssues(p.member_id, rows.filter(r => r.member_id === p.member_id));
         if (p.since_issue_no) rows = rows.filter(r => BigInt(r.issue_no) > BigInt(p.since_issue_no));
         return { issues: rows.slice(p.offset, p.offset + p.limit) };
       }
@@ -419,7 +419,7 @@ test("A: a v1 record (no couponOrders) with a coupon use keeps finance UNVERIFIE
     w.db.prepare("UPDATE welcome_members SET doc = ? WHERE member_id = ?").run(JSON.stringify(v1), id);
   }
   const v1 = aggregate(loadRecords(w.db).map(r => ({ ...r, asOf: "2026-12-23T03:40:00.000Z" })), { from: "2026-12-19", to: "2026-12-23" }).cohort.financial;
-  assert.deepEqual([v1.status, v1.membersWithoutFinance, v1.validCouponOrders, v1.validCouponMembers, v1.paidAfterClaimsConfirmedSubtotal], ["UNVERIFIED", 4, null, null, 0]);
+  assert.deepEqual([v1.status, v1.membersWithoutFinance, v1.validCouponOrders, v1.validCouponMembers, v1.paidAfterClaimsConfirmedSubtotal], ["UNVERIFIED", 4, null, null, null]);
   // Only no-use members left v1: nothing open (their 0 is real).
   const noUse = loadRecords(w.db).filter(r => !r.couponUseCount && !(r.purchases ?? []).some(p => p.coupon === true));
   assert.equal(aggregate(noUse.map(r => ({ ...r, asOf: "2026-12-23T03:40:00.000Z" })), { from: "2026-12-19", to: "2026-12-23" }).cohort.financial.status, "COMPLETE");
@@ -568,3 +568,43 @@ for (const [where, at] of [["first", 0], ["middle", 2]]) {
     assert.equal(finOf(next).status, "COMPLETE");
   });
 }
+
+// ---- STEP 07-K-5-R-5-B: failed member reads keep the doc and leave current finance; BATCH_LIMIT stays PARTIAL --------
+const snapOf = (db, point) => JSON.parse(db.prepare("SELECT payload FROM snapshots WHERE point = ? ORDER BY rowid DESC LIMIT 1").get(point).payload);
+for (const kind of ["MEMBER_ISSUES_UNREAD", "MEMBER_READ_FAILED"]) {
+  test(`R-5-B ②: ${kind}: the stored doc is kept and its finance leaves the current subtotals; next read recovers`, async () => {
+    const st = { fail: null };
+    // MEMBER_ISSUES_UNREAD: the member's issue read answers without its stored issue. MEMBER_READ_FAILED: a read throws.
+    const w = world({ claims: true, memberIssues: (m, rows) => (kind === "MEMBER_ISSUES_UNREAD" && m === st.fail ? [] : rows), hook: (path, p) => {
+      if (kind === "MEMBER_READ_FAILED" && st.fail === p?.member_id && path === "/api/member-director/customers") throw new ToolError("UPSTREAM_UNAVAILABLE", "x");
+    } });
+    const ok = finOf(await w.run(kstAt("2026-12-23T12:40:00")));
+    const id = LIVE.orders[coupons4[0]].member_id;
+    const paid = Number(LIVE.orders[coupons4[0]].actual_order_amount.payment_amount);
+    if (kind === "MEMBER_READ_FAILED") w.db.prepare("UPDATE welcome_members SET signup_at = NULL WHERE member_id = ?").run(id); // forces the signup read
+    const before = docOf(w.db, id);
+    st.fail = id;
+    const r = await w.run(kstAt("2027-01-25T12:00:00"));
+    assert.ok(r.out.reasons.includes(kind), r.out.reasons.join());
+    assert.deepEqual(docOf(w.db, id).doc, before.doc, "doc and order hash kept");
+    assert.equal(docOf(w.db, id).last_read_at, before.last_read_at, "last_read_at kept");
+    const f = snapOf(w.db, "DAILY:2027-01-25").cohort.financial;
+    assert.deepEqual([f.keptMembers, f.keptOrders, f.paidAfterClaimsConfirmedSubtotal, f.paidAfterClaimsUnconfirmedOrders, f.validCouponOrders, f.validCouponMembers, f.status],
+      [1, 1, ok.paidAfterClaimsConfirmedSubtotal - paid, 1, null, null, "PARTIAL"]);
+    assert.deepEqual(pick(r.agg).couponUsers, CONFIRMED.couponUsers, "purchase and coupon-use figures unchanged");
+    st.fail = null;
+    await w.run(kstAt("2027-02-25T12:00:00"));
+    const back = snapOf(w.db, "DAILY:2027-02-25").cohort.financial;
+    assert.deepEqual([back.keptMembers, back.paidAfterClaimsConfirmedSubtotal, back.validCouponOrders, back.status], [0, ok.paidAfterClaimsConfirmedSubtotal, 4, "COMPLETE"]);
+  });
+}
+
+test("R-5-B ②: BATCH_LIMIT: pending members keep their last normal read (not kept, not failed); the day stays PARTIAL", async () => {
+  const w = world({ claims: true });
+  const ok = finOf(await w.run(kstAt("2026-12-23T12:40:00")));
+  const r = await w.run(kstAt("2027-01-25T12:00:00"), { maxMembers: 1 });
+  assert.deepEqual([r.out.reasons.includes("BATCH_LIMIT_MORE_MEMBERS_PENDING"), r.out.read, r.out.status], [true, 1, "PARTIAL"]);
+  const s = snapOf(w.db, "DAILY:2027-01-25");
+  assert.deepEqual([s.cohort.financial.keptMembers, s.cohort.financial.paidAfterClaimsConfirmedSubtotal, s.cohort.financial.status, s.financialStatus],
+    [0, ok.paidAfterClaimsConfirmedSubtotal, "PARTIAL", "PARTIAL"]);
+});

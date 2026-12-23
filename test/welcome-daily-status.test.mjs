@@ -387,3 +387,35 @@ test("kept member: dashboard and MCP show no current figure for its last finance
   const mc = out.data.performance.financial;
   assert.deepEqual([mc.couponOrderNetSales, mc.coupon.paidAfterClaimsConfirmedSubtotal, mc.coupon.keptMembers, mc.coupon.validCouponOrders], [null, 45000, 1, null]);
 });
+
+test("R-5-B: dashboard and MCP: v1/attribution-open and BATCH_LIMIT days expose no final figure; v1-only is null, not 0", async () => {
+  const w = world();
+  w.clock.t = KST("2026-12-20T10:00:00");
+  await w.manual();
+  const asOf = "2026-12-20T03:47:00.000Z";
+  const v1 = memberId => ({ memberId, classification: "CUSTOMER", signupAt: "2026-12-19T21:15:00+09:00", issuedAt: "2026-12-19T21:15:00+09:00", measurable: true, asOf,
+    conversions: {}, purchaser: true, couponUsed: true, couponUseCount: 1, firstPurchaseAt: "2026-12-20T01:28:00+09:00", firstPurchaseAmount: 90000,
+    purchases: [{ at: "2026-12-20T01:28:00+09:00", amount: 90000, coupon: true }] });
+  const range = { from: "2026-12-19", to: "2026-12-20" };
+  const db = openAnalyticsStore(w.storePath);
+  const save = (point, pl, c) => saveSnapshot(db, { campaignId: WELCOME.campaignId, point, calcVersion: CALC_VERSION, asOf, source: "test",
+    readCompleteness: c, completeness: c, unverified: c === "COMPLETE" ? [] : ["BATCH_LIMIT_MORE_MEMBERS_PENDING"], payload: pl, now: Date.parse(asOf) });
+  save("DAILY:2026-12-20", aggregate([v1("a")], range), "COMPLETE");
+  // BATCH_LIMIT day: a COMPLETE aggregate downgraded by the partial run (collectWelcome), as stored.
+  const o = { hash: "h", current: true, linked: true, state: "VALID", initialPaid: 45000, paid: 45000, paidExShipping: 45000, initialDiscount: 5000, discount: 5000, pointIncentive: 0 };
+  const batch = aggregate([{ ...v1("b"), couponUseUnlinked: 0, couponOrders: [o] }], range);
+  assert.equal(batch.cohort.financial.status, "COMPLETE");
+  batch.cohort.financial.status = "PARTIAL"; batch.financialStatus = "PARTIAL";
+  save("DAILY:2026-12-19", batch, "PARTIAL");
+  db.close();
+  w.clock.t = KST("2026-12-20T12:00:00");
+  const body = (await w.daily("2026-12-20")).body;
+  const f = body.data.performance.financial;
+  assert.deepEqual([f.couponOrderNetSales, f.discountBurdenAfterClaims, f.coupon.paidAfterClaimsConfirmedSubtotal, f.coupon.discountBurdenConfirmedSubtotal,
+    f.coupon.initialPaidConfirmedSubtotal, f.coupon.validCouponOrders, f.coupon.membersWithoutFinance, f.coupon.status], [null, null, null, null, null, null, 1, "UNVERIFIED"]);
+  const b = (await w.daily("2026-12-19")).body.data.performance.financial;
+  assert.deepEqual([b.couponOrderNetSales, b.discountBurdenAfterClaims, b.financialStatus, b.coupon.status], [null, null, "PARTIAL", "PARTIAL"], "batch day: no final figure");
+  const tool = READ_TOOLS.find(t => t.name === "get_welcome_daily_status");
+  const out = await tool.run({ day: "2026-12-20" }, { getJson: async () => body });
+  assert.deepEqual(out.data.performance.financial, f, "MCP returns the dashboard data unchanged");
+});

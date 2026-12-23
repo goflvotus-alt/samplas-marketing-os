@@ -232,14 +232,24 @@ export function couponOrderFinance(order, initialDiscount) {
   if (!claimed.length || !claimed.every(c => DONE.test(c)) || !refunded) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_NOT_COMPLETE" };
   if (o.canceled === "T") {
     if (claimed.length !== codes.length) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_NOT_COMPLETE" };
-    return { ...out, state: "FULL_CLAIM", reason: null, paid: 0, paidExShipping: 0, discount: 0 };
+    // The order state is proven by the item codes; each figure is confirmed only by its own source (R-5-B).
+    // Paid 0: refunds add up to the initial payment and the actual payment is 0. Discount 0: claims exist, their coupon
+    // discounts add up to the initial discount and the actual coupon discount is 0. Otherwise null, never a guessed 0.
+    const refundAll = total(o.refunds.map(r => strictMoney(r?.refund_amount)));
+    const paidZero = out.initialPaid !== null && refundAll === out.initialPaid && strictMoney(act.payment_amount) === 0;
+    const claimDiscAll = all.length ? total(all.map(c => strictMoney(c?.coupon_discount_amount))) : null;
+    const discZero = out.initialDiscount !== null && claimDiscAll === out.initialDiscount && strictMoney(act.coupon_discount_price) === 0;
+    return { ...out, state: "FULL_CLAIM", reason: !paidZero ? "REFUND_AMOUNT_MISMATCH" : !discZero ? "COUPON_DISCOUNT_UNCONFIRMED" : null,
+      paid: paidZero ? 0 : null, paidExShipping: paidZero ? 0 : null, discount: discZero ? 0 : null };
   }
   if (o.canceled !== "M") return { ...out, reason: "STATE_UNVERIFIED" };
   const refund = total(o.refunds.map(r => strictMoney(r?.refund_amount)));
   const left = out.initialPaid !== null && refund !== null ? out.initialPaid - refund : null;
   out.paid = left !== null && left === strictMoney(act.payment_amount) ? left : null;
-  const claimDisc = total(all.map(c => strictMoney(c?.coupon_discount_amount)));
-  out.discount = out.initialDiscount !== null && claimDisc !== null && claimDisc <= out.initialDiscount ? out.initialDiscount - claimDisc : null;
+  // Discount: needs at least one claim, and initial - claimed coupon discount must equal the actual coupon discount.
+  const claimDisc = all.length ? total(all.map(c => strictMoney(c?.coupon_discount_amount))) : null;
+  const discLeft = out.initialDiscount !== null && claimDisc !== null && claimDisc <= out.initialDiscount ? out.initialDiscount - claimDisc : null;
+  out.discount = discLeft !== null && discLeft === strictMoney(act.coupon_discount_price) ? discLeft : null;
   return { ...out, state: "PARTIAL_CLAIM", reason: out.paid === null ? "REFUND_AMOUNT_MISMATCH" : out.discount === null ? "COUPON_DISCOUNT_UNCONFIRMED" : null };
 }
 // Coupon-use orders of one member, by order hash (no order ID stored). Orders linked now are recomputed; a stored order
@@ -356,21 +366,25 @@ export function aggregate(records, { from, to }, { keptMembers = new Set() } = {
   // A v1 record (no couponOrders field) with a coupon use or a coupon-attributed purchase has no finance yet: open, never 0.
   const v1Open = cohort.filter(r => !Array.isArray(r.couponOrders) && ((r.couponUseCount ?? 0) > 0 || (r.purchases ?? []).some(p => p.coupon === true))).length;
   const attributionOpen = v1Open > 0 || cohort.some(r => r.couponUsed === null || (r.couponUseUnlinked ?? 0) > 0) || couponOrderPaid.attributionUnverifiedOrders > 0;
+  // Unconfirmed counts are exact v2 order counts only. v1 records and undecided attribution are not order-countable
+  // here: they keep their own indicators (membersWithoutFinance, couponOrderPaid.attributionUnverifiedOrders,
+  // usesWithoutAttributedOrder) and only block a confirmed figure where nothing is confirmed (subtotal null, not 0).
+  const fsub = (k, open) => sub(entries, k, open || attributionOpen);
   const paidOpen = entries.filter(e => e.paid === null).length + pastUnread, discOpen = entries.filter(e => e.discount === null).length + pastUnread;
   const exShipOpen = entries.filter(e => e.paidExShipping === null).length + pastUnread;
   const financial = {
     historicalCouponOrders: all.length, historicalCouponMembers: cohort.filter(r => (r.couponOrders ?? []).length).length,
     pastOrdersUnread: pastUnread - keptOrders, keptMembers: keptN, keptOrders, membersWithoutFinance: v1Open,
     // Counts are final only with no unread or kept order, no kept member and no record without finance (else null).
-    validCouponOrders: pastUnread || v1Open || keptN ? null : valid.length,
-    validCouponMembers: pastUnread || v1Open || keptN ? null : cohort.filter(r => (r.couponOrders ?? []).some(e => valid.includes(e))).length,
+    validCouponOrders: pastUnread || attributionOpen || keptN ? null : valid.length,
+    validCouponMembers: pastUnread || attributionOpen || keptN ? null : cohort.filter(r => (r.couponOrders ?? []).some(e => valid.includes(e))).length,
     fullClaimOrders: entries.filter(e => e.state === "FULL_CLAIM").length, partialClaimOrders: entries.filter(e => e.state === "PARTIAL_CLAIM").length,
     claimInProgressOrders: entries.filter(e => e.state === "CLAIM_IN_PROGRESS").length,
-    initialPaidConfirmedSubtotal: sub(entries, "initialPaid", pastUnread + entries.filter(e => e.initialPaid === null).length),
-    paidAfterClaimsConfirmedSubtotal: sub(entries, "paid", paidOpen), paidAfterClaimsUnconfirmedOrders: paidOpen,
-    paidExShippingConfirmedSubtotal: sub(entries, "paidExShipping", exShipOpen), paidExShippingUnconfirmedOrders: exShipOpen,
-    initialDiscountConfirmedSubtotal: sub(entries, "initialDiscount", pastUnread + entries.filter(e => e.initialDiscount === null).length),
-    discountBurdenConfirmedSubtotal: sub(entries, "discount", discOpen), discountBurdenUnconfirmedOrders: discOpen,
+    initialPaidConfirmedSubtotal: fsub("initialPaid", pastUnread + entries.filter(e => e.initialPaid === null).length),
+    paidAfterClaimsConfirmedSubtotal: fsub("paid", paidOpen), paidAfterClaimsUnconfirmedOrders: paidOpen,
+    paidExShippingConfirmedSubtotal: fsub("paidExShipping", exShipOpen), paidExShippingUnconfirmedOrders: exShipOpen,
+    initialDiscountConfirmedSubtotal: fsub("initialDiscount", pastUnread + entries.filter(e => e.initialDiscount === null).length),
+    discountBurdenConfirmedSubtotal: fsub("discount", discOpen), discountBurdenUnconfirmedOrders: discOpen,
     pointIncentiveSubtotal: sumOf(known(valid, "pointIncentive")), // 적립 예정액, apart from the discount burden
     status: attributionOpen ? "UNVERIFIED" : paidOpen || discOpen || keptN ? "PARTIAL" : "COMPLETE",
     liveVerification: LIVE_VERIFICATION
@@ -497,10 +511,10 @@ export async function collectWelcome({ db, up, now = Date.now, testMembers = DEF
         else reasons.push("SIGNUP_DATE_UNREAD");
       }
       const own = await memberIssues(up, b.member_id, issues);
-      if (!own) { reasons.push("MEMBER_ISSUES_UNREAD"); continue; }
+      if (!own) { reasons.push("MEMBER_ISSUES_UNREAD"); if (b.doc) kept.add(b.member_id); continue; }
       ready.push({ ...b, issues });
       rows.push(...own);
-    } catch (e) { if (!(e instanceof ToolError)) throw e; reasons.push("MEMBER_READ_FAILED"); }
+    } catch (e) { if (!(e instanceof ToolError)) throw e; reasons.push("MEMBER_READ_FAILED"); if (b.doc) kept.add(b.member_id); } // doc kept: outside current finance
   }
   let read = 0;
   if (ready.length) {
