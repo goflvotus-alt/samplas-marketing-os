@@ -52,7 +52,8 @@ function world(members, { extraLedger = [], failPage = null, since = "ok" } = {}
         return { coupons: m ? [{ order_id: o.order_id, order_item_code: `${o.order_id}-01`, coupon_no: C, coupon_value_final: o.actual_order_amount.coupon_discount_price }] : [] };
       }
       const o = orders().find(x => path.endsWith(x.order_id));
-      if (o) return { order: o };
+      // Claim arrays come only with the claim embed (STEP 07-K-5-R-1: its own read); the items read has none.
+      if (o) return { order: p?.embed === CLAIM_EMBED ? { cancellation: [], return: [], refunds: [], ...o } : (({ cancellation, return: r, refunds, ...x }) => x)(o) };
       throw new Error(`unexpected ${path}`);
     },
     async getMemberJson(path, p) {
@@ -105,7 +106,8 @@ test("1 member: coupon purchase on D+3, refund-free; D+7 decided only after matu
   assert.equal(rec.conversions[7], true);
   assert.equal(w.calls.customers, 1, "signup date read once, not every run");
   agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 8 * DAY).toISOString() })), { from: "2026-12-19", to: "2026-12-31" });
-  assert.deepEqual([agg.cohort.conversionWithinDays[7].conversionRate, agg.cohort.couponUserGroup.purchasingMembers, agg.financialStatus, agg.causalLift], [1, 1, "UNVERIFIED", null]);
+  assert.deepEqual([agg.cohort.conversionWithinDays[7].conversionRate, agg.cohort.couponUserGroup.purchasingMembers, agg.financialStatus, agg.causalLift], [1, 1, "COMPLETE", null]);
+  assert.deepEqual([agg.cohort.financial.paidAfterClaimsConfirmedSubtotal, agg.cohort.financial.discountBurdenConfirmedSubtotal, agg.cohort.financial.liveVerification], [90000, 10000, "UNVERIFIED"]);
 });
 
 test("cancel and partial claim: canceled order is no purchase; partial claim counts as purchase with amount unverified", async () => {
@@ -452,4 +454,212 @@ test("07-J-6 memberRecord: a repeated order row is one purchase", async () => {
   assert.equal(r.couponUseCount, 1);
   const c = aggregate([{ ...r, classification: "CUSTOMER", asOf: new Date(T0 + DAY).toISOString() }], { from: "2026-12-19", to: "2026-12-31" }).cohort;
   assert.deepEqual([c.couponOrderPaid.orders, c.couponOrderPaid.paidAmountConfirmedSubtotal, c.couponOrderPaid.status], [1, 90000, "COMPLETE"]);
+});
+
+// ---- STEP 07-K-5: coupon order financial figures ------------------------------------------------------------------
+import { couponOrderFinance, mergeCouponOrders, orderHash } from "../scripts/welcome-performance.mjs";
+import { CLAIM_EMBED } from "../scripts/coupon-read-api.mjs";
+// Initial discount as STEP 3 confirms it (07-K-5-R-1: couponOrderFinance takes the value, it parses no coupon row).
+const discOf = o => Number(o.initial_order_amount.coupon_discount_price);
+// A claim-embed read of an order with no claim: empty claim arrays.
+const claimFree = o => Object.assign(o, { cancellation: [], return: [], refunds: [] });
+const AT = new Date(T0 + 30 * DAY).toISOString();
+const RANGE = { from: "2026-12-19", to: "2026-12-31" };
+const rowsFor = (o, value = o.initial_order_amount.coupon_discount_price, no = C) => [{ order_id: o.order_id, order_item_code: o.items[0].order_item_code, coupon_no: no, coupon_value_final: value }];
+// Partial claim: 2 items (60,000 kept + 40,000 canceled), 90,000 paid after a 10,000 coupon; 36,000 refunded, 4,000 coupon returned.
+const partial = ({ refundStatus = "T", refund = "36000", undone = "F", claimStatus = "C40", refunds = true } = {}) => {
+  const o = order("cust9", T0 + DAY, { pay: 90000, canceled: "M", coupon: 10000 });
+  o.items = [{ order_item_code: `${o.order_id}-01`, order_status: "N40" }, { order_item_code: `${o.order_id}-02`, order_status: claimStatus }];
+  o.actual_order_amount = { payment_amount: "54000", coupon_discount_price: "6000" };
+  o.cancellation = [{ claim_code: "C1", undone, coupon_discount_amount: "4000" }];
+  o.return = [];
+  if (refunds) o.refunds = [{ refund_code: "R1", status: refundStatus, refund_amount: refund }];
+  return o;
+};
+const full = () => {
+  const o = order("cust9", T0 + DAY, { pay: 90000, canceled: "T", status: "C40", coupon: 10000 });
+  // R-5-B: a completed full cancel leaves 0 actual payment and 0 actual coupon discount (SYNTHETIC: not live-verified).
+  Object.assign(o, { actual_order_amount: { payment_amount: "0", coupon_discount_price: "0" },
+    cancellation: [{ claim_code: "C1", undone: "F", coupon_discount_amount: "10000" }], return: [], refunds: [{ status: "T", refund_amount: "90000" }] });
+  return o;
+};
+const rec = (couponOrders, extra = {}) => ({ memberId: "cust9", classification: "CUSTOMER", signupAt: new Date(T0).toISOString(), issuedAt: new Date(T0).toISOString(),
+  measurable: true, couponUsed: true, couponUseCount: 1, couponUseUnlinked: 0, purchases: [], conversions: {}, asOf: AT, couponOrders, ...extra });
+const fin = (...records) => aggregate(records, RANGE).cohort.financial;
+
+test("K-5 #1 non-coupon first purchase, then a coupon repeat: first purchase and coupon order stay apart", async () => {
+  const db = store();
+  const m = { id: "cust1", signup: T0, orders: [order("cust1", T0 + DAY, { pay: 100000 }), order("cust1", T0 + 3 * DAY, { pay: 90000, coupon: 10000 })] };
+  m.use = m.orders[1].order_id;
+  await run(db, world([m]).up, T0 + 5 * DAY);
+  const agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 5 * DAY).toISOString() })), RANGE);
+  assert.deepEqual([agg.cohort.firstPurchaseAmountConfirmedSubtotal, agg.cohort.couponOrderPaid.paidAmountConfirmedSubtotal], [100000, 90000]);
+  const f = agg.cohort.financial;
+  assert.deepEqual([f.historicalCouponOrders, f.validCouponOrders, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.status], [1, 1, 90000, 10000, "COMPLETE"]);
+  assert.equal(loadRecords(db)[0].couponOrders[0].hash, orderHash(m.use), "order kept as a hash only");
+  assert.ok(!JSON.stringify(loadRecords(db)).includes(m.use), "no order ID stored");
+});
+
+test("K-5 #2 ledger and order coupon rows disagree: UNVERIFIED, no confirmed discount", async () => {
+  const db = store();
+  const m = { id: "cust1", signup: T0, orders: [order("cust1", T0 + DAY, { pay: 90000, coupon: 10000 })] };
+  m.use = m.orders[0].order_id;
+  const w = world([m]);
+  const get = w.up.getCouponJson;
+  w.up.getCouponJson = async (path, p) => path === "/api/coupon-director/orders/coupons"
+    ? { coupons: rowsFor(m.orders[0], "10000", "9999999999") } : get(path, p);
+  await run(db, w.up, T0 + 5 * DAY);
+  const agg = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 5 * DAY).toISOString() })), RANGE);
+  assert.equal(agg.cohort.financial.status, "UNVERIFIED");
+  assert.equal(agg.financialStatus, "UNVERIFIED");
+  assert.equal(agg.cohort.financial.discountBurdenConfirmedSubtotal, null, "nothing confirmed: no figure, not 0");
+});
+
+test("K-5 #3 coupon discount unknown: paid confirmed, discount null, PARTIAL", () => {
+  const o = claimFree(order("cust9", T0 + DAY, { pay: 90000, coupon: 10000 }));
+  const e = couponOrderFinance(o, null);
+  assert.deepEqual([e.state, e.paid, e.discount, e.initialDiscount], ["VALID", 90000, null, null]);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.status, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenUnconfirmedOrders], ["PARTIAL", 90000, 1]);
+});
+
+test("K-5 #4 partial refund complete: paid = initial - refund, discount = initial - claimed coupon discount", () => {
+  const o = partial();
+  const e = couponOrderFinance(o, discOf(o));
+  assert.deepEqual([e.state, e.initialPaid, e.paid, e.initialDiscount, e.discount, e.reason], ["PARTIAL_CLAIM", 90000, 54000, 10000, 6000, null]);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.partialClaimOrders, f.validCouponOrders, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.status], [1, 1, 54000, 6000, "COMPLETE"]);
+});
+
+test("K-5 #5 full refund complete: 0 paid, 0 discount, kept in history, out of valid orders and members", () => {
+  const o = full();
+  const e = couponOrderFinance(o, discOf(o));
+  assert.deepEqual([e.state, e.paid, e.discount, e.initialDiscount], ["FULL_CLAIM", 0, 0, 10000]);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.historicalCouponOrders, f.historicalCouponMembers, f.validCouponOrders, f.validCouponMembers, f.fullClaimOrders, f.status], [1, 1, 0, 0, 1, "COMPLETE"]);
+});
+
+test("K-5 #6 coupon restored after a full cancel and used again: old order 0, new order counted, no double count", async () => {
+  const db = store();
+  const a = order("cust1", T0 + DAY, { pay: 90000, coupon: 10000 });
+  const m = { id: "cust1", signup: T0, orders: [a], use: a.order_id };
+  const w = world([m]);
+  await run(db, w.up, T0 + 2 * DAY);
+  assert.equal(loadRecords(db)[0].couponOrders[0].state, "VALID");
+  // A fully canceled and refunded; the coupon comes back and is used on B.
+  Object.assign(a, full(), { order_id: a.order_id, member_id: "cust1", order_date: a.order_date });
+  a.items = [{ order_item_code: `${a.order_id}-01`, order_status: "C40" }];
+  const b = order("cust1", T0 + 6 * DAY, { pay: 45000, coupon: 5000 });
+  m.orders.push(b);
+  m.use = b.order_id;
+  await run(db, w.up, T0 + 8 * DAY);
+  const orders = loadRecords(db)[0].couponOrders;
+  assert.deepEqual(orders.map(e => [e.linked, e.state]), [[false, "FULL_CLAIM"], [true, "VALID"]]);
+  const f = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + 8 * DAY).toISOString() })), RANGE).cohort.financial;
+  assert.deepEqual([f.historicalCouponOrders, f.validCouponOrders, f.validCouponMembers, f.fullClaimOrders, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal],
+    [2, 1, 1, 1, 45000, 5000]);
+  await run(db, w.up, T0 + 15 * DAY); // re-collection: same orders, no duplicate
+  assert.equal(loadRecords(db)[0].couponOrders.length, 2);
+});
+
+test("K-5 #7 refund in progress: not a refund; amounts null, order still valid, PARTIAL", () => {
+  const o = partial({ refundStatus: "F" });
+  const e = couponOrderFinance(o, discOf(o));
+  assert.deepEqual([e.state, e.paid, e.discount, e.reason], ["CLAIM_IN_PROGRESS", null, null, "CLAIM_NOT_COMPLETE"]);
+  const c = full();
+  c.refunds[0].status = "F";
+  assert.deepEqual([couponOrderFinance(c, discOf(c)).state, couponOrderFinance(c, discOf(c)).paid], ["CLAIM_IN_PROGRESS", null], "canceled T but refund not done");
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.validCouponOrders, f.claimInProgressOrders, f.status], [1, 1, "PARTIAL"]);
+});
+
+test("K-5 #8 refund amount mismatch: paid null, discount judged on its own", () => {
+  const o = partial({ refund: "30000" });
+  const e = couponOrderFinance(o, discOf(o));
+  assert.deepEqual([e.state, e.paid, e.discount, e.reason], ["PARTIAL_CLAIM", null, 6000, "REFUND_AMOUNT_MISMATCH"]);
+  assert.equal(fin(rec([{ hash: "h", ...e }])).status, "PARTIAL");
+});
+
+test("K-5 #9 claim withdrawn: amounts null", () => {
+  const o = partial({ undone: "T" });
+  const e = couponOrderFinance(o, discOf(o));
+  assert.deepEqual([e.paid, e.discount, e.reason], [null, null, "CLAIM_WITHDRAWN"]);
+});
+
+test("K-5 regressions: missing refund fields, point incentive apart, test members out, merge keeps history", () => {
+  const o = partial({ refunds: false });
+  assert.deepEqual([couponOrderFinance(o, discOf(o)).paid, couponOrderFinance(o, discOf(o)).reason], [null, "CLAIM_DETAIL_UNREAD"]);
+  assert.equal(couponOrderFinance(null, null).state, "UNREAD");
+  const v = claimFree(order("cust9", T0 + DAY, { pay: 90000, coupon: 10000 }));
+  v.actual_order_amount.point_incentive_amount = "900";
+  const e = couponOrderFinance(v, discOf(v));
+  const f = fin(rec([{ hash: "h", ...e }]), rec([{ hash: "t", ...e }], { classification: "TEST" }));
+  assert.deepEqual([f.pointIncentiveSubtotal, f.discountBurdenConfirmedSubtotal, f.historicalCouponOrders], [900, 10000, 1], "적립 예정액 apart; test member out");
+  assert.deepEqual(mergeCouponOrders([{ hash: "a", state: "FULL_CLAIM" }], [{ hash: "b", state: "VALID" }, { hash: "b", state: "VALID" }]).map(x => [x.hash, x.linked]), [["a", false], ["b", true]]);
+  assert.equal(fin(rec([{ hash: "h", ...e }], { couponUseUnlinked: 1 })).status, "UNVERIFIED", "a use without a linked order");
+});
+
+// ---- STEP 07-K-5-R-5-B: unconfirmed is null (not 0); full and partial claims need their own source -----------------
+const v2o = (hash, paid, disc, state = "VALID") => ({ hash, current: true, state, initialPaid: paid, paid, paidExShipping: paid, initialDiscount: disc, discount: disc, pointIncentive: 0 });
+const v1rec = memberId => { const { couponOrders: _, couponUseUnlinked: __, ...r } = rec([], { memberId, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 90000, coupon: true }] }); return r; };
+const money = f => [f.initialPaidConfirmedSubtotal, f.paidAfterClaimsConfirmedSubtotal, f.paidExShippingConfirmedSubtotal, f.initialDiscountConfirmedSubtotal, f.discountBurdenConfirmedSubtotal];
+
+test("R-5-B ①: v1-only coupon members: every confirmed figure null, counts null, no guessed order count", () => {
+  const f = fin(v1rec("a"), v1rec("b"));
+  assert.deepEqual(money(f), [null, null, null, null, null]);
+  assert.deepEqual([f.validCouponOrders, f.validCouponMembers, f.membersWithoutFinance, f.paidAfterClaimsUnconfirmedOrders, f.discountBurdenUnconfirmedOrders, f.status],
+    [null, null, 2, 0, 0, "UNVERIFIED"], "v1 members stay in membersWithoutFinance, never added to the order counts");
+});
+
+test("R-5-B ①: v1 and v2 mixed: the confirmed v2 subtotal stays, the v1 member is its own indicator", () => {
+  const f = fin(v1rec("a"), rec([v2o("h", 81000, 9000)], { memberId: "b" }));
+  assert.deepEqual(money(f), [81000, 81000, 81000, 9000, 9000]);
+  assert.deepEqual([f.membersWithoutFinance, f.paidAfterClaimsUnconfirmedOrders, f.validCouponOrders, f.status], [1, 0, null, "UNVERIFIED"]);
+});
+
+test("R-5-B ①: attribution undecided only: null figures and null counts; indicators not double-counted", () => {
+  const r = fin(rec([], { memberId: "a", couponUsed: null, couponUseCount: 0 }), rec([], { memberId: "b", couponUseUnlinked: 1 }),
+    rec([], { memberId: "c", couponUseCount: 0, couponUsed: false, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 50000, coupon: null }] }));
+  const all = aggregate([rec([], { memberId: "a", couponUsed: null, couponUseCount: 0 }), rec([], { memberId: "b", couponUseUnlinked: 1 }),
+    rec([], { memberId: "c", couponUseCount: 0, couponUsed: false, purchases: [{ at: new Date(T0 + DAY).toISOString(), amount: 50000, coupon: null }] })], RANGE).cohort;
+  assert.deepEqual(money(r), [null, null, null, null, null]);
+  assert.deepEqual([r.validCouponOrders, r.validCouponMembers, r.paidAfterClaimsUnconfirmedOrders, r.status], [null, null, 0, "UNVERIFIED"]);
+  // One use without an attributed order (b) and one undecided purchase (c): each counted once, in its own indicator.
+  assert.deepEqual([all.couponOrderPaid.usesWithoutAttributedOrder, all.couponOrderPaid.attributionUnverifiedOrders], [1, 1]);
+});
+
+test("R-5-B ①: real 0 stays 0: no-use members, and a full refund confirmed by its source", () => {
+  assert.deepEqual(money(fin(rec([], { memberId: "a", couponUsed: false, couponUseCount: 0 }), rec([], { memberId: "b", couponUsed: false, couponUseCount: 0 }))), [0, 0, 0, 0, 0]);
+  const e = couponOrderFinance(full(), 10000);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.paidExShippingConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.status], [0, 0, 0, "COMPLETE"]);
+});
+
+test("R-5-B ③: full cancel: paid 0 only when refunds equal the initial payment and the actual payment is 0", () => {
+  const p = (mut = o => o) => { const e = couponOrderFinance(mut(full()), 10000); return [e.state, e.paid, e.paidExShipping, e.discount, e.reason]; };
+  assert.deepEqual(p(), ["FULL_CLAIM", 0, 0, 0, null], "90,000 of 90,000 refunded");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "50000" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "50,000 of 90,000");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "refund amount missing");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "40000" }, { status: "T", refund_amount: "40000" }] })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "refunds add up to 80,000");
+  assert.deepEqual(p(o => ({ ...o, actual_order_amount: { payment_amount: "40000", coupon_discount_price: "0" } })), ["FULL_CLAIM", null, null, 0, "REFUND_AMOUNT_MISMATCH"], "actual payment not 0");
+});
+
+test("R-5-B ③: full cancel: discount 0 only with claims whose coupon discount equals the initial and 0 actual; paid and discount apart", () => {
+  const p = (mut = o => o) => { const e = couponOrderFinance(mut(full()), 10000); return [e.state, e.paid, e.discount, e.reason]; };
+  assert.deepEqual(p(o => ({ ...o, cancellation: [], return: [] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "no claim record: paid only");
+  assert.deepEqual(p(o => ({ ...o, cancellation: [{ undone: "F", coupon_discount_amount: "3000" }] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "claimed 3,000 of 10,000");
+  assert.deepEqual(p(o => ({ ...o, actual_order_amount: { payment_amount: "0", coupon_discount_price: "10000" } })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "actual coupon discount left");
+  assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "50000" }] })), ["FULL_CLAIM", null, 0, "REFUND_AMOUNT_MISMATCH"], "discount only");
+  const f = fin(rec([{ hash: "h", ...couponOrderFinance({ ...full(), cancellation: [], return: [] }, 10000) }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.discountBurdenUnconfirmedOrders, f.validCouponOrders, f.status], [0, null, 1, 0, "PARTIAL"]);
+});
+
+test("R-5-B ③: partial cancel: discount needs a claim and must equal the actual coupon discount; paid check unchanged", () => {
+  const e = mut => { const o = partial(); mut(o); return couponOrderFinance(o, 10000); };
+  const none = e(o => { o.cancellation = []; });
+  assert.deepEqual([none.state, none.paid, none.discount, none.reason], ["PARTIAL_CLAIM", 54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "no claim: never the full initial discount");
+  const off = e(o => { o.actual_order_amount.coupon_discount_price = "8000"; });
+  assert.deepEqual([off.paid, off.discount, off.reason], [54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "10,000 - 4,000 = 6,000 is not the actual 8,000");
+  const bad = e(o => { o.refunds[0].refund_amount = "30000"; });
+  assert.deepEqual([bad.paid, bad.discount, bad.reason], [null, 6000, "REFUND_AMOUNT_MISMATCH"], "paid and discount judged apart");
 });
