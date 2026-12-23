@@ -143,7 +143,31 @@ export function isDue(row, now) {
   const last = Date.parse(row.last_read_at);
   const anchor = timeOf(row.signup_at) ?? Math.min(...issues.map(i => Date.parse(i.issuedAt)));
   if (row.status === "FINAL" || last >= anchor + MILESTONES.at(-1) * DAY) return now - last >= RECONCILE_DAYS * DAY || (last < anchor + RECONCILE_UNTIL_DAYS * DAY && now >= anchor + RECONCILE_UNTIL_DAYS * DAY);
-  return MILESTONES.some(d => anchor + d * DAY > last && anchor + d * DAY <= now);
+  return MILESTONES.some(d => anchor + d * DAY > last && anchor + d * DAY <= now) || recheckUndecided(row, anchor, last, now);
+}
+
+// STEP 07-J-9-D: before the first milestone (D+7), an OPEN member whose stored record left a coupon order unattributed,
+// a coupon use without an attributed order, or a use's discount unconfirmed is read again once per KST day (a calendar
+// day, not 24 h, so a run a few seconds earlier than yesterday's still reads). With the once-a-day scheduler that is at
+// most 6 extra reads per member; from D+7 the milestone schedule takes over. A failed or kept read (readLostDecided)
+// keeps last_read_at, so the member stays due at the next run.
+// Refund or net-sales status alone is never a reason (STEP 07-K).
+function recheckUndecided(row, anchor, last, now) {
+  if (row.status !== "OPEN" || !row.doc || now >= anchor + MILESTONES[0] * DAY || kstDay(now) <= kstDay(last)) return false;
+  const d = JSON.parse(row.doc), buys = d.purchases ?? [];
+  return buys.some(p => p.coupon === null) || (d.discountUnconfirmedUses ?? 0) > 0 ||
+    (d.couponUseCount ?? 0) > buys.filter(p => p.coupon === true).length;
+}
+
+// STEP 07-J-9-D-3-A: a stored record is not replaced by a read that failed part-way: the order history is no longer
+// complete, a coupon order or its coupon rows went unread (STEP 3), or a purchase whose coupon attribution was decided
+// is now undecided. The stored record and last_read_at stay, so the member stays due; the run is PARTIAL
+// (MEMBER_READ_PARTIAL) and the kept record keeps its own last_read_at. A complete read replaces the record as before
+// (cancels and changes included). A member without a stored record is written as before.
+function readLostDecided(old, rec, issues) {
+  if (old.historyComplete === true && rec.historyComplete !== true) return true;
+  if (issues.some(i => i.link === "ORDER_UNREAD" || i.detail === "DETAIL_UNREAD")) return true;
+  return (old.purchases ?? []).some(p => p.coupon !== null && rec.purchases.find(q => q.at === p.at)?.coupon === null);
 }
 
 // One member's record from the CRM member (computeCrmConversion internal) and the STEP 3 issues of that member.
@@ -363,6 +387,7 @@ export async function collectWelcome({ db, up, now = Date.now, testMembers = DEF
         const m = crm.internal.members.find(x => x.memberId === b.member_id) ?? null;
         const rec = memberRecord({ memberId: b.member_id, issueNos: b.issues.map(i => i.issueNo), signupAt: b.signup_at, crm: m,
           issues: issues.filter(i => i.memberId === b.member_id), ledgerRows: rows.filter(r => String(r.member_id) === b.member_id), asOf });
+        if (b.doc && readLostDecided(JSON.parse(b.doc), rec, issues.filter(i => i.memberId === b.member_id))) { reasons.push("MEMBER_READ_PARTIAL"); continue; }
         db.prepare("UPDATE welcome_members SET doc = ?, status = ?, last_read_at = ? WHERE member_id = ?").run(JSON.stringify(rec), rec.status, asOf, b.member_id);
         read++;
       }
