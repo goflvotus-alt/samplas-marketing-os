@@ -56,7 +56,8 @@ test("one customer order (210,000 at 50% = 105,000; coupon 10,500; paid 94,500):
   assert.equal(r.completeness, "COMPLETE");
   assert.deepEqual([p.usedCouponCount, p.uniqueCouponUsers, p.couponUsageRate, p.linkedCouponOrderCount, p.validCouponOrderCount, p.uniqueCouponOrderCustomers],
     [1, 1, 0.1, 1, 1, 1]);
-  assert.deepEqual([p.couponOrderPaidAmount, p.couponOrderNetSales, p.actualCouponDiscountAmount, p.verifiedRefundAmount], [94500, 94500, 10500, 0]);
+  // STEP 07-J-9-B-1: no verified refund source, so net sales and refund stay null; paid and discount stay confirmed.
+  assert.deepEqual([p.couponOrderPaidAmount, p.couponOrderNetSales, p.actualCouponDiscountAmount, p.verifiedRefundAmount], [94500, null, 10500, null]);
 });
 
 test("several customers, another coupon on the same item, discount not equal to 10%: only this coupon's amount counts", () => {

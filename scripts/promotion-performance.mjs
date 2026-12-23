@@ -14,6 +14,14 @@ export const CALC_VERSION = "coupon-usage-v1";
 export const FINANCIAL_METHOD = "UNVERIFIED_NO_LIVE_COUPON_ORDER";
 const ORDER_ID = /^\d{8}-\d{7}$/;
 const ISSUE_NO = /^\d{1,30}$/;
+// Coupon number of a /orders/coupons row. Live check 2026-12-23 (4 WELCOME orders): Cafe24 sends coupon_code, not
+// coupon_no; fixtures and other sources send coupon_no. Digit strings only (a 19-digit number loses precision as a JS
+// Number, so a number type is refused). A value given but invalid, or both given and different: null (unverified).
+export function rowCouponNo(r) {
+  const given = [r?.coupon_no, r?.coupon_code].filter(v => v !== undefined && v !== null && v !== "");
+  if (!given.length || given.some(v => typeof v !== "string" || !ISSUE_NO.test(v))) return null;
+  return given.every(v => v === given[0]) ? given[0] : null;
+}
 const DETAIL_PAGE = 100; // /orders/coupons request limit; a full page is not a complete read
 const timeOf = v => typeof v === "string" && v && Number.isFinite(Date.parse(v)) ? Date.parse(v) : typeof v === "number" && Number.isFinite(v) ? v : null;
 const iso = t => new Date(t).toISOString();
@@ -62,7 +70,7 @@ const validOrderShape = o => o && typeof o === "object" && typeof o.order_id ===
 
 // The campaign coupon's own discount in one order, from /orders/coupons:
 // - every row with an order_id must name this order, and every row must name one of this order's items;
-// - a row without an order item (order-level coupon) is not attributable until the live contract is checked;
+// - a row without an order item (order-level coupon) only as the single row of the order (see below);
 // - this coupon's rows only (other coupons never added); a row repeated as is counts once; two different rows of this
 //   coupon for one item are a conflict;
 // - all coupon rows of the order (any coupon) must add up to the order-level coupon discount, which must be the same
@@ -74,12 +82,22 @@ function couponDetail(read, couponNo, order, orderId) {
   const seen = new Map();
   for (const r of read.rows) {
     if (r?.order_id != null && String(r.order_id) !== orderId) return { detail: "COUPON_DETAIL_MISMATCH", discount: null, inconsistent: true };
+    const no = rowCouponNo(r);
+    if (no === null) return { detail: "AMOUNT_UNVERIFIED", discount: null };
     const item = typeof r?.order_item_code === "string" ? r.order_item_code : "";
-    if (!item) return { detail: "AMOUNT_UNVERIFIED", discount: null };
+    if (!item) {
+      // Order-level coupon (live shape 2026-12-23: order_item_code null, coupon_value_final null, amount in
+      // coupon_value). Confirmed only as the order's single coupon row, with every item's coupon_discount_price an
+      // explicit 0 (not allocated to items; a missing item value is not 0). Mixed, repeated or item rows: unverified.
+      if (r.order_item_code !== null || r.coupon_value_final !== null || read.rows.length !== 1 ||
+        !order.items.every(i => strictMoney(i.coupon_discount_price) === 0)) return { detail: "AMOUNT_UNVERIFIED", discount: null };
+      seen.set(`${no}:`, { coupon: no, value: strictMoney(r.coupon_value) });
+      continue;
+    }
     if (!items.has(item)) return { detail: "COUPON_DETAIL_MISMATCH", discount: null, inconsistent: true };
-    const key = `${String(r.coupon_no ?? "")}:${item}`, text = JSON.stringify(r.coupon_value_final ?? null);
+    const key = `${no}:${item}`, text = JSON.stringify(r.coupon_value_final ?? null);
     if (seen.has(key) && seen.get(key).text !== text) return { detail: "AMOUNT_UNVERIFIED", discount: null };
-    seen.set(key, { coupon: String(r.coupon_no ?? ""), text, value: strictMoney(r.coupon_value_final) });
+    seen.set(key, { coupon: no, text, value: strictMoney(r.coupon_value_final) });
   }
   const rows = [...seen.values()];
   if (!rows.some(r => r.coupon === couponNo)) return { detail: "COUPON_DETAIL_MISMATCH", discount: null };
@@ -192,7 +210,10 @@ export function computeCouponPerformance({ couponNo, audience, ledger, orders = 
   // Money totals only when every used issue resolved to a read order with a decided state and a confirmed detail.
   const resolved = usageKnown && !unlinked && !orderUnread && !notFound && !idMismatch && !memberMismatch && unverifiedOrders === 0;
   const validPaid = sum(valid.map(o => cafe24OrderAmount(o.paid)));
-  const noClaims = orderRows.every(o => o.state === "VALID" || o.state === "UNPAID");
+  // Refund net needs a verified refund source. None is read here (no claim rows is not a refund of 0), so net sales and
+  // refund stay null whenever a coupon order exists; with no linked order both are 0 by definition.
+  // ponytail: no refund source read in STEP 3; gate on it when a verified refund read exists (STEP 07-K).
+  const refundVerified = resolved && orderRows.length === 0;
   const payload = {
     couponNo,
     issuedCouponCount: customers.length,
@@ -213,10 +234,10 @@ export function computeCouponPerformance({ couponNo, audience, ledger, orders = 
     // cover VALID orders only: a canceled order's discount is left out, not asserted as 0.
     couponOrderPaidAmount: resolved ? validPaid : null,
     couponOrderPaidAmountConfirmedSubtotal: usageKnown ? sum(valid.filter(o => o.detail === "CONFIRMED").map(o => cafe24OrderAmount(o.paid))) : null,
-    couponOrderNetSales: resolved && noClaims ? validPaid : null,
+    couponOrderNetSales: refundVerified ? validPaid : null,
     actualCouponDiscountAmount: resolved ? sum(valid.map(o => o.discount)) : null,
     amountScope: "VALID_ORDERS_ONLY",
-    verifiedRefundAmount: resolved && noClaims ? 0 : null,
+    verifiedRefundAmount: refundVerified ? 0 : null,
     financialMethod: FINANCIAL_METHOD,
     readTiming,
     collectedAt: iso(read)
