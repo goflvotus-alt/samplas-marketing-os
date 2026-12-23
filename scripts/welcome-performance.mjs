@@ -19,6 +19,10 @@
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cafe24OrderAmount } from "./cafe24-order-amount.mjs";
+import { CLAIM_EMBED } from "./coupon-read-api.mjs";
+import { strictMoney } from "./promotion-performance.mjs";
 import { storePaths } from "./promotion-analytics-ops.mjs";
 import { collectCrmConversion } from "./promotion-crm-performance.mjs";
 import { getCampaign, openAnalyticsStore, registerCampaign, saveSnapshot, tx } from "./promotion-analytics.mjs";
@@ -29,7 +33,10 @@ export const WELCOME = {
   campaignId: "welcome-signup", couponNo: "6087075958800001339", startAt: "2026-12-18T15:00:00.000Z", // 2026-12-19 00:00 KST
   campaignName: "WELCOME signup coupon", campaignType: "SIGNUP", primaryKpi: "signup cohort D+30 purchase conversion"
 };
-export const CALC_VERSION = "welcome-cohort-v1";
+export const CALC_VERSION = "welcome-cohort-v2"; // v2 (STEP 07-K-5): coupon order financial figures
+export const CALC_VERSIONS = ["welcome-cohort-v1", CALC_VERSION]; // stored snapshots stay readable
+// No real WELCOME coupon transaction has been checked against Cafe24 yet: local tests never make this VERIFIED.
+export const LIVE_VERIFICATION = "UNVERIFIED";
 export const SOURCE = "welcome-performance (cafe24 GET via coupon-director and member-director gateways)";
 export const WINDOWS = [7, 14, 30, 60, 90];
 export const SETTLE_DAYS = 30; // after D+90, cancels/refunds keep being re-read this long before a member is FINAL
@@ -167,12 +174,84 @@ function recheckUndecided(row, anchor, last, now) {
 function readLostDecided(old, rec, issues) {
   if (old.historyComplete === true && rec.historyComplete !== true) return true;
   if (issues.some(i => i.link === "ORDER_UNREAD" || i.detail === "DETAIL_UNREAD")) return true;
-  return (old.purchases ?? []).some(p => p.coupon !== null && rec.purchases.find(q => q.at === p.at)?.coupon === null);
+  // Compared per purchase time as a multiset: two orders in the same second are two entries, never one.
+  const decided = rec.purchases.filter(q => q.coupon !== null).map(q => q.at);
+  return (old.purchases ?? []).filter(p => p.coupon !== null).some(p => {
+    const i = decided.indexOf(p.at);
+    if (i >= 0) { decided.splice(i, 1); return false; }
+    return rec.purchases.some(q => q.at === p.at); // still listed but undecided now; a canceled order is no longer listed
+  });
+}
+
+// ---- Coupon order financial figures (STEP 07-K-5, CRM common rules; reusable by any coupon campaign) ------------------
+// order: GET /orders/{id} detail read with CLAIM_EMBED (or the plain items read when that read failed: no claim arrays).
+// initialDiscount: the STEP 3 confirmed discount of this coupon on the order (couponDetail, PR #146: coupon_code rows,
+//   order-level rows), or the value stored when the order was last confirmed; accepted only when it still equals the
+//   initial coupon_discount_price. No coupon row is parsed here.
+// - VALID (canceled F, all items N): needs the claim arrays read (no active claim, no refund): a missing claim read is
+//   CLAIM_DETAIL_UNREAD with paid and discount null (no claim record read is not a refund of 0). Then paid = actual
+//   payment_amount when it equals cafe24OrderAmount; discount = initial discount when the actual coupon discount is
+//   unchanged. Never subtracts the discount again from the payment.
+// - FULL_CLAIM (canceled T): only when completion is proven (every item C40/R40, no withdrawn claim, every refund T):
+//   paid 0, discount 0. Otherwise CLAIM_IN_PROGRESS with null amounts (an in-progress refund is not a refund).
+// - PARTIAL_CLAIM (canceled M): paid = initial payment - refunds, only when every claimed item is complete, every refund
+//   is T, no claim is withdrawn and that equals the actual payment_amount. Discount = initial - claimed coupon discount
+//   when every claim gives it. Paid and discount are judged separately: one can be null while the other is confirmed.
+// The claim and refund field names follow the Cafe24 docs (2026-12-01); not live-verified, a missing array reads unread.
+const DONE = /^[CR]40$/;
+const total = xs => (xs.every(x => x !== null) ? xs.reduce((a, b) => a + b, 0) : null);
+export const orderHash = id => createHash("sha256").update(String(id)).digest("hex");
+export function couponOrderFinance(order, initialDiscount) {
+  const out = { state: "UNREAD", reason: null, initialPaid: null, paid: null, paidExShipping: null, initialDiscount: null, discount: null, pointIncentive: null };
+  const o = order;
+  if (!o || !Array.isArray(o.items) || !o.items.length) return { ...out, reason: "DETAIL_UNREAD" };
+  const ini = o.initial_order_amount ?? {}, act = o.actual_order_amount ?? {};
+  out.initialPaid = strictMoney(ini.payment_amount);
+  out.pointIncentive = strictMoney(act.point_incentive_amount); // 적립 예정액: shown apart, never a discount cost
+  const iniDisc = strictMoney(ini.coupon_discount_price);
+  out.initialDiscount = typeof initialDiscount === "number" && iniDisc === initialDiscount ? iniDisc : null;
+  if (out.initialDiscount === null) out.reason = "COUPON_DISCOUNT_UNCONFIRMED";
+  if (o.paid !== "T") return { ...out, state: "UNPAID" };
+  const codes = o.items.map(i => String(i.order_status ?? ""));
+  if (o.canceled === "F") {
+    if (!codes.every(c => /^N\d\d$/.test(c))) return { ...out, state: "CLAIM_IN_PROGRESS" };
+    if (![o.cancellation, o.return, o.refunds].every(Array.isArray)) return { ...out, state: "VALID", reason: "CLAIM_DETAIL_UNREAD" };
+    if ([...o.cancellation, ...o.return].some(c => c?.undone !== "T") || o.refunds.length) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_PRESENT" };
+    const paid = strictMoney(act.payment_amount), ship = strictMoney(act.shipping_fee);
+    out.paid = paid !== null && cafe24OrderAmount(o) === paid ? paid : null;
+    out.paidExShipping = out.paid !== null && ship !== null ? out.paid - ship : null;
+    out.discount = out.initialDiscount !== null && strictMoney(act.coupon_discount_price) === out.initialDiscount ? out.initialDiscount : null;
+    return { ...out, state: "VALID", reason: out.paid === null ? "AMOUNT_UNCONFIRMED" : out.reason };
+  }
+  const claims = [o.cancellation, o.return];
+  if (!claims.every(Array.isArray) || !Array.isArray(o.refunds)) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_DETAIL_UNREAD" };
+  const all = claims.flat();
+  if (all.some(c => c?.undone === "T")) return { ...out, state: o.canceled === "T" ? "CLAIM_IN_PROGRESS" : "PARTIAL_CLAIM", reason: "CLAIM_WITHDRAWN" };
+  const claimed = codes.filter(c => !c.startsWith("N"));
+  const refunded = o.refunds.length ? o.refunds.every(r => r?.status === "T") : out.initialPaid === 0;
+  if (!claimed.length || !claimed.every(c => DONE.test(c)) || !refunded) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_NOT_COMPLETE" };
+  if (o.canceled === "T") {
+    if (claimed.length !== codes.length) return { ...out, state: "CLAIM_IN_PROGRESS", reason: "CLAIM_NOT_COMPLETE" };
+    return { ...out, state: "FULL_CLAIM", reason: null, paid: 0, paidExShipping: 0, discount: 0 };
+  }
+  if (o.canceled !== "M") return { ...out, reason: "STATE_UNVERIFIED" };
+  const refund = total(o.refunds.map(r => strictMoney(r?.refund_amount)));
+  const left = out.initialPaid !== null && refund !== null ? out.initialPaid - refund : null;
+  out.paid = left !== null && left === strictMoney(act.payment_amount) ? left : null;
+  const claimDisc = total(all.map(c => strictMoney(c?.coupon_discount_amount)));
+  out.discount = out.initialDiscount !== null && claimDisc !== null && claimDisc <= out.initialDiscount ? out.initialDiscount - claimDisc : null;
+  return { ...out, state: "PARTIAL_CLAIM", reason: out.paid === null ? "REFUND_AMOUNT_MISMATCH" : out.discount === null ? "COUPON_DISCOUNT_UNCONFIRMED" : null };
+}
+// Coupon-use orders of one member, by order hash (no order ID stored). Orders linked now are recomputed; a stored order
+// no longer linked (coupon restored, then used again) is kept as last read: history is never deleted or invented.
+export function mergeCouponOrders(previous = [], current = []) {
+  const now = new Map(current.map(e => [e.hash, { ...e, linked: true }]));
+  return [...previous.filter(e => !now.has(e.hash)).map(e => ({ ...e, linked: false })), ...now.values()];
 }
 
 // One member's record from the CRM member (computeCrmConversion internal) and the STEP 3 issues of that member.
 // No order IDs are kept: purchases are { at, amount, coupon }.
-export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], ledgerRows = [], asOf }) {
+export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], ledgerRows = [], asOf, couponOrders = [] }) {
   const point = timeOf(asOf);
   const signup = timeOf(signupAt);
   const issuedAt = Math.min(...ledgerRows.map(r => timeOf(r.issued_date)).filter(t => t !== null));
@@ -203,6 +282,7 @@ export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], l
   return {
     memberId, issueNos, signupAt: signup === null ? null : iso(signup), issuedAt: Number.isFinite(issuedAt) ? iso(issuedAt) : null, measurable,
     couponUsed, couponUseCount: used.length, couponUsedAt: usedAt === null ? null : iso(usedAt),
+    couponUseUnlinked: used.filter(i => i.link !== "LINKED").length, couponOrders,
     discountConfirmedSubtotal: confirmedDiscounts.reduce((a, b) => a + b, 0), discountUnconfirmedUses: used.length - confirmedDiscounts.length,
     purchases: buys.map(o => ({ at: iso(o.at), amount: o.amount ?? null, coupon: o.attribution === "CAMPAIGN_COUPON_ORDER" ? true : o.attribution === "NO_CAMPAIGN_COUPON_ORDER" ? false : null })),
     firstPurchaseAt: first ? iso(first.at) : null, firstPurchaseAmount: first?.amount ?? null,
@@ -216,7 +296,9 @@ export function memberRecord({ memberId, issueNos, signupAt, crm, issues = [], l
 // KST day is in [from, to], over all customer members. Same definitions for every period, so months add up to quarters.
 const inDay = (t, from, to) => t !== null && kstDay(t) >= from && kstDay(t) <= to;
 const ratio = (n, d) => (d ? n / d : null);
-export function aggregate(records, { from, to }) {
+// keptMembers (collectWelcome): members whose stored record a part-failed read kept this run (PR #147). Their stored
+// finance is the last confirmed one, not this run's: outside every current subtotal and count, like PAST_ORDER_UNREAD.
+export function aggregate(records, { from, to }, { keptMembers = new Set() } = {}) {
   const cust = records.filter(r => r.classification !== "TEST");
   const cohort = cust.filter(r => inDay(timeOf(r.signupAt ?? r.issuedAt), from, to));
   // D+n: denominator = measurable members whose D+n has passed at asOf. A member matured since its last read, or
@@ -259,6 +341,40 @@ export function aggregate(records, { from, to }) {
   const firstPurchaseRateToDate = { firstPurchaseMembers: firsts.length, members: cohort.length, undecidedMembers: undecidedBuyers,
     rate: cohort.length && !undecidedBuyers ? firsts.length / cohort.length : null,
     status: !cohort.length ? "NO_MEMBERS" : undecidedBuyers ? "PARTIAL" : "COMPLETE" };
+  // Coupon order finance (cohort): all coupon-use orders ever stored (history), valid = not fully claimed.
+  // current: read on the member's last read; current false (PAST_ORDER_UNREAD) is history only, outside every current
+  // subtotal and count, and keeps the status open.
+  const keptN = cohort.filter(r => keptMembers.has(r.memberId)).length;
+  const all = cohort.flatMap(r => keptMembers.has(r.memberId) ? (r.couponOrders ?? []).map(e => ({ ...e, current: false })) : r.couponOrders ?? []);
+  const entries = all.filter(e => e.current !== false), pastUnread = all.length - entries.length; // stale: past unread + kept
+  const keptOrders = cohort.filter(r => keptMembers.has(r.memberId)).flatMap(r => r.couponOrders ?? []).length;
+  const valid = entries.filter(e => e.state !== "FULL_CLAIM" && e.state !== "UNPAID");
+  const known = (list, k) => list.map(e => e[k]).filter(v => v !== null && v !== undefined);
+  // Confirmed subtotal: null when nothing is confirmed and something is open (no figure), 0 only for a confirmed 0.
+  const sub = (list, k, open) => { const xs = known(list, k); return !xs.length && open ? null : xs.reduce((a, b) => a + b, 0); };
+  const sumOf = xs => xs.reduce((a, b) => a + b, 0);
+  // A v1 record (no couponOrders field) with a coupon use or a coupon-attributed purchase has no finance yet: open, never 0.
+  const v1Open = cohort.filter(r => !Array.isArray(r.couponOrders) && ((r.couponUseCount ?? 0) > 0 || (r.purchases ?? []).some(p => p.coupon === true))).length;
+  const attributionOpen = v1Open > 0 || cohort.some(r => r.couponUsed === null || (r.couponUseUnlinked ?? 0) > 0) || couponOrderPaid.attributionUnverifiedOrders > 0;
+  const paidOpen = entries.filter(e => e.paid === null).length + pastUnread, discOpen = entries.filter(e => e.discount === null).length + pastUnread;
+  const exShipOpen = entries.filter(e => e.paidExShipping === null).length + pastUnread;
+  const financial = {
+    historicalCouponOrders: all.length, historicalCouponMembers: cohort.filter(r => (r.couponOrders ?? []).length).length,
+    pastOrdersUnread: pastUnread - keptOrders, keptMembers: keptN, keptOrders, membersWithoutFinance: v1Open,
+    // Counts are final only with no unread or kept order, no kept member and no record without finance (else null).
+    validCouponOrders: pastUnread || v1Open || keptN ? null : valid.length,
+    validCouponMembers: pastUnread || v1Open || keptN ? null : cohort.filter(r => (r.couponOrders ?? []).some(e => valid.includes(e))).length,
+    fullClaimOrders: entries.filter(e => e.state === "FULL_CLAIM").length, partialClaimOrders: entries.filter(e => e.state === "PARTIAL_CLAIM").length,
+    claimInProgressOrders: entries.filter(e => e.state === "CLAIM_IN_PROGRESS").length,
+    initialPaidConfirmedSubtotal: sub(entries, "initialPaid", pastUnread + entries.filter(e => e.initialPaid === null).length),
+    paidAfterClaimsConfirmedSubtotal: sub(entries, "paid", paidOpen), paidAfterClaimsUnconfirmedOrders: paidOpen,
+    paidExShippingConfirmedSubtotal: sub(entries, "paidExShipping", exShipOpen), paidExShippingUnconfirmedOrders: exShipOpen,
+    initialDiscountConfirmedSubtotal: sub(entries, "initialDiscount", pastUnread + entries.filter(e => e.initialDiscount === null).length),
+    discountBurdenConfirmedSubtotal: sub(entries, "discount", discOpen), discountBurdenUnconfirmedOrders: discOpen,
+    pointIncentiveSubtotal: sumOf(known(valid, "pointIncentive")), // 적립 예정액, apart from the discount burden
+    status: attributionOpen ? "UNVERIFIED" : paidOpen || discOpen || keptN ? "PARTIAL" : "COMPLETE",
+    liveVerification: LIVE_VERIFICATION
+  };
   return {
     from, to,
     cohort: {
@@ -272,7 +388,7 @@ export function aggregate(records, { from, to }) {
       couponUserGroup: group(cohort.filter(r => r.couponUsed === true)), nonCouponUserGroup: group(cohort.filter(r => r.couponUsed === false)),
       discountConfirmedSubtotal: cohort.reduce((a, r) => a + (r.discountConfirmedSubtotal ?? 0), 0),
       discountUnconfirmedUses: cohort.reduce((a, r) => a + (r.discountUnconfirmedUses ?? 0), 0),
-      firstPurchaseRateToDate, couponOrderPaid
+      firstPurchaseRateToDate, couponOrderPaid, financial
     },
     transaction: {
       couponUses: uses.length, purchaseOrders: events.length, couponOrders: events.filter(p => p.coupon === true).length,
@@ -281,7 +397,7 @@ export function aggregate(records, { from, to }) {
       amountUnverifiedOrders: events.filter(p => p.amount === null).length
     },
     allSignupsReference: { value: null, status: "NOT_COLLECTED" }, // never the WELCOME issue count
-    financialStatus: "UNVERIFIED", netSales: null, causalLift: null
+    financialStatus: financial.status, netSales: null, causalLift: null
   };
 }
 
@@ -358,6 +474,17 @@ export async function collectWelcome({ db, up, now = Date.now, testMembers = DEF
     .sort((a, b) => (a.last_read_at ? 1 : 0) - (b.last_read_at ? 1 : 0) || String(a.last_read_at).localeCompare(String(b.last_read_at)) || a.member_id.localeCompare(b.member_id));
   const batch = due.slice(0, maxMembers);
   if (due.length > batch.length) reasons.push("BATCH_LIMIT_MORE_MEMBERS_PENDING");
+  // Order detail reads (embed=items) are kept for the finance step.
+  const details = new Map();
+  // Run-level stop: after a 429 on a claim read, no further claim read this run (next run starts clear).
+  let claimStop = false;
+  const kept = new Set();
+  const reader = { ...up, async getCouponJson(path, params) {
+    const id = path.match(/^\/api\/coupon-director\/orders\/(\d{8}-\d{7})$/)?.[1];
+    const body = await up.getCouponJson(path, params); // embed stays items: the claim detail is its own read (below)
+    if (id && body?.order) details.set(id, body.order);
+    return body;
+  } };
   const ready = [], rows = [];
   for (const b of batch) {
     const issues = JSON.parse(b.issues).filter(i => !i.missing);
@@ -378,16 +505,54 @@ export async function collectWelcome({ db, up, now = Date.now, testMembers = DEF
   let read = 0;
   if (ready.length) {
     const audience = ready.flatMap(b => b.issues.map(i => ({ couponNo: WELCOME.couponNo, issueNo: i.issueNo, memberId: b.member_id, issuedAt: i.issuedAt, expiresAt: i.expiresAt, classification: "CUSTOMER" })));
-    const crm = await collectCrmConversion(up, { campaignId: WELCOME.campaignId, audience, baselineStatus: new Map(ready.map(b => [b.member_id, "UNVERIFIED"])),
+    const crm = await collectCrmConversion(reader, { campaignId: WELCOME.campaignId, audience, baselineStatus: new Map(ready.map(b => [b.member_id, "UNVERIFIED"])),
       window: { startAt: WELCOME.startAt, endAt: asOf }, asOf, followUpDays: 0, now,
       ledgers: new Map([[WELCOME.couponNo, { ledger: { complete: true, issuedCount: rows.length, rows } }]]) });
     const issues = crm.internal.couponResults[0]?.internal.issues ?? [];
+    const recs = [];
+    for (const b of ready) {
+      const m = crm.internal.members.find(x => x.memberId === b.member_id) ?? null;
+      const own = issues.filter(i => i.memberId === b.member_id);
+      // STEP 07-K-5-R-1: the claim and refund detail is its own GET per coupon order (CLAIM_EMBED). The CRM and STEP 3
+      // reads keep embed=items, so a refused or failed claim read never blocks attribution or the member record. The
+      // gateway passes only the HTTP status (no Cafe24 message), so an unsupported embed cannot be told from another 400:
+      // no retry, no fallback request; that order's finance uses the items detail already read (no claim arrays:
+      // CLAIM_DETAIL_UNREAD, amounts null).
+      const claimRead = async id => {
+        if (!claimStop) {
+          try { const body = await up.getCouponJson(`/api/coupon-director/orders/${id}`, { shop_no: 1, embed: CLAIM_EMBED }); if (body?.order) return body.order; }
+          catch (err) {
+            if (!(err instanceof ToolError)) throw err;
+            if (err.details?.status === 429) { claimStop = true; reasons.push("COUPON_CLAIM_RATE_LIMITED"); }
+          }
+        }
+        reasons.push("COUPON_CLAIM_UNREAD");
+        return details.get(id) ?? null;
+      };
+      // Initial discount: the STEP 3 confirmed value only (couponDetail, PR #146).
+      const disc = id => own.find(i => i.orderId === id && i.detail === "CONFIRMED" && typeof i.discount === "number")?.discount ?? null;
+      const linked = [];
+      for (const id of new Set(own.filter(i => i.usage === "USED" && i.link === "LINKED").map(i => i.orderId))) {
+        linked.push({ hash: orderHash(id), current: true, ...couponOrderFinance(await claimRead(id), disc(id)) });
+      }
+      // A stored coupon order no longer linked (coupon restored after a completed cancel, then used again) is read again
+      // when the member's order list still holds it (1 GET). Not listed or not readable: kept as history (hash and last
+      // confirmed values) with current: false and PAST_ORDER_UNREAD, outside every current subtotal and count.
+      const prev = (b.doc ? JSON.parse(b.doc).couponOrders ?? [] : []).map(e => ({ ...e }));
+      const now = new Set(linked.map(e => e.hash));
+      for (const e of prev.filter(x => !now.has(x.hash))) {
+        const id = (m?.orders ?? []).map(o => o.orderId).find(x => orderHash(x) === e.hash);
+        const order = id ? await claimRead(id) : null;
+        if (!order) { Object.assign(e, { current: false, reason: "PAST_ORDER_UNREAD" }); reasons.push("PAST_ORDER_UNREAD"); continue; }
+        Object.assign(e, { current: true, ...couponOrderFinance(order, e.initialDiscount) });
+      }
+      recs.push({ b, own, rec: memberRecord({ memberId: b.member_id, issueNos: b.issues.map(i => i.issueNo), signupAt: b.signup_at, crm: m,
+        issues: own, ledgerRows: rows.filter(r => String(r.member_id) === b.member_id), asOf, couponOrders: mergeCouponOrders(prev, linked) }) });
+    }
     tx(db, () => {
-      for (const b of ready) {
-        const m = crm.internal.members.find(x => x.memberId === b.member_id) ?? null;
-        const rec = memberRecord({ memberId: b.member_id, issueNos: b.issues.map(i => i.issueNo), signupAt: b.signup_at, crm: m,
-          issues: issues.filter(i => i.memberId === b.member_id), ledgerRows: rows.filter(r => String(r.member_id) === b.member_id), asOf });
-        if (b.doc && readLostDecided(JSON.parse(b.doc), rec, issues.filter(i => i.memberId === b.member_id))) { reasons.push("MEMBER_READ_PARTIAL"); continue; }
+      for (const { b, own, rec } of recs) {
+        // PR #147: a read that failed part-way never replaces the stored record (finance included) or its last_read_at.
+        if (b.doc && readLostDecided(JSON.parse(b.doc), rec, own)) { reasons.push("MEMBER_READ_PARTIAL"); kept.add(b.member_id); continue; }
         db.prepare("UPDATE welcome_members SET doc = ?, status = ?, last_read_at = ? WHERE member_id = ?").run(JSON.stringify(rec), rec.status, asOf, b.member_id);
         read++;
       }
@@ -395,8 +560,12 @@ export async function collectWelcome({ db, up, now = Date.now, testMembers = DEF
     if (crm.readCompleteness !== "COMPLETE") reasons.push(`CRM_READ_${crm.readCompleteness}`);
   }
   const records = loadRecords(db).map(r => ({ ...r, asOf }));
-  const cumulative = aggregate(records, { from: kstDay(Date.parse(WELCOME.startAt)), to: kstDay(startedAt) });
+  const cumulative = aggregate(records, { from: kstDay(Date.parse(WELCOME.startAt)), to: kstDay(startedAt) }, { keptMembers: kept });
   const partial = reasons.some(r => r.startsWith("LEDGER") || r.startsWith("CRM_READ") || r.startsWith("MEMBER_") || r === "BATCH_LIMIT_MORE_MEMBERS_PENDING");
+  // A partial run keeps some stored records as last read (PR #147): their figures are not this run's confirmation, so
+  // the day's finance is never COMPLETE (the dashboard shows the sums only when COMPLETE).
+  const fin = cumulative.cohort.financial;
+  if (partial && fin.status === "COMPLETE") { fin.status = "PARTIAL"; cumulative.financialStatus = "PARTIAL"; }
   const readCompleteness = partial ? "PARTIAL" : "COMPLETE";
   const completeness = partial ? "PARTIAL" : reasons.length ? "UNVERIFIED" : "COMPLETE";
   saveSnapshot(db, { campaignId: WELCOME.campaignId, point: `DAILY:${kstDay(startedAt)}`, calcVersion: CALC_VERSION, asOf, source: SOURCE,

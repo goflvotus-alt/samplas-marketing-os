@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { initAnalyticsStore } from "../scripts/promotion-analytics.mjs";
 import { WELCOME, aggregate, collectWelcome, isDue, loadRecords } from "../scripts/welcome-performance.mjs";
 import { ToolError } from "../scripts/mcp/upstream.mjs";
+import { CLAIM_EMBED } from "../scripts/coupon-read-api.mjs";
 import { computeCouponPerformance, rowCouponNo } from "../scripts/promotion-performance.mjs";
 
 const C = WELCOME.couponNo;
@@ -32,7 +33,8 @@ const SYNTH = [synth("20261220-9000001", NON_COUPON, "2026-12-20T01:28:41+09:00"
 
 // Fake gateways over the fixture. Ledger rows and orders appear at their own times (a run sees only what existed).
 // hook(kind, params) runs before each read and may throw (a failed read); calls counts reads per member.
-function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = () => {}, extraLedger = [], extraOrders = [] } = {}) {
+// claims: the claim-embed read returns empty claim arrays (SYNTHETIC: no live claim read exists); off = the live shape.
+function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = () => {}, extraLedger = [], extraOrders = [], claims = false } = {}) {
   const orders = [...Object.values(LIVE.orders), ...SYNTH, ...extraOrders].map(clone); // order() applies at read time
   const calls = [];
   let now = 0;
@@ -41,7 +43,7 @@ function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = 
   const seen = () => orders.filter(o => Date.parse(o.order_date) <= now).map(o => order(clone(o)));
   const up = {
     async getCouponJson(path, p) {
-      calls.push({ path, member: p?.member_id ?? null, order: p?.order_id ?? path.match(/\d{8}-\d{7}$/)?.[0] ?? null });
+      calls.push({ path, member: p?.member_id ?? null, order: p?.order_id ?? path.match(/\d{8}-\d{7}$/)?.[0] ?? null, params: p ?? null });
       hook(path, p);
       if (path === "/api/coupon-director/coupons") return { coupons: [{ coupon_no: C, issued_count: String(ledger().length) }] };
       if (path.endsWith("/issues")) {
@@ -52,7 +54,7 @@ function world({ coupons = id => LIVE.coupons[id] ?? [], order = o => o, hook = 
       }
       if (path === "/api/coupon-director/orders/coupons") return { coupons: clone(coupons(p.order_id)) };
       const o = seen().find(x => path.endsWith(x.order_id));
-      if (o) return { order: clone(o) };
+      if (o) return { order: claims && p?.embed === CLAIM_EMBED ? { cancellation: [], return: [], refunds: [], ...clone(o) } : clone(o) };
       throw new Error(`unexpected ${path}`);
     },
     async getMemberJson(path, p) {
@@ -104,13 +106,22 @@ test("LIVE fixture: 11:00 and 12:40 runs give the directly checked figures", asy
     discount: 82200, attributionUnverifiedOrders: 0, usesWithoutAttributedOrder: 0, discountUnconfirmedUses: 0 });
   assert.equal(agg.cohort.couponOrderPaid.status, "COMPLETE");
   assert.equal(out.testMembers, 1); // the test member's 50,000 order is in no figure
-  assert.equal(agg.financialStatus, "UNVERIFIED"); assert.equal(agg.netSales, null);
+  // STEP 07-K-5-R-1 (welcome-cohort-v2): the fixture has no claim-embed read (no live refund source), so every order is
+  // CLAIM_DETAIL_UNREAD: payment confirmed apart (couponOrderPaid), initial discount from STEP 3, refund-netted figures open.
+  const fin11 = agg.cohort.financial;
+  assert.deepEqual([fin11.initialDiscountConfirmedSubtotal, fin11.paidAfterClaimsConfirmedSubtotal, fin11.paidAfterClaimsUnconfirmedOrders,
+    fin11.discountBurdenConfirmedSubtotal, fin11.discountBurdenUnconfirmedOrders, fin11.status, fin11.liveVerification], [82200, null, 3, null, 3, "PARTIAL", "UNVERIFIED"]);
+  assert.equal(agg.financialStatus, "PARTIAL"); assert.equal(agg.netSales, null);
+  assert.ok(out.reasons.includes("COUPON_CLAIM_UNREAD") === false); // the claim read answered (without claim arrays)
   const later = await w.run(AT_LATEST);
   assert.deepEqual(pick(later.agg), { firstPurchaseMembers: 5, firstPurchaseAmount: 972300, couponUsers: 4, couponOrders: 4, couponOrderPaid: 798300,
     discount: 88700, attributionUnverifiedOrders: 0, usesWithoutAttributedOrder: 0, discountUnconfirmedUses: 0 });
   // The non-coupon first purchase stays out of the coupon-order amount (972,300 - 798,300 = 174,000).
   assert.equal(later.agg.cohort.firstPurchaseAmountConfirmedSubtotal - later.agg.cohort.couponOrderPaid.paidAmountConfirmedSubtotal, 174000);
-  assert.equal(later.agg.financialStatus, "UNVERIFIED"); assert.equal(later.agg.netSales, null);
+  const fin = later.agg.cohort.financial;
+  assert.deepEqual([fin.historicalCouponOrders, fin.initialPaidConfirmedSubtotal, fin.initialDiscountConfirmedSubtotal, fin.paidAfterClaimsConfirmedSubtotal,
+    fin.paidAfterClaimsUnconfirmedOrders, fin.discountBurdenUnconfirmedOrders, fin.status], [4, 798300, 88700, null, 4, 4, "PARTIAL"]);
+  assert.equal(later.agg.financialStatus, "PARTIAL"); assert.equal(later.agg.netSales, null);
 });
 
 // SYNTHETIC variants of order 20261222-8000001 (one of the 3 coupon orders at 11:00).
@@ -366,3 +377,194 @@ test("persistent read failure: the member stays due once per scheduler day and i
     assert.deepEqual(docOf(w.db, m), stored, day);
   }
 });
+
+// ---- STEP 07-K-5-R-1: finance on the integrated engine (PR #146 attribution, PR #147 record protection) ------------
+const finOf = r => r.agg.cohort.financial;
+const docs = db => db.prepare("SELECT member_id, doc FROM welcome_members").all().map(r => ({ id: r.member_id, doc: r.doc && JSON.parse(r.doc) }));
+
+test("D: claim read with no claim (SYNTHETIC empty arrays) over the LIVE rows: COMPLETE with the coupon_code / order-level discount", async () => {
+  const w = world({ claims: true });
+  const r = await w.run(kstAt("2026-12-23T12:40:00"));
+  const f = finOf(r);
+  assert.deepEqual([f.validCouponOrders, f.validCouponMembers, f.initialDiscountConfirmedSubtotal, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal,
+    f.paidAfterClaimsUnconfirmedOrders, f.discountBurdenUnconfirmedOrders, f.status, f.liveVerification], [4, 4, 88700, 798300, 88700, 0, 0, "COMPLETE", "UNVERIFIED"]);
+  // One claim read per coupon order, on top of the existing reads (4 orders: 4 calls).
+  assert.equal(w.calls.filter(c => c.path.startsWith("/api/coupon-director/orders/") && !c.path.endsWith("/coupons")).length, 4 + 5); // 5 items reads (4 coupon + 1 non-coupon order)
+});
+
+// 429 has its own run-level stop (R-3 tests below); every other failure keeps the per-order behaviour.
+for (const [code, status] of [["UPSTREAM_UNAVAILABLE", 400], ["ACCESS_DENIED", 401], ["ACCESS_DENIED", 403], ["UPSTREAM_UNAVAILABLE", 500], ["UPSTREAM_UNAVAILABLE", 503], ["UPSTREAM_UNAVAILABLE", null]]) {
+  test(`C: claim read failing (${code} ${status ?? "network"}): no retry, no fallback request, record written, finance open`, async () => {
+    let claimCalls = 0;
+    const w = world({ claims: true, hook: (path, p) => {
+      if (p?.embed === CLAIM_EMBED) { claimCalls++; throw new ToolError(code, "x", { details: status ? { status } : {} }); }
+    } });
+    const r = await w.run(kstAt("2026-12-23T12:40:00"));
+    assert.equal(claimCalls, 4); // one per coupon order, never repeated
+    assert.ok(r.out.reasons.includes("COUPON_CLAIM_UNREAD"));
+    assert.equal(r.out.read, 9); // attribution and records are not blocked by the claim read
+    assert.deepEqual(pick(r.agg), CONFIRMED);
+    const f = finOf(r);
+    assert.deepEqual([f.initialDiscountConfirmedSubtotal, f.paidAfterClaimsConfirmedSubtotal, f.paidAfterClaimsUnconfirmedOrders, f.status], [88700, null, 4, "PARTIAL"]);
+    assert.ok(!r.out.reasons.includes("COUPON_CLAIM_RATE_LIMITED"));
+  });
+}
+
+test("A: a v1 record (no couponOrders) with a coupon use keeps finance UNVERIFIED; a no-use record is a real 0; the next read converts", async () => {
+  const w = world({ claims: true });
+  await w.run(kstAt("2026-12-23T12:40:00"));
+  // Make the stored records v1 (STEP 07-J shape: no couponOrders, no couponUseUnlinked).
+  for (const { id, doc } of docs(w.db)) if (doc) {
+    const { couponOrders, couponUseUnlinked, ...v1 } = doc;
+    w.db.prepare("UPDATE welcome_members SET doc = ? WHERE member_id = ?").run(JSON.stringify(v1), id);
+  }
+  const v1 = aggregate(loadRecords(w.db).map(r => ({ ...r, asOf: "2026-12-23T03:40:00.000Z" })), { from: "2026-12-19", to: "2026-12-23" }).cohort.financial;
+  assert.deepEqual([v1.status, v1.membersWithoutFinance, v1.validCouponOrders, v1.validCouponMembers, v1.paidAfterClaimsConfirmedSubtotal], ["UNVERIFIED", 4, null, null, 0]);
+  // Only no-use members left v1: nothing open (their 0 is real).
+  const noUse = loadRecords(w.db).filter(r => !r.couponUseCount && !(r.purchases ?? []).some(p => p.coupon === true));
+  assert.equal(aggregate(noUse.map(r => ({ ...r, asOf: "2026-12-23T03:40:00.000Z" })), { from: "2026-12-19", to: "2026-12-23" }).cohort.financial.status, "COMPLETE");
+  // The next due read (D+7 milestone of every purchaser) writes v2 records.
+  const r = await w.run(kstAt("2026-12-30T12:00:00"));
+  assert.deepEqual([finOf(r).membersWithoutFinance, finOf(r).status, finOf(r).paidAfterClaimsConfirmedSubtotal], [0, "COMPLETE", 798300]);
+});
+
+test("B: a stored coupon order not listed any more is kept as history, outside current figures, and recovers when read", async () => {
+  let hide = false;
+  const gone = "20261222-8000002";
+  const w = world({ claims: true, order: o => o, hook: () => {} });
+  await w.run(kstAt("2026-12-23T12:40:00"));
+  // SYNTHETIC: move the coupon link of that member to a new order, so the old order is a past (unlinked) one, then hide it.
+  const m = LIVE.orders[gone].member_id;
+  const stored = docs(w.db).find(x => x.id === m).doc;
+  const past = { ...stored.couponOrders[0], hash: "f".repeat(64) }; // a past order the member list will never show
+  w.db.prepare("UPDATE welcome_members SET doc = ? WHERE member_id = ?").run(JSON.stringify({ ...stored, couponOrders: [past, ...stored.couponOrders] }), m);
+  const r = await w.run(kstAt("2026-12-30T12:00:00"));
+  assert.ok(r.out.reasons.includes("PAST_ORDER_UNREAD"));
+  const kept = docs(w.db).find(x => x.id === m).doc.couponOrders.find(e => e.hash === past.hash);
+  assert.deepEqual([kept.current, kept.reason, kept.paid, kept.initialDiscount], [false, "PAST_ORDER_UNREAD", past.paid, past.initialDiscount]); // history kept
+  const f = finOf(r);
+  // Current subtotals keep the 4 confirmed orders; the unread past order is outside them and keeps the status open.
+  assert.deepEqual([f.historicalCouponOrders, f.pastOrdersUnread, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal,
+    f.paidAfterClaimsUnconfirmedOrders, f.validCouponOrders, f.validCouponMembers, f.status], [5, 1, 798300, 88700, 1, null, null, "PARTIAL"]);
+});
+
+test("B: a past order that is listed and read again becomes current (no double count)", async () => {
+  const w = world({ claims: true });
+  await w.run(kstAt("2026-12-23T12:40:00"));
+  const id = "20261222-8000002", m = LIVE.orders[id].member_id;
+  const stored = docs(w.db).find(x => x.id === m).doc;
+  const e = stored.couponOrders[0];
+  // Stored as unread history (as a failed earlier read leaves it) and no longer linked: drop the link from the ledger view.
+  w.db.prepare("UPDATE welcome_members SET doc = ? WHERE member_id = ?").run(JSON.stringify({ ...stored, couponOrders: [{ ...e, current: false, reason: "PAST_ORDER_UNREAD" }] }), m);
+  const r = await w.run(kstAt("2026-12-30T12:00:00"));
+  const orders = docs(w.db).find(x => x.id === m).doc.couponOrders;
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].current, true);
+  assert.deepEqual([finOf(r).pastOrdersUnread, finOf(r).paidAfterClaimsConfirmedSubtotal, finOf(r).status], [0, 798300, "COMPLETE"]);
+});
+
+test("E: a partial run keeps stored records (PR #147) and the day's finance is never COMPLETE", async () => {
+  const st = { fail: null };
+  const w = world({ claims: true, hook: (path, p) => { if (st.fail && st.fail(path, p ?? {})) throw new ToolError("UPSTREAM_UNAVAILABLE", "x"); } });
+  const ok = await w.run(kstAt("2026-12-23T12:40:00"));
+  assert.equal(finOf(ok).status, "COMPLETE");
+  const before = allDocs(w.db);
+  st.fail = FAIL.orderList;
+  const r = await w.run(kstAt("2026-12-30T12:00:00"));
+  assert.equal(allDocs(w.db), before); // records, finance and last_read_at kept
+  assert.ok(r.out.reasons.includes("MEMBER_READ_PARTIAL"));
+  // The stored day's snapshot (what the dashboard and MCP read): last confirmed subtotal, status never COMPLETE.
+  assert.equal(r.out.status, "PARTIAL");
+  const snap = JSON.parse(w.db.prepare("SELECT payload FROM snapshots WHERE point = 'DAILY:2026-12-30'").get().payload);
+  // R-3: every buyer kept: no current confirmation at all (null, not 0); counts open; kept members counted.
+  const kf = snap.cohort.financial;
+  assert.deepEqual([snap.financialStatus, kf.status, kf.paidAfterClaimsConfirmedSubtotal, kf.discountBurdenConfirmedSubtotal, kf.paidExShippingConfirmedSubtotal,
+    kf.paidAfterClaimsUnconfirmedOrders, kf.validCouponOrders, kf.validCouponMembers, kf.historicalCouponOrders, kf.pastOrdersUnread, kf.keptOrders],
+    ["PARTIAL", "PARTIAL", null, null, null, 4, null, null, 4, 0, 4]);
+  assert.ok(kf.keptMembers >= 4);
+  const okSnap = JSON.parse(w.db.prepare("SELECT payload FROM snapshots WHERE point = 'DAILY:2026-12-23'").get().payload);
+  assert.equal(okSnap.cohort.financial.status, "COMPLETE"); // the complete day keeps its own status
+});
+
+test("E: two purchases in the same second, one coupon-attributed and one not: a failed coupon-row read of either is not written", async () => {
+  const base = LIVE.orders["20261222-8000001"];
+  const twin = { ...clone(base), order_id: "20261222-8000098", // SYNTHETIC non-coupon order at the same second
+    initial_order_amount: { ...base.initial_order_amount, coupon_discount_price: "0.00", payment_amount: "100000.00", order_price_amount: "100000" },
+    actual_order_amount: { ...base.actual_order_amount, coupon_discount_price: "0.00", payment_amount: "100000.00", order_price_amount: "100000" },
+    items: [{ order_item_code: "20261222-8000098-01", order_status: "N40", coupon_discount_price: "0.00", payment_amount: null }] };
+  const st = { failId: null };
+  const w = world({ claims: true, extraOrders: [twin], hook: (path, p) => {
+    if (path === "/api/coupon-director/orders/coupons" && p?.order_id === st.failId) throw new ToolError("UPSTREAM_UNAVAILABLE", "x");
+  } });
+  await w.run(kstAt("2026-12-23T12:40:00"));
+  const m = base.member_id;
+  const stored = docOf(w.db, m);
+  assert.deepEqual(JSON.parse(stored.doc).purchases.map(p => p.coupon).sort(), [false, true]);
+  for (const id of [twin.order_id, base.order_id]) {
+    st.failId = id;
+    await w.run(kstAt("2026-12-30T12:00:00"));
+    assert.deepEqual(docOf(w.db, m), stored, id);
+  }
+});
+
+// ---- STEP 07-K-5-R-3: kept members outside current finance; claim reads stop after a 429 ----------------------------
+const claimCalls = calls => calls.filter(c => c.params?.embed === CLAIM_EMBED).length;
+const coupons4 = ["20261222-8000001", "20261222-8000002", "20261222-8000003", "20261222-8000004"];
+
+test("R-3 ①: one coupon member kept: its last finance leaves the current subtotals, others stay; next complete read recovers", async () => {
+  const st = { failMember: null };
+  const w = world({ claims: true, hook: (path, p) => {
+    if (st.failMember && path === "/api/member-director/orders" && p?.member_id === st.failMember) throw new ToolError("UPSTREAM_UNAVAILABLE", "x");
+  } });
+  const ok = finOf(await w.run(kstAt("2026-12-23T12:40:00")));
+  const keptId = LIVE.orders[coupons4[0]].member_id;
+  const keptPaid = Number(LIVE.orders[coupons4[0]].actual_order_amount.payment_amount);
+  const keptDisc = docs(w.db).find(x => x.id === keptId).doc.couponOrders[0].discount;
+  const before = docOf(w.db, keptId);
+  st.failMember = keptId;
+  // 2027-01-25: past D+30 of every member, so every member is due (a fixed date where all are read).
+  const r = await w.run(kstAt("2027-01-25T12:00:00"));
+  assert.deepEqual(docOf(w.db, keptId), before, "doc, order hash and last_read_at kept");
+  assert.ok(r.out.reasons.includes("MEMBER_READ_PARTIAL"));
+  // The run's stored daily snapshot (what the dashboard and MCP read); the helper's own aggregate has no kept set.
+  const daySnap = point => JSON.parse(w.db.prepare("SELECT payload FROM snapshots WHERE point = ? ORDER BY rowid DESC LIMIT 1").get(point).payload).cohort.financial;
+  const f = daySnap("DAILY:2027-01-25");
+  assert.deepEqual([f.keptMembers, f.keptOrders, f.pastOrdersUnread, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal,
+    f.paidExShippingConfirmedSubtotal === ok.paidExShippingConfirmedSubtotal, f.paidAfterClaimsUnconfirmedOrders, f.discountBurdenUnconfirmedOrders, f.validCouponOrders, f.validCouponMembers, f.historicalCouponOrders, f.status],
+    [1, 1, 0, ok.paidAfterClaimsConfirmedSubtotal - keptPaid, ok.discountBurdenConfirmedSubtotal - keptDisc, true, 1, 1, null, null, 4, "PARTIAL"]);
+  assert.deepEqual(pick(r.agg).couponUsers, CONFIRMED.couponUsers, "purchase and coupon-use figures unchanged");
+  assert.equal(finOf(r).keptMembers, 0, "the kept set is per run: a plain aggregate of the same records has none");
+  st.failMember = null;
+  await w.run(kstAt("2027-02-25T12:00:00")); // past D+60 of every member: all due again
+  const back = daySnap("DAILY:2027-02-25");
+  assert.deepEqual([back.keptMembers, back.paidAfterClaimsConfirmedSubtotal, back.validCouponOrders, back.status], [0, ok.paidAfterClaimsConfirmedSubtotal, 4, "COMPLETE"]);
+});
+
+test("R-3 ①: aggregate with no kept member equals the plain call (all read normally)", async () => {
+  const w = world({ claims: true });
+  await w.run(kstAt("2026-12-23T12:40:00"));
+  const recs = loadRecords(w.db).map(r => ({ ...r, asOf: "2026-12-23T03:40:00.000Z" }));
+  const range = { from: "2026-12-19", to: "2026-12-23" };
+  assert.deepEqual(aggregate(recs, range, { keptMembers: new Set() }), aggregate(recs, range));
+  assert.equal(aggregate(recs, range).cohort.financial.keptMembers, 0);
+});
+
+for (const [where, at] of [["first", 0], ["middle", 2]]) {
+  test(`R-3 ②: 429 on the ${where} claim read: no further claim read this run, earlier results kept, next run reads all`, async () => {
+    const st = { n: 0, limit: true };
+    const w = world({ claims: true, hook: (path, p) => {
+      if (p?.embed === CLAIM_EMBED && st.limit && st.n++ === at) throw new ToolError("UPSTREAM_UNAVAILABLE", "x", { details: { status: 429 } });
+    } });
+    const r = await w.run(kstAt("2026-12-23T12:40:00"));
+    assert.equal(claimCalls(w.calls), at + 1, "the 429 order is not retried and nothing is sent after it");
+    assert.ok(r.out.reasons.includes("COUPON_CLAIM_RATE_LIMITED") && r.out.reasons.includes("COUPON_CLAIM_UNREAD"));
+    assert.deepEqual(pick(r.agg), CONFIRMED, "purchase and coupon figures unchanged");
+    const f = finOf(r);
+    assert.deepEqual([f.paidAfterClaimsUnconfirmedOrders, f.paidAfterClaimsConfirmedSubtotal === null, f.status], [4 - at, at === 0, "PARTIAL"]);
+    // Next run: the stop is per run.
+    st.limit = false;
+    const next = await w.run(kstAt("2027-01-25T12:00:00")); // every member due (past D+30); calls reset per run
+    assert.equal(claimCalls(w.calls), 4);
+    assert.equal(finOf(next).status, "COMPLETE");
+  });
+}
