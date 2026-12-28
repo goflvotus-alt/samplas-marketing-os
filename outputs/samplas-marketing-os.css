@@ -12629,6 +12629,8 @@ body.entity-compare-on .entity-compare-trend-legend {
 }
 
 /* STEP 03-B: figures not aggregated or not connected yet (미집계, 미연결) in the merged promotion view. */
+#PromotionAnalytics .promotion-period { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; font-size: 0.85em; }
+#PromotionAnalytics .promotion-period input { margin-left: 4px; }
 #PromotionAnalytics .promotion-unaggregated {
   color: var(--muted);
   font-weight: 700;

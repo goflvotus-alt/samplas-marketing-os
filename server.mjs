@@ -1824,6 +1824,8 @@ const server = isMainModule ? createServer(async (req, res) => {
       if (!/^\d+$/.test(categoryNo)) return json(res, { ok: false, error: "Invalid categoryNo" }, 400);
       const since = url.searchParams.get("since") || `${currentMonth()}-01`;
       const until = url.searchParams.get("until") || todayKey();
+      const periodError = promotionPeriodError(since, until, todayKey());
+      if (periodError) return json(res, { ok: false, error: periodError }, 400);
       try {
         const data = await buildPromotionSummary(categoryNo, since, until);
         return json(res, { ok: true, ...data });
@@ -5410,40 +5412,144 @@ async function buildBrandSalesDiagnostics(since, until) {
 
 // STEP65-2: Promotion Summary API. buildBrandSalesDiagnostics와 동일한 재사용 체인
 // (buildProductDashboardWithCache -> buildBrandSalesInputsFromOrders ->
-// aggregateCafe24BrandSalesByBrandCode -> computeCafe24OrderTotals)을 그대로 쓰되, catalog를
-// categoryNo 멤버십으로 먼저 좁혀서 넘긴다. buildBrandSalesInputsFromOrders는 넘긴 catalog에
-// 없는 productNo도 "unassigned"로 salesByProduct에 합쳐 넣으므로, 이후 단계(brands/topProducts
-// 계산)에는 반드시 이 좁혀진 promotionCatalog만 다시 넘겨 promotion 범위 밖 매출이 섞이지
-// 않게 한다. Promotion은 저장하지 않는다 — 매 호출마다 다시 계산하는 순수 Derived Object
-// (STEP65-1 설계 그대로).
-async function buildPromotionSummary(categoryNo, since, until) {
-  const categoryNoStr = String(categoryNo);
-  const [dashboard, ordersResult, brandMaster] = await Promise.all([
-    buildProductDashboardWithCache(since, until, {}).catch((error) => ({ error: error.message, products: [] })),
-    fetchCafe24Orders(since, until, { limit: 500 }).catch((error) => ({ error: error.message, orders: [], totals: {} })),
-    readBrandMasterWithSeed()
-  ]);
-  const identityResolverContext = await loadResolverContext({ workDir });
-  identityResolverContext.brandCodePeriod = { since, until };
-  const catalog = dashboard.products || [];
-  const promotionCatalog = catalog.filter((product) => (product.categoryNos || []).map(String).includes(categoryNoStr));
+// aggregateCafe24BrandSalesByBrandCode -> computeCafe24OrderTotals)을 쓴다. Promotion은
+// 저장하지 않는다 — 매 호출마다 다시 계산하는 순수 Derived Object(STEP65-1 설계 그대로).
+//
+// STEP 03-C: 기획전 소속은 상품 캐시(categoryNos, 일부 상품만 담김)가 아니라 Cafe24 Admin API의
+// 현재 카테고리 소속(하위 카테고리 포함, 페이지 순회, 상품번호 중복 제거)으로 정한다. 금액 규칙은
+// 기존 allocateCanonicalPaidSalesForOrder 그대로다:
+// - 기획전 상품 판매액 = 기획전 상품 품목에 배분된 결제액. 상품 할인은 품목에서 빼고, 주문 단위
+//   할인(쿠폰·적립금 등 결제액에 반영된 할인)은 품목 순액 비율로 나눠 반영하며, 배송비는 넣지 않는다.
+// - 취소·반품 완료 품목(C40/R40 등)은 빼고, 전체 취소·환불 주문은 통째로 뺀다. 부분 취소 주문은
+//   남은 결제액(actual_order_amount)을 남은 품목에 배분한다. 상태는 조회 시점 기준이다.
+// - 기획전 포함 주문 총결제액(revenue)은 참고 지표로 그대로 둔다.
+// 소속·주문을 확인할 수 없으면 판매액은 null(미집계)이고 0으로 바꾸지 않는다.
+const PROMOTION_MEMBERSHIP_TTL_MS = 10 * 60 * 1000;
+const PROMOTION_MEMBERSHIP_MAX_PAGES = 50; // ponytail: 카테고리당 5,000개 상한, 넘으면 미완료 처리
+const PROMOTION_ORDER_LIMIT = 500; // fetchCafe24Orders가 기존에 쓰는 상한과 같다
+const promotionMembershipCache = new Map();
 
-  let orders = ordersResult.orders || ordersResult.data || [];
-  if (!orders.length) {
-    const cachedOrders = await readCachedCafe24Orders(since, until);
-    orders = cachedOrders?.orders || cachedOrders?.data || [];
+export function promotionCategoryTree(categories = [], rootNo) {
+  const root = Number(rootNo);
+  const found = categories.find((category) => Number(category.category_no) === root);
+  if (!found) return null;
+  const tree = [found];
+  for (let index = 0; index < tree.length; index += 1) {
+    const parent = Number(tree[index].category_no);
+    for (const category of categories) {
+      if (Number(category.parent_category_no) === parent && !tree.includes(category)) tree.push(category);
+    }
   }
+  return tree.map((category) => ({ categoryNo: Number(category.category_no), name: category.category_name || null, parentNo: Number(category.parent_category_no) || null }));
+}
 
-  const { productBrandMap } = await backfillProductBrandMap(orders, catalog);
-  const brandSalesInput = buildBrandSalesInputsFromOrders(orders, promotionCatalog, identityResolverContext);
+// STEP 03-C-F: own validated reads (the shared fetchCafe24CategoryList is left as is). Every page must carry
+// its array, and the rows read must equal Cafe24's /count, so a short or broken read never becomes the cache.
+async function readCafe24CountedList(fetchJson, path, key, params = {}) {
+  const base = `https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin`;
+  const call = async (url) => {
+    const body = await fetchJson(url);
+    if (!body || body.error) throw body?.error || Object.assign(new Error(`Cafe24 ${path} read failed.`), { code: "READ_FAILED" });
+    return body;
+  };
+  const rows = [];
+  let calls = 0;
+  for (let page = 0; ; page += 1) {
+    if (page >= PROMOTION_MEMBERSHIP_MAX_PAGES) throw Object.assign(new Error(`Cafe24 ${path} exceeds the page cap.`), { code: "PAGE_CAP" });
+    const url = new URL(`${base}${path}`);
+    for (const [name, value] of Object.entries({ ...params, limit: 100, offset: page * 100 })) url.searchParams.set(name, String(value));
+    const body = await call(url);
+    calls += 1;
+    if (!Array.isArray(body[key])) throw Object.assign(new Error(`Malformed Cafe24 ${path} page.`), { code: "BAD_PAGE" });
+    rows.push(...body[key]);
+    if (body[key].length < 100) break;
+  }
+  const countUrl = new URL(`${base}${path}/count`);
+  for (const [name, value] of Object.entries(params)) countUrl.searchParams.set(name, String(value));
+  const counted = await call(countUrl);
+  calls += 1;
+  if (!Number.isInteger(counted.count) || counted.count !== rows.length) {
+    throw Object.assign(new Error(`Cafe24 ${path} read ${rows.length} rows but /count says ${counted.count}.`), { code: "COUNT_MISMATCH" });
+  }
+  return { rows, calls };
+}
 
+export async function fetchCafe24PromotionMembership(categoryNo, { fetchJson = cafe24FetchJson, now = Date.now } = {}) {
+  const cached = promotionMembershipCache.get(categoryNo);
+  if (cached && now() - cached.at < PROMOTION_MEMBERSHIP_TTL_MS) return { ...cached.value, cached: true };
+  if (env.CAFE24_PROXY_BASE_URL) throw Object.assign(new Error("Proxy mode has no category product route."), { code: "PROXY_MODE" });
+  const categoryList = await readCafe24CountedList(fetchJson, "/categories", "categories");
+  const tree = promotionCategoryTree(categoryList.rows, categoryNo);
+  if (!tree) throw Object.assign(new Error(`Category ${categoryNo} not found.`), { code: "CATEGORY_NOT_FOUND" });
+  const productNos = new Set();
+  let calls = categoryList.calls;
+  for (const category of tree) {
+    const products = await readCafe24CountedList(fetchJson, "/products", "products", { category: category.categoryNo, fields: "product_no" });
+    calls += products.calls;
+    for (const product of products.rows) if (product.product_no !== undefined) productNos.add(String(product.product_no));
+    category.productCount = products.rows.length;
+  }
+  const value = { categories: tree, productNos, cafe24Calls: calls, fetchedAt: new Date(now()).toISOString() };
+  promotionMembershipCache.set(categoryNo, { at: now(), value });
+  return { ...value, cached: false };
+}
+
+export function clearPromotionMembershipCache() {
+  promotionMembershipCache.clear();
+}
+
+export function promotionPeriodError(since, until, today) {
+  const valid = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!valid(since) || !valid(until)) return "since and until must be YYYY-MM-DD";
+  if (since > until) return "since must be on or before until";
+  if (until > today) return "until must not be after today (KST)";
+  return null;
+}
+
+const promotionOrderId = (order) => String(order.order_id || order.orderId || order.order_no || order.id || "");
+
+// Pure: everything the summary reports about sales, from orders already fetched. Brands and
+// products both come from canonicalPaidAmount, so their sums equal productSalesAmount exactly.
+export function promotionLiveOrderRead(ordersResult = {}) {
+  return !ordersResult.error && ordersResult.source === "cafe24_admin_api";
+}
+
+// A live read is final even with 0 orders; saved files are read only when there was no live read.
+export async function resolvePromotionOrders(ordersResult = {}, readCache = async () => null) {
+  const liveRead = promotionLiveOrderRead(ordersResult);
+  let orders = ordersResult.orders || ordersResult.data || [];
+  let ordersSource = ordersResult.source || null;
+  if (!orders.length && !liveRead) {
+    const cachedOrders = await readCache();
+    orders = cachedOrders?.orders || cachedOrders?.data || [];
+    ordersSource = cachedOrders?.source || ordersSource;
+  }
+  return { orders, ordersSource, ordersBasis: liveRead ? "LIVE" : orders.length ? "CACHE" : "NONE" };
+}
+
+// ordersBasis: LIVE = read from Cafe24 in this request; CACHE = saved order files (coverage and freshness
+// unproven); NONE = no orders could be read. Only LIVE with nothing else unverified is COMPLETE.
+export function buildPromotionSales({ orders: allOrders = [], catalog = [], productNos, brandMaster = {}, productBrandMap = {}, identityResolverContext = null,
+  ordersBasis = "LIVE", membershipAvailable = true, orderLimitReached = false }) {
+  const inPromotion = (productNo) => productNos.has(String(productNo));
+  // STEP 03-C-F: in a Cafe24 exchange the original item stays (E-status) next to its replacement, and the shared
+  // allocation counts both, so item amounts in that order are not reliable. Orders that hold a promotion product
+  // and an exchange are kept out of the item figures (their order total is still exact) and make the result PARTIAL.
+  const exchangeOrderIds = new Set(allOrders.filter((order) => !isCafe24CanceledOrRefunded(order)
+    && cafe24OrderItems(order).some((item) => /^E/i.test(String(item.order_status || "")))
+    && cafe24OrderItems(order).some((item) => inPromotion(item.product_no ?? item.productNo))).map(promotionOrderId));
+  const orders = allOrders.filter((order) => !exchangeOrderIds.has(promotionOrderId(order)));
+  const brandSalesInput = buildBrandSalesInputsFromOrders(orders, catalog, identityResolverContext);
+  const promotionCatalog = brandSalesInput.catalog.filter((product) => product.productNo !== undefined && product.productNo !== null && inPromotion(product.productNo));
   const brands = aggregateCafe24BrandSalesByBrandCode(promotionCatalog, brandSalesInput.salesByProduct, brandMaster, productBrandMap, new Map(), identityResolverContext);
   const brandNameByCode = new Map(brands.map((brand) => [brand.brand_code, brand.brand_name]));
-
+  const salesOf = (productNo) => brandSalesInput.salesByProduct.get(productNo) || brandSalesInput.salesByProduct.get(String(productNo));
+  const matchedOrderIds = new Set();
   const soldProducts = promotionCatalog.map((product) => {
-    const productNo = product.productNo === undefined || product.productNo === null ? "" : String(product.productNo);
-    const sales = brandSalesInput.salesByProduct.get(product.productNo) || brandSalesInput.salesByProduct.get(productNo);
+    const productNo = String(product.productNo);
+    const sales = salesOf(product.productNo);
     if (!sales || Number(sales.quantity || 0) <= 0) return null;
+    for (const orderId of sales.orderIds || []) matchedOrderIds.add(orderId);
     const brand_code = resolveOnlineProductBrandCode(product, productNo, productBrandMap, identityResolverContext);
     return {
       productNo,
@@ -5453,62 +5559,106 @@ async function buildPromotionSummary(categoryNo, since, until) {
       brand_name: brandNameByCode.get(brand_code) || brand_code,
       quantitySold: Number(sales.quantity || 0),
       salesAmount: Number(sales.amount || 0),
+      productSalesAmount: Number(sales.canonicalPaidAmount || 0),
+      orderCount: sales.orderIds instanceof Set ? sales.orderIds.size : 0,
       sales: canonicalSalesObject(sales.canonicalGrossAmount, sales.canonicalPaidAmount, 0)
     };
-  }).filter(Boolean).sort((left, right) => Number(right.salesAmount || 0) - Number(left.salesAmount || 0));
+  }).filter(Boolean).sort((left, right) => right.productSalesAmount - left.productSalesAmount);
 
-  // brandSalesInput.salesByProduct에는 promotionCatalog 밖 상품(주문엔 있지만 카테고리 밖인
-  // "unassigned")도 섞여 있으므로, orderId는 반드시 promotionCatalog 상품의 sales에서만
-  // 모아야 한다 — 그래야 Revenue/OrderCount/AOV가 카테고리 범위를 벗어나지 않는다.
-  const matchedOrderIds = new Set();
-  for (const product of promotionCatalog) {
-    const productNo = product.productNo === undefined || product.productNo === null ? "" : String(product.productNo);
-    const sales = brandSalesInput.salesByProduct.get(product.productNo) || brandSalesInput.salesByProduct.get(productNo);
-    if (sales?.orderIds instanceof Set) {
-      for (const orderId of sales.orderIds) matchedOrderIds.add(orderId);
-    }
-  }
-  const canonicalOrders = orders.filter((order) => matchedOrderIds.has(String(order.order_id || order.orderId || order.order_no || order.id || "")));
-  const commerceTotals = computeCafe24OrderTotals(canonicalOrders);
-  const quantity = brands.reduce((sum, brand) => sum + Number(brand.quantitySold || 0), 0);
-  const revenue = commerceTotals.paidAmount || 0;
+  for (const orderId of exchangeOrderIds) matchedOrderIds.add(orderId);
+  const commerceTotals = computeCafe24OrderTotals(allOrders.filter((order) => matchedOrderIds.has(promotionOrderId(order))));
+  // An active order without items cannot be checked for promotion products: its share is unknown.
+  const ordersWithoutItems = allOrders.filter((order) => !isCafe24CanceledOrRefunded(order) && !cafe24OrderItems(order).length).length;
+  const confirmed = soldProducts.reduce((sum, product) => sum + product.productSalesAmount, 0);
+  const unavailable = [...(!membershipAvailable ? ["CATEGORY_MEMBERSHIP_UNAVAILABLE"] : []), ...(ordersBasis === "NONE" ? ["ORDERS_UNAVAILABLE"] : [])];
+  const unverified = [
+    ...(ordersBasis === "CACHE" ? ["ORDERS_FROM_CACHE"] : []),
+    ...(ordersBasis === "LIVE" && orderLimitReached ? ["ORDER_LIMIT_REACHED"] : []),
+    ...(ordersWithoutItems ? ["ORDER_ITEMS_MISSING"] : []),
+    ...(exchangeOrderIds.size ? ["EXCHANGE_UNVERIFIED"] : [])
+  ];
   const orderCount = matchedOrderIds.size;
-  const averageOrderValue = orderCount ? revenue / orderCount : 0;
+  return {
+    productSales: unavailable.length
+      ? { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: unavailable, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size }
+      : { status: unverified.length ? "PARTIAL" : "COMPLETE", amount: unverified.length ? null : confirmed, confirmedSubtotal: confirmed, unverified, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size },
+    revenue: commerceTotals.paidAmount || 0,
+    orderCount,
+    quantity: soldProducts.reduce((sum, product) => sum + product.quantitySold, 0),
+    averageOrderValue: orderCount ? (commerceTotals.paidAmount || 0) / orderCount : 0,
+    brands: brands.map((brand) => ({
+      brand_code: brand.brand_code,
+      brand_name: brand.brand_name,
+      salesAmount: brand.salesAmount,
+      productSalesAmount: Number(brand.sales?.paidAmount || 0),
+      quantitySold: brand.quantitySold,
+      orderCount: brand.orderCount,
+      soldProductCount: brand.soldProductCount
+    })).sort((left, right) => right.productSalesAmount - left.productSalesAmount),
+    products: soldProducts
+  };
+}
 
-  // promotionName은 Category Metadata(fetchCafe24CategoryList, STEP64-5/64-6)가 아직
-  // Proxy에 배포되지 않아 404일 수 있다 — 그 경우 null로 degrade한다(지시사항 그대로).
-  let promotionName = null;
-  try {
-    const categories = await fetchCafe24CategoryList();
-    const matched = categories.find((category) => String(category.category_no) === categoryNoStr);
-    if (matched) promotionName = matched.category_name || matched.name || null;
-  } catch (_error) {
-    promotionName = null;
+async function buildPromotionSummary(categoryNo, since, until) {
+  const categoryNoStr = String(categoryNo);
+  const [dashboard, ordersResult, brandMaster, membershipResult] = await Promise.all([
+    buildProductDashboardWithCache(since, until, {}).catch((error) => ({ error: error.message, products: [] })),
+    fetchCafe24Orders(since, until, { limit: PROMOTION_ORDER_LIMIT }).catch((error) => ({ error: error.message, orders: [], totals: {} })),
+    readBrandMasterWithSeed(),
+    fetchCafe24PromotionMembership(categoryNoStr).then((value) => ({ value }), (error) => ({ error }))
+  ]);
+  const identityResolverContext = await loadResolverContext({ workDir });
+  identityResolverContext.brandCodePeriod = { since, until };
+  const catalog = dashboard.products || [];
+
+  // LIVE only when this request read Cafe24 itself; past-month reads and the fallback after a Cafe24 error come
+  // from saved files whose coverage and freshness are not proven.
+  const { orders, ordersSource, ordersBasis } = await resolvePromotionOrders(ordersResult, () => readCachedCafe24Orders(since, until));
+  const membership = membershipResult.value || null;
+  // Without the API membership the old cache-based set is used only for the reference order
+  // total; promotion-product sales stay unaggregated.
+  const productNos = membership ? membership.productNos
+    : new Set(catalog.filter((product) => (product.categoryNos || []).map(String).includes(categoryNoStr)).map((product) => String(product.productNo)));
+  const { productBrandMap } = await backfillProductBrandMap(orders, catalog);
+  const sales = buildPromotionSales({
+    orders, catalog, productNos, brandMaster, productBrandMap, identityResolverContext,
+    ordersBasis, membershipAvailable: Boolean(membership), orderLimitReached: orders.length >= PROMOTION_ORDER_LIMIT
+  });
+
+  // promotionName은 Category Metadata(fetchCafe24CategoryList)가 Proxy에 없으면 404일 수 있다 —
+  // 그 경우 null로 degrade한다.
+  let promotionName = membership?.categories?.[0]?.name || null;
+  if (!promotionName) {
+    try {
+      const categories = await fetchCafe24CategoryList();
+      const matched = categories.find((category) => String(category.category_no) === categoryNoStr);
+      if (matched) promotionName = matched.category_name || matched.name || null;
+    } catch (_error) {
+      promotionName = null;
+    }
   }
 
   return {
     categoryNo: Number(categoryNo),
     promotionName,
     status: "UNKNOWN",
-    // since/until은 이미 이 함수의 입력 파라미터다 — 새 계산이 아니라 UI가 실제 조회
-    // 기간을 "기간 확인 중" 대신 정직하게 표시할 수 있도록 그대로 노출한다(STEP65-4).
     since,
     until,
-    productCount: promotionCatalog.length,
-    brandCount: brands.length,
-    revenue,
-    orderCount,
-    quantity,
-    averageOrderValue,
-    topBrands: brands.slice(0, 10).map((brand) => ({
-      brand_code: brand.brand_code,
-      brand_name: brand.brand_name,
-      salesAmount: brand.salesAmount,
-      quantitySold: brand.quantitySold,
-      orderCount: brand.orderCount,
-      soldProductCount: brand.soldProductCount
-    })),
-    topProducts: soldProducts.slice(0, 10)
+    ordersSource,
+    ordersBasis,
+    membership: membership
+      ? { basis: "CURRENT_CATEGORY", source: "cafe24_admin_api", fetchedAt: membership.fetchedAt, cached: membership.cached, cafe24Calls: membership.cached ? 0 : membership.cafe24Calls, categories: membership.categories }
+      : { basis: "CURRENT_CATEGORY", source: "product_cache", error: safeErrorMessage(membershipResult.error) },
+    productCount: membership ? membership.productNos.size : null,
+    soldProductCount: sales.products.length,
+    brandCount: sales.brands.length,
+    productSales: sales.productSales,
+    revenue: sales.revenue,
+    orderCount: sales.orderCount,
+    quantity: sales.quantity,
+    averageOrderValue: sales.averageOrderValue,
+    topBrands: sales.brands.slice(0, 10),
+    topProducts: sales.products.slice(0, 10)
   };
 }
 

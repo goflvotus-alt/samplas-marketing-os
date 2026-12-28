@@ -1689,8 +1689,11 @@ async function renderCrmIntelligenceView() {
 // 추가하려면(가상 프로모션 금지) 반드시 동일한 방식으로 실측 확인해야 한다.
 // STEP 03-B: 437 ended (its store page redirects to the home page since 2026-12). It is kept here, so an old
 // ?promotion=irun-ssb link still opens its figures, but it is no longer offered in the selector.
+// STEP 03-C: MERRY SAMPLAS (471) confirmed in the Cafe24 category API on 2026-12-28; its products sit in the
+// child categories 472-476, which the server includes. NEW YEAR 2027 had no category yet, so it is not listed.
 const PROMOTION_CATALOG = [
   { id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425" },
+  { id: "merry-samplas", name: "MERRY SAMPLAS", categoryNo: "471" },
   { id: "irun-ssb", name: "이런 ㅅㅂ", categoryNo: "437", ended: true }
 ];
 const PROMOTION_SELECTABLE = PROMOTION_CATALOG.filter((entry) => !entry.ended);
@@ -1714,10 +1717,29 @@ function promotionIdentifierFromQuery() {
 // 남아 뒤로가기를 눌러도 Promotion 화면에 갇히므로, 자동 선택은 replaceState로
 // 히스토리를 늘리지 않는다. 사람이 Selector에서 직접 고를 때만 pushState를 쓴다
 // (selectPromotion).
+// STEP 03-C: the period lives in the query too (?since=&until=), so a reload keeps it. Default: this month to today.
+function promotionPeriod() {
+  const params = new URLSearchParams(window.location.search);
+  const today = todayDateKey();
+  return { since: params.get("since") || `${today.slice(0, 7)}-01`, until: params.get("until") || today, today };
+}
+
+// Same rule as the server (promotionPeriodError): real dates, since <= until <= today (KST).
+function promotionPeriodProblem({ since, until, today }) {
+  const valid = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+  if (!valid(since) || !valid(until)) return "날짜를 YYYY-MM-DD로 입력하세요.";
+  if (since > until) return "시작일이 종료일보다 늦습니다.";
+  if (until > today) return "종료일은 오늘 이후일 수 없습니다.";
+  return null;
+}
+
 function updatePromotionQuery(id, options = {}) {
   const url = new URL(window.location.href);
   if (id) url.searchParams.set("promotion", id);
   else url.searchParams.delete("promotion");
+  for (const key of ["since", "until"]) {
+    if (options[key]) url.searchParams.set(key, options[key]);
+  }
   const nextUrl = `${url.pathname}${url.search}${url.hash}`;
   if (options.replace) window.history.replaceState(null, "", nextUrl);
   else window.history.pushState(null, "", nextUrl);
@@ -1790,6 +1812,33 @@ function initPromotionSelector() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && promotionSelectorOpen) closePromotionSelector();
   });
+  $("#promotionPeriodForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const id = promotionIdentifierFromQuery();
+    updatePromotionQuery(id, { since: $("#promotionSinceInput")?.value, until: $("#promotionUntilInput")?.value });
+    renderPromotionSummaryView();
+  });
+}
+
+const PROMOTION_SALES_REASON = {
+  CATEGORY_MEMBERSHIP_UNAVAILABLE: "Cafe24 카테고리 소속 상품을 조회하지 못했습니다",
+  ORDERS_UNAVAILABLE: "이 기간의 주문을 확인할 수 없습니다",
+  ORDER_LIMIT_REACHED: "주문이 조회 상한(500건)에 닿아 일부 주문이 빠졌을 수 있습니다",
+  ORDER_ITEMS_MISSING: "품목 정보가 없는 주문이 있어 기획전 상품 포함 여부를 확인할 수 없습니다",
+  ORDERS_FROM_CACHE: "저장된 주문 기준이라 주문 누락·최신 상태를 확인할 수 없습니다",
+  EXCHANGE_UNVERIFIED: "교환 주문은 상품별 금액을 확정할 수 없어 부분합에서 제외했습니다"
+};
+
+// Promotion-product sales as the server states it: a total only when COMPLETE, never 0 for unknown.
+function promotionSalesValue(productSales) {
+  const reasons = (productSales?.unverified || []).map((code) => PROMOTION_SALES_REASON[code] || code).join(" · ");
+  if (productSales?.status === "COMPLETE" && Number.isFinite(Number(productSales.amount))) {
+    return { html: won(productSales.amount), total: Number(productSales.amount), note: "기획전 상품 품목의 결제액(상품·주문 할인 반영, 배송비·취소·반품 제외)" };
+  }
+  if (productSales?.status === "PARTIAL" && Number.isFinite(Number(productSales.confirmedSubtotal))) {
+    return { html: `<span class="promotion-unaggregated">부분 확인</span> <small class="hint-text">확인된 부분합 ${won(productSales.confirmedSubtotal)}</small>`, total: null, note: reasons };
+  }
+  return { html: `<span class="promotion-unaggregated">미집계</span>`, total: null, note: reasons || "판매액 정보를 받지 못했습니다" };
 }
 
 function promotionCoverageBarRow({ rank, label, sublabel, headline, share, desc }) {
@@ -2041,6 +2090,11 @@ async function renderPromotionSummaryView() {
 
   const triggerLabel = $("#promotionSelectorTriggerLabel");
   if (triggerLabel) triggerLabel.textContent = entry ? entry.name : "프로모션 선택";
+  const period = promotionPeriod();
+  const sinceInput = $("#promotionSinceInput");
+  const untilInput = $("#promotionUntilInput");
+  if (sinceInput) { sinceInput.value = period.since; sinceInput.max = period.today; }
+  if (untilInput) { untilInput.value = period.until; untilInput.max = period.today; }
 
   // SECTION 7: Empty State. 빈 화면을 두지 않고 항상 안내 문구를 보여준다.
   const hideDetailBlocks = () => {
@@ -2065,6 +2119,13 @@ async function renderPromotionSummaryView() {
 
   nameTarget.textContent = entry.name;
   hideDetailBlocks();
+  const periodProblem = promotionPeriodProblem(period);
+  if (periodProblem) {
+    bannerTarget.removeAttribute("hidden");
+    bannerTarget.className = "ad-status-banner error";
+    bannerTarget.innerHTML = `<span class="status-dot"></span><strong>조회 기간을 확인해주세요.</strong><span class="note">${esc(periodProblem)}</span>`;
+    return;
+  }
   bannerTarget.removeAttribute("hidden");
   bannerTarget.className = "ad-status-banner loading";
   bannerTarget.innerHTML = `<span class="status-dot"></span><strong>${esc(entry.name)} 데이터를 불러오고 있습니다.</strong>`;
@@ -2073,7 +2134,7 @@ async function renderPromotionSummaryView() {
   topBrandsTarget.innerHTML = "";
   topProductsTarget.innerHTML = "";
 
-  const data = await getJson(`/api/promotion/${encodeURIComponent(entry.categoryNo)}/summary`, 10000);
+  const data = await getJson(`/api/promotion/${encodeURIComponent(entry.categoryNo)}/summary?since=${encodeURIComponent(period.since)}&until=${encodeURIComponent(period.until)}`, 30000);
   if (renderSeq !== promotionSummaryRenderSeq) return;
 
   if (!data || !data.ok || data.error) {
@@ -2093,38 +2154,42 @@ async function renderPromotionSummaryView() {
   if (statusBadgeText) statusBadgeText.textContent = statusLabel;
   metaTarget?.removeAttribute("hidden");
   if (periodBadge) periodBadge.textContent = data.since && data.until ? `${data.since} ~ ${data.until}` : "기간 확인 중";
-  if (productBadge) productBadge.textContent = `상품 ${apiNum(data.productCount)}개`;
+  if (productBadge) productBadge.textContent = data.productCount === null || data.productCount === undefined ? "상품 수 미확인" : `상품 ${apiNum(data.productCount)}개`;
   if (brandBadge) brandBadge.textContent = `브랜드 ${apiNum(data.brandCount)}개`;
 
-  // SECTION 2: Primary KPI(매출/주문 수) -> ad-core-kpi-card. 전부 API 값 그대로,
-  // 새 계산 없음.
+  // SECTION 2: Primary KPI. STEP 03-C: promotion-product sales lead; the whole-order total is a reference figure.
+  const salesValue = promotionSalesValue(data.productSales);
   tierOneBlock?.removeAttribute("hidden");
-  // STEP 03-B: data.revenue is the whole paid amount of the orders that contain a promotion product (other products
-  // in the same order included), so it is labelled as such. The promotion-product-only amount needs the STEP 03-C
-  // aggregation and is shown as 미집계 until then (never as 0 or as this total).
   tierOneTarget.innerHTML = [
-    ["기획전 포함 주문 총결제액", won(data.revenue), "기획전 상품이 1개 이상 포함된 주문의 전체 결제액(같은 주문의 다른 상품 포함)"],
-    ["기획전 상품 판매액", `<span class="promotion-unaggregated">미집계</span>`, "기획전 상품만의 판매액은 집계 보정(STEP 03-C) 후 표시합니다"],
+    ["기획전 상품 판매액", salesValue.html, salesValue.note],
+    ["판매 수량", apiNum(data.quantity), "기획전 상품 판매 수량(취소·반품 제외)"],
     ["포함 주문 수", apiNum(data.orderCount), "기획전 상품이 포함된 주문 수"]
   ].map(([label, value, note]) => `<article class="action-item ad-summary-card ad-core-kpi-card"><span>${esc(label)}</span><strong>${value}</strong><small class="hint-text">${esc(note)}</small></article>`).join("");
+  const basisNote = $("#promotionSummaryBasisNote");
+  if (basisNote) {
+    const membership = data.membership || {};
+    const children = (membership.categories || []).slice(1).map((category) => `${category.name || "-"}(${category.categoryNo})`).join(", ");
+    basisNote.textContent = membership.source === "cafe24_admin_api"
+      ? `집계 기준: 조회 시점의 Cafe24 카테고리 소속 상품(${membership.fetchedAt ? `${String(membership.fetchedAt).slice(0, 16).replace("T", " ")} UTC 확인` : "확인 시각 미상"})${children ? ` · 하위 카테고리 포함: ${children}` : ""}. 기간 중 소속이 바뀐 상품은 현재 소속으로 집계됩니다. 주문일 기준이며 취소·반품은 조회 시점 상태입니다.`
+      : "집계 기준: Cafe24 카테고리 소속을 확인하지 못해 기획전 상품 판매액을 집계하지 않았습니다.";
+  }
 
-  // SECTION 3: Secondary KPI(판매수량/객단가/브랜드 수/상품 수) -> kpi. 브랜드/상품
-  // 수는 이전에는 헤더 아래 텍스트 한 줄이었으나, 이번 STEP에서 정식 KPI 카드로
-  // 승격했다(Hero의 뱃지와 값은 같지만 표현 형태가 다르다 — 뱃지는 빠른 스캔용,
-  // 카드는 다른 KPI와 같은 비중으로 비교하기 위한 용도).
+  // SECTION 3: Reference and secondary KPI.
   tierTwoBlock?.removeAttribute("hidden");
   tierTwoTarget.innerHTML = [
-    ["판매 수량", apiNum(data.quantity)],
-    ["포함 주문 객단가", won(data.averageOrderValue)],
-    ["브랜드 수", apiNum(data.brandCount)],
-    ["상품 수", apiNum(data.productCount)]
-  ].map(([label, value]) => `<article class="kpi"><span>${esc(label)}</span><strong>${value}</strong></article>`).join("");
+    ["참고 · 포함 주문 총결제액", won(data.revenue), "기획전 상품이 1개 이상 포함된 주문의 전체 결제액(같은 주문의 다른 상품·배송비 포함)"],
+    ["포함 주문 객단가", won(data.averageOrderValue), "포함 주문 총결제액 ÷ 포함 주문 수"],
+    ["판매 브랜드 수", apiNum(data.brandCount), ""],
+    ["소속 상품 수", data.productCount === null || data.productCount === undefined ? `<span class="promotion-unaggregated">미확인</span>` : apiNum(data.productCount), `판매 상품 ${apiNum(data.soldProductCount)}개`]
+  ].map(([label, value, note]) => `<article class="kpi"><span>${esc(label)}</span><strong>${value}</strong>${note ? `<small class="hint-text">${esc(note)}</small>` : ""}</article>`).join("");
 
   // SECTION 4: Performance Summary. 전부 API가 이미 준 값(topBrands[0]/topProducts[0]/
   // productCount)의 문장 조합일 뿐 새 추론/계산이 아니다.
   const topBrands = Array.isArray(data.topBrands) ? data.topBrands : [];
   const topProducts = Array.isArray(data.topProducts) ? data.topProducts : [];
-  const revenue = Number(data.revenue || 0);
+  // Brand shares use promotion-product sales as the denominator, and only when that total is confirmed.
+  const salesTotal = salesValue.total;
+  const brandAmount = (brand) => Number(brand.productSalesAmount || 0);
   if (insightBlock && insightText) {
     if (!topBrands.length && !topProducts.length) {
       insightBlock.removeAttribute("hidden");
@@ -2132,30 +2197,29 @@ async function renderPromotionSummaryView() {
     } else {
       const topBrand = topBrands[0];
       const topProduct = topProducts[0];
-      const topBrandShare = topBrand && revenue > 0 ? `${(Number(topBrand.salesAmount || 0) / revenue * 100).toFixed(1)}%` : null;
+      const topBrandShare = topBrand && salesTotal > 0 ? `${(brandAmount(topBrand) / salesTotal * 100).toFixed(1)}%` : null;
       const parts = [];
-      if (topBrand) parts.push(`기획전 상품 판매액 1위 브랜드는 ${brandCanonicalDisplayName(topBrand)}${topBrandShare ? `(포함 주문 총결제액 대비 ${topBrandShare})` : ""}`);
+      if (topBrand) parts.push(`기획전 상품 판매액 1위 브랜드는 ${brandCanonicalDisplayName(topBrand)}${topBrandShare ? `(기획전 상품 판매액의 ${topBrandShare})` : ""}`);
       if (topProduct) parts.push(`1위 상품은 "${topProduct.productName || "상품명 없음"}"`);
-      parts.push(`총 ${apiNum(data.productCount)}개 상품, ${apiNum(data.brandCount)}개 브랜드가 참여 중`);
+      parts.push(`판매 상품은 ${apiNum(data.soldProductCount)}개, 판매 브랜드는 ${apiNum(data.brandCount)}개`);
       insightBlock.removeAttribute("hidden");
       insightText.textContent = `${parts.join(", ")}입니다.`;
     }
   }
 
   // SECTION 5: Brand Performance. 기존 .inventory-intel-coverage-bar 패턴(Inventory
-  // Intelligence 화면)을 그대로 재사용 — 새 CSS 없음. 기여도 %는 STEP65-3과 동일한
-  // 비율 계산(salesAmount/revenue)이다.
+  // Intelligence 화면)을 그대로 재사용 — 새 CSS 없음. STEP 03-C: 구성비는 기획전 상품 판매액(COMPLETE일 때만) 대비다.
   brandsBlock?.removeAttribute("hidden");
   topBrandsTarget.innerHTML = topBrands.length ? topBrands.map((brand, index) => {
-    const share = revenue > 0 ? Number(brand.salesAmount || 0) / revenue * 100 : null;
-    const shareLabel = share === null ? "-" : `${share.toFixed(1)}%`;
+    const share = salesTotal > 0 ? brandAmount(brand) / salesTotal * 100 : null;
+    const shareLabel = share === null ? "구성비 미확정" : `${share.toFixed(1)}%`;
     return promotionCoverageBarRow({
       rank: index + 1,
       label: brand.brand_name || brand.brand_code || "-",
       sublabel: brand.brand_code || "",
-      headline: `${won(brand.salesAmount)} (${shareLabel})`,
+      headline: `${won(brandAmount(brand))} (${shareLabel})`,
       share,
-      desc: `판매수량 ${apiNum(brand.quantitySold)} · 주문수 ${apiNum(brand.orderCount)} · 비율은 포함 주문 총결제액 대비`
+      desc: `판매수량 ${apiNum(brand.quantitySold)} · 주문수 ${apiNum(brand.orderCount)} · 비율은 기획전 상품 판매액 대비`
     });
   }).join("") : `<p class="hint-text">데이터 없음</p>`;
 
@@ -2166,7 +2230,7 @@ async function renderPromotionSummaryView() {
       rank: index + 1,
       label: product.productName || "상품명 없음",
       sublabel: "",
-      headline: won(product.salesAmount),
+      headline: won(product.productSalesAmount),
       share: null,
       desc: `${esc(product.brand_name || product.brand_code || "-")} · 판매수량 ${apiNum(product.quantitySold)}`
     })
