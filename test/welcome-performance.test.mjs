@@ -471,16 +471,17 @@ const partial = ({ refundStatus = "T", refund = "36000", undone = "F", claimStat
   const o = order("cust9", T0 + DAY, { pay: 90000, canceled: "M", coupon: 10000 });
   o.items = [{ order_item_code: `${o.order_id}-01`, order_status: "N40" }, { order_item_code: `${o.order_id}-02`, order_status: claimStatus }];
   o.actual_order_amount = { payment_amount: "54000", coupon_discount_price: "6000" };
-  o.cancellation = [{ claim_code: "C1", undone, coupon_discount_amount: "4000" }];
+  o.cancellation = [{ claim_code: "C1", undone, coupon_discount_amount: "-4000" }];
   o.return = [];
   if (refunds) o.refunds = [{ refund_code: "R1", status: refundStatus, refund_amount: refund }];
   return o;
 };
 const full = () => {
   const o = order("cust9", T0 + DAY, { pay: 90000, canceled: "T", status: "C40", coupon: 10000 });
-  // R-5-B: a completed full cancel leaves 0 actual payment and 0 actual coupon discount (SYNTHETIC: not live-verified).
+  // R-5-B: a completed full cancel leaves 0 actual payment and 0 actual coupon discount (live full cancel, 2026-12-28).
+  // The claim's coupon discount is negative, as Cafe24 sends it.
   Object.assign(o, { actual_order_amount: { payment_amount: "0", coupon_discount_price: "0" },
-    cancellation: [{ claim_code: "C1", undone: "F", coupon_discount_amount: "10000" }], return: [], refunds: [{ status: "T", refund_amount: "90000" }] });
+    cancellation: [{ claim_code: "C1", undone: "F", coupon_discount_amount: "-10000" }], return: [], refunds: [{ status: "T", refund_amount: "90000" }] });
   return o;
 };
 const rec = (couponOrders, extra = {}) => ({ memberId: "cust9", classification: "CUSTOMER", signupAt: new Date(T0).toISOString(), issuedAt: new Date(T0).toISOString(),
@@ -647,7 +648,7 @@ test("R-5-B ③: full cancel: paid 0 only when refunds equal the initial payment
 test("R-5-B ③: full cancel: discount 0 only with claims whose coupon discount equals the initial and 0 actual; paid and discount apart", () => {
   const p = (mut = o => o) => { const e = couponOrderFinance(mut(full()), 10000); return [e.state, e.paid, e.discount, e.reason]; };
   assert.deepEqual(p(o => ({ ...o, cancellation: [], return: [] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "no claim record: paid only");
-  assert.deepEqual(p(o => ({ ...o, cancellation: [{ undone: "F", coupon_discount_amount: "3000" }] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "claimed 3,000 of 10,000");
+  assert.deepEqual(p(o => ({ ...o, cancellation: [{ undone: "F", coupon_discount_amount: "-3000" }] })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "claimed 3,000 of 10,000");
   assert.deepEqual(p(o => ({ ...o, actual_order_amount: { payment_amount: "0", coupon_discount_price: "10000" } })), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], "actual coupon discount left");
   assert.deepEqual(p(o => ({ ...o, refunds: [{ status: "T", refund_amount: "50000" }] })), ["FULL_CLAIM", null, 0, "REFUND_AMOUNT_MISMATCH"], "discount only");
   const f = fin(rec([{ hash: "h", ...couponOrderFinance({ ...full(), cancellation: [], return: [] }, 10000) }]));
@@ -662,4 +663,90 @@ test("R-5-B ③: partial cancel: discount needs a claim and must equal the actua
   assert.deepEqual([off.paid, off.discount, off.reason], [54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "10,000 - 4,000 = 6,000 is not the actual 8,000");
   const bad = e(o => { o.refunds[0].refund_amount = "30000"; });
   assert.deepEqual([bad.paid, bad.discount, bad.reason], [null, 6000, "REFUND_AMOUNT_MISMATCH"], "paid and discount judged apart");
+});
+
+// ---- STEP 07-K-FIX: Cafe24 sends the coupon discount a claim cancels as a negative amount ------------------------------
+// LIVE shape: the first real full cancel of a WELCOME coupon order (read 2026-12-28 with CLAIM_EMBED). Amounts, states,
+// types and signs as returned; claim, refund and item codes replaced.
+const liveFull = () => ({ paid: "T", canceled: "T",
+  initial_order_amount: { order_price_amount: "380000.00", shipping_fee: "0.00", coupon_discount_price: "38000.00", payment_amount: "342000.00" },
+  actual_order_amount: { order_price_amount: "0.00", shipping_fee: "0.00", coupon_discount_price: "0.00", payment_amount: "0.00" },
+  items: [{ order_item_code: "20261224-9000001-01", order_status: "C40", coupon_discount_price: "0.00", payment_amount: null }],
+  cancellation: [{ claim_code: "C20261228-9000001", undone: "F", coupon_discount_amount: "-38000.00", refund_amounts: [{ payment_method: "card", amount: "342000.00" }],
+    point_used: "0.00", credit_used: "0.00", items: [{ order_item_code: "20261224-9000001-01", order_status: "C40", status_code: "C2", claim_quantity: 0 }] }],
+  return: [],
+  refunds: [{ refund_code: "C20261228-9000001", status: "T", refund_date: "2026-12-28T16:22:33+09:00", refund_amount: "342000.00", changed_refund_amount: "0.00",
+    refund_shipping_fee: "0.00", coupon_discount_amount: "-38000.00" }] });
+const money2 = e => [e.state, e.paid, e.discount, e.reason];
+
+test("K-FIX LIVE shape: full cancel 342,000 paid with -38,000 claimed discount is 0 paid, 0 burden, COMPLETE", () => {
+  const e = couponOrderFinance(liveFull(), 38000);
+  assert.deepEqual([...money2(e), e.initialPaid, e.initialDiscount], ["FULL_CLAIM", 0, 0, null, 342000, 38000]);
+  const f = fin(rec([{ hash: "h", ...e }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.discountBurdenUnconfirmedOrders, f.fullClaimOrders, f.validCouponOrders, f.status], [0, 0, 0, 1, 0, "COMPLETE"]);
+});
+
+test("K-FIX: missing, positive or malformed claimed discount stays unconfirmed; the paid figure is judged on its own", () => {
+  for (const v of [undefined, null, "", "38000.00", 38000, "--38000", "- 38000", "-", "-abc", "-38000.00 KRW", -Infinity, NaN, true, "-37999.00", "0.00"]) {
+    const o = liveFull();
+    if (v === undefined) delete o.cancellation[0].coupon_discount_amount; else o.cancellation[0].coupon_discount_amount = v;
+    const e = couponOrderFinance(o, 38000);
+    assert.deepEqual(money2(e), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"], String(v));
+    const f = fin(rec([{ hash: "h", ...e }]));
+    assert.deepEqual([f.discountBurdenConfirmedSubtotal, f.status], [null, "PARTIAL"], String(v));
+    const p = partial();
+    if (v === undefined) delete p.cancellation[0].coupon_discount_amount; else p.cancellation[0].coupon_discount_amount = v;
+    assert.deepEqual(money2(couponOrderFinance(p, 10000)), ["PARTIAL_CLAIM", 54000, null, "COUPON_DISCOUNT_UNCONFIRMED"], `partial ${v}`);
+  }
+});
+
+test("K-FIX: only the claimed discount may be negative: a negative refund, payment or order discount is never confirmed", () => {
+  const p = mut => { const o = liveFull(); mut(o); return money2(couponOrderFinance(o, 38000)); };
+  assert.deepEqual(p(o => { o.refunds[0].refund_amount = "-342000.00"; }), ["FULL_CLAIM", null, 0, "REFUND_AMOUNT_MISMATCH"]);
+  assert.deepEqual(p(o => { o.actual_order_amount.payment_amount = "-342000.00"; }), ["FULL_CLAIM", null, 0, "REFUND_AMOUNT_MISMATCH"]);
+  assert.deepEqual(p(o => { o.actual_order_amount.coupon_discount_price = "-38000.00"; }), ["FULL_CLAIM", 0, null, "COUPON_DISCOUNT_UNCONFIRMED"]);
+  assert.equal(p(o => { o.initial_order_amount.coupon_discount_price = "-38000.00"; })[2], null);
+  // Claim read failed (no claim arrays) or claim withdrawn: nothing confirmed.
+  assert.deepEqual(p(o => { delete o.cancellation; delete o.return; delete o.refunds; }), ["CLAIM_IN_PROGRESS", null, null, "CLAIM_DETAIL_UNREAD"]);
+  assert.deepEqual(p(o => { o.cancellation[0].undone = "T"; }), ["CLAIM_IN_PROGRESS", null, null, "CLAIM_WITHDRAWN"]);
+});
+
+test("K-FIX SYNTHETIC partial cancels: remaining payment and coupon burden, one claim or a cancel plus a return", () => {
+  // No live partial cancel exists: the sign is the live full cancel's, the rest is assumed. 380,000 - 38,000 = 342,000 paid.
+  const make = (items, claims, refunds, paid, disc) => ({ ...liveFull(), canceled: "M", items: items.map((s, i) => ({ order_item_code: `x-0${i}`, order_status: s })), ...claims, refunds,
+    actual_order_amount: { shipping_fee: "0.00", payment_amount: paid, coupon_discount_price: disc } });
+  const c = v => ({ claim_code: v, undone: "F", coupon_discount_amount: v }), r = v => ({ status: "T", refund_amount: v });
+  const one = make(["N40", "C40"], { cancellation: [c("-15000.00")], return: [] }, [r("135000.00")], "207000.00", "23000.00");
+  assert.deepEqual(money2(couponOrderFinance(one, 38000)), ["PARTIAL_CLAIM", 207000, 23000, null]);
+  const two = make(["N40", "C40", "R40"], { cancellation: [c("-15000.00")], return: [c("-8000.00")] }, [r("135000.00"), r("72000.00")], "135000.00", "15000.00");
+  assert.deepEqual(money2(couponOrderFinance(two, 38000)), ["PARTIAL_CLAIM", 135000, 15000, null]);
+  const zero = make(["N40", "C40"], { cancellation: [c("0.00")], return: [] }, [r("135000.00")], "207000.00", "38000.00");
+  assert.deepEqual(money2(couponOrderFinance(zero, 38000)), ["PARTIAL_CLAIM", 207000, 38000, null], "a claim that cancels no coupon discount");
+  const over = make(["N40", "C40"], { cancellation: [c("-39000.00")], return: [] }, [r("135000.00")], "207000.00", "0.00");
+  assert.deepEqual(money2(couponOrderFinance(over, 38000)), ["PARTIAL_CLAIM", 207000, null, "COUPON_DISCOUNT_UNCONFIRMED"], "more than the initial discount");
+  const f = fin(rec([{ hash: "h", ...couponOrderFinance(two, 38000) }]));
+  assert.deepEqual([f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.validCouponOrders, f.status], [135000, 15000, 1, "COMPLETE"]);
+});
+
+test("K-FIX: stored order fully canceled in the live shape, coupon restored, then reused: COMPLETE each time, counted once", async () => {
+  const db = store();
+  const a = order("cust1", T0 + DAY, { pay: 342000, coupon: 38000 });
+  const m = { id: "cust1", signup: T0, orders: [a], use: a.order_id };
+  const w = world([m]);
+  const finance = async day => {
+    const out = await run(db, w.up, T0 + day * DAY);
+    const f = aggregate(loadRecords(db).map(r => ({ ...r, asOf: new Date(T0 + day * DAY).toISOString() })), RANGE).cohort.financial;
+    return [f.historicalCouponOrders, f.validCouponOrders, f.fullClaimOrders, f.paidAfterClaimsConfirmedSubtotal, f.discountBurdenConfirmedSubtotal, f.status, out.status];
+  };
+  assert.deepEqual(await finance(2), [1, 1, 0, 342000, 38000, "COMPLETE", "COMPLETE"]);
+  const { order_id, member_id, order_date } = a;
+  Object.assign(a, liveFull(), { order_id, member_id, order_date });
+  m.use = null; // restored, unused
+  assert.deepEqual(await finance(8), [1, 0, 1, 0, 0, "COMPLETE", "COMPLETE"]);
+  const b = order("cust1", T0 + 10 * DAY, { pay: 90000, coupon: 10000 });
+  m.orders.push(b);
+  m.use = b.order_id;
+  assert.deepEqual(await finance(15), [2, 1, 1, 90000, 10000, "COMPLETE", "COMPLETE"]);
+  assert.deepEqual(await finance(31), [2, 1, 1, 90000, 10000, "COMPLETE", "COMPLETE"]);
+  assert.equal(loadRecords(db)[0].couponOrders.length, 2);
 });

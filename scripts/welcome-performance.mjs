@@ -200,6 +200,14 @@ function readLostDecided(old, rec, issues) {
 // The claim and refund field names follow the Cafe24 docs (2026-12-01); not live-verified, a missing array reads unread.
 const DONE = /^[CR]40$/;
 const total = xs => (xs.every(x => x !== null) ? xs.reduce((a, b) => a + b, 0) : null);
+// Coupon discount a claim cancels: Cafe24 sends it negative ("-38000.00", live full cancel 2026-12-28); returned as the
+// positive amount canceled. 0 = no coupon discount canceled. A positive, missing or malformed value is null (sign not
+// verified, never guessed). This field only: every other amount keeps strictMoney, where a negative value is null.
+const canceledDiscount = v => {
+  if (strictMoney(v) === 0) return 0;
+  if (typeof v === "number") return v < 0 ? strictMoney(-v) : null;
+  return typeof v === "string" && v.startsWith("-") ? strictMoney(v.slice(1)) : null;
+};
 export const orderHash = id => createHash("sha256").update(String(id)).digest("hex");
 export function couponOrderFinance(order, initialDiscount) {
   const out = { state: "UNREAD", reason: null, initialPaid: null, paid: null, paidExShipping: null, initialDiscount: null, discount: null, pointIncentive: null };
@@ -237,7 +245,7 @@ export function couponOrderFinance(order, initialDiscount) {
     // discounts add up to the initial discount and the actual coupon discount is 0. Otherwise null, never a guessed 0.
     const refundAll = total(o.refunds.map(r => strictMoney(r?.refund_amount)));
     const paidZero = out.initialPaid !== null && refundAll === out.initialPaid && strictMoney(act.payment_amount) === 0;
-    const claimDiscAll = all.length ? total(all.map(c => strictMoney(c?.coupon_discount_amount))) : null;
+    const claimDiscAll = all.length ? total(all.map(c => canceledDiscount(c?.coupon_discount_amount))) : null;
     const discZero = out.initialDiscount !== null && claimDiscAll === out.initialDiscount && strictMoney(act.coupon_discount_price) === 0;
     return { ...out, state: "FULL_CLAIM", reason: !paidZero ? "REFUND_AMOUNT_MISMATCH" : !discZero ? "COUPON_DISCOUNT_UNCONFIRMED" : null,
       paid: paidZero ? 0 : null, paidExShipping: paidZero ? 0 : null, discount: discZero ? 0 : null };
@@ -247,7 +255,7 @@ export function couponOrderFinance(order, initialDiscount) {
   const left = out.initialPaid !== null && refund !== null ? out.initialPaid - refund : null;
   out.paid = left !== null && left === strictMoney(act.payment_amount) ? left : null;
   // Discount: needs at least one claim, and initial - claimed coupon discount must equal the actual coupon discount.
-  const claimDisc = all.length ? total(all.map(c => strictMoney(c?.coupon_discount_amount))) : null;
+  const claimDisc = all.length ? total(all.map(c => canceledDiscount(c?.coupon_discount_amount))) : null;
   const discLeft = out.initialDiscount !== null && claimDisc !== null && claimDisc <= out.initialDiscount ? out.initialDiscount - claimDisc : null;
   out.discount = discLeft !== null && discLeft === strictMoney(act.coupon_discount_price) ? discLeft : null;
   return { ...out, state: "PARTIAL_CLAIM", reason: out.paid === null ? "REFUND_AMOUNT_MISMATCH" : out.discount === null ? "COUPON_DISCOUNT_UNCONFIRMED" : null };
