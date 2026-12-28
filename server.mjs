@@ -202,6 +202,14 @@ function loadPromotionDashboard() {
     log: (entry) => console.warn(`[promotion-dashboard] ${JSON.stringify(entry)}`) })).catch((error) => { promotionDashboardPromise = null; throw error; });
   return promotionDashboardPromise;
 }
+// STEP 03-D-B: read-only promotion registry API, same gate; loaded on the first authorized request, never creates the store.
+let promotionRegistryPromise = null;
+function loadPromotionRegistry() {
+  promotionRegistryPromise ||= import("./scripts/promotion-registry-api.mjs").then((m) => m.promotionRegistryFromEnv({ workDir,
+    authorized: isPromotionDashboardAuthorized, log: (entry) => console.warn(`[promotion-registry] ${JSON.stringify(entry)}`) }))
+    .catch((error) => { promotionRegistryPromise = null; throw error; });
+  return promotionRegistryPromise;
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -351,6 +359,10 @@ const server = isMainModule ? createServer(async (req, res) => {
     if (url.pathname.startsWith("/api/promotion-analytics/")) {
       if (!isPromotionDashboardAuthorized(req)) return json(res, { ok: false, error: "UNAUTHORIZED", data: null }, 401);
       return (await loadPromotionDashboard())(req, res, url);
+    }
+    if (url.pathname.startsWith("/api/promotion-registry/")) {
+      if (!isPromotionDashboardAuthorized(req)) return json(res, { ok: false, error: "UNAUTHORIZED", data: null }, 401);
+      return (await loadPromotionRegistry())(req, res, url);
     }
     if (url.pathname === "/") {
       return serveFile(res, join(outputDir, "samplas-marketing-os.html"));
