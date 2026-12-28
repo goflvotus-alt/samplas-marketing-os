@@ -1,5 +1,8 @@
-// PROMOTION ANALYTICS STEP 5-C: dashboard UI. The view code is taken from the page script and run with a stub
-// fetch and a minimal DOM, so no browser is needed. Synthetic data only.
+// PROMOTION ANALYTICS UI (STEP 5-C, merged with Promotion Intelligence in STEP 03-B).
+// - Menu: Promotion Analytics is the promotion (category) sales view; #promotion-summary is a hidden alias of it.
+// - The shared GET /api/promotion-analytics/* panels (coupon, CRM, observation verdict) are tested here as pure
+//   functions; the campaign dashboard that uses them now lives in CRM Intelligence (crm-intelligence-ui.test.mjs).
+// The page code is taken from the page script and run with a stub fetch and a minimal DOM. Synthetic data only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,72 +12,81 @@ const html = fs.readFileSync(new URL("../outputs/samplas-marketing-os.html", imp
 const css = fs.readFileSync(new URL("../outputs/samplas-marketing-os.css", import.meta.url), "utf8");
 
 const START = "// ---- PROMOTION ANALYTICS (STEP 5-C)";
-const END = "// STEP65-3/STEP65-4: Promotion Intelligence.";
-const block = js.slice(js.indexOf(START), js.indexOf(END));
+const CRM = "// ---- CRM INTELLIGENCE (STEP 02-A)";
+const PI = "// STEP65-3/STEP65-4: Promotion Intelligence.";
+const block = js.slice(js.indexOf(START), js.indexOf(CRM));
+const piBlock = js.slice(js.indexOf(PI), js.indexOf("async function renderOverviewLiveData"));
 const escSource = js.slice(js.indexOf("function esc(value)"), js.indexOf("}", js.indexOf("function esc(value)")) + 1);
 
-function node(id) {
-  return { id, innerHTML: "", textContent: "", hidden: false, disabled: false, className: "", value: "", dataset: {}, attrs: {},
-    listeners: {}, classList: { toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener(t, f) { this.listeners[t] = f; } };
+function panels() {
+  const fetchWithOperatorSession = () => { throw new Error("no fetch in pure panel tests"); };
+  return new Function("fetchWithOperatorSession", "$", "$$", `${escSource}\n${block}\nreturn { paCouponHtml, paCrmHtml, paLimitsHtml, paObservationVerdict, paShow, paRate, paCount };`)(fetchWithOperatorSession, () => null, () => []);
 }
 
-function load(respond) {
-  const nodes = Object.fromEntries(["paCampaignSelect", "paCampaignName", "paHeaderMeta", "paStatusBanner", "paRefreshButton"].map((id) => [`#${id}`, node(id)]));
-  const tabs = ["Overview", "Coupon", "CRM", "History"].map((t) => Object.assign(node(t), { dataset: { paTab: t } }));
-  const panels = ["Overview", "Coupon", "CRM", "History"].map((t) => Object.assign(node(t), { dataset: { paPanel: t } }));
-  const calls = [];
-  const fetchWithOperatorSession = (url, init) => { calls.push(url); return respond(url, init); };
-  const $ = (s) => nodes[s] || null;
-  const $$ = (s) => (s === "[data-pa-tab]" ? tabs : s === "[data-pa-panel]" ? panels : []);
-  const api = new Function("fetchWithOperatorSession", "$", "$$", `${escSource}\n${block}\nreturn { paState, paRender, paSelectCampaign, paRefreshObservation, renderPromotionAnalyticsView, paOverviewHtml, paCouponHtml, paCrmHtml, paHistoryHtml, paHeaderHtml, paObservationVerdict, paContext, paShow, paRate, paCount };`)(fetchWithOperatorSession, $, $$);
-  return { ...api, nodes, tabs, panels, calls };
-}
-
-const reply = (body, status = 200) => Promise.resolve({ ok: status < 400, status, json: async () => body });
-const campaign = (id, status, extra = {}) => ({ campaignId: id, campaignName: `NAME ${id}`, campaignType: "CRM_CONVERSION", campaignStatus: status,
-  campaignStartAt: "2026-12-01T01:00:00.000Z", campaignEndAt: "2027-03-01T01:00:00.000Z",
-  audienceSummary: { audienceStatus: "IMPORTED", issuedCouponCount: 5, uniqueCustomerCount: 5, testIssueCount: 1, excludedIssueCount: 0 }, ...extra });
-const detail = (id, baselineStatus = "STORED") => ({ campaign: campaign(id, "ACTIVE"), coupons: [{ couponNo: "7000000000000000001", terms: { name: "T", benefit: { percent: "10.00" } } }],
-  audienceSummary: campaign(id).audienceSummary,
+const campaign = (id) => ({ campaignId: id, campaignName: `NAME ${id}`, campaignType: "CRM_CONVERSION", campaignStatus: "ACTIVE",
+  campaignStartAt: "2026-12-01T01:00:00.000Z", campaignEndAt: "2027-03-01T01:00:00.000Z" });
+const detail = (id, baselineStatus = "STORED") => ({ campaign: campaign(id), coupons: [{ couponNo: "7000000000000000001", terms: { name: "T", benefit: { percent: "10.00" } } }],
+  audienceSummary: { audienceStatus: "IMPORTED", issuedCouponCount: 5, uniqueCustomerCount: 5, testIssueCount: 1, excludedIssueCount: 0 },
   baseline: { status: baselineStatus, completeness: baselineStatus === "STORED" ? "COMPLETE" : baselineStatus, unverified: [], revision: 1,
-    payload: { period: { since: "2026-09-01", until: "2026-11-30" } }, initialMemberStatus: { BUYER: 2, NON_BUYER: 3, UNVERIFIED: 0 } },
-  reportingPoints: [{ point: "D+0", asOf: "2026-12-01T01:00:00.000Z", reached: true }] });
-const history = (id) => ({ campaignId: id, snapshots: [], reportingPoints: [{ point: "D+0", asOf: "2026-12-01T01:00:00.000Z", reached: true, stored: false }, { point: "D+90", asOf: "2027-03-01T01:00:00.000Z", reached: false, stored: false }] });
+    payload: { period: { since: "2026-09-01", until: "2026-11-30" } }, initialMemberStatus: { BUYER: 2, NON_BUYER: 3, UNVERIFIED: 0 } } });
 const crmPerf = (over = {}) => ({ eligibleCustomerCount: 5, purchasingCustomerCount: 0, purchaseConversionRate: 0, campaignAudiencePaidAmount: 0,
   firstCampaignPurchaseCustomerCount: 0, repeatPurchasingCustomerCount: 0, repeatPurchaseRate: null, couponOnlyCustomerCount: 0, nonCouponOnlyCustomerCount: 0,
   mixedCustomerCount: 0, noPurchaseCustomerCount: 5, attributionUnverifiedCustomerCount: 0, byBaseline: {}, repeatWithinDays: {},
   purchaseStatus: "COMPLETE", orderHistoryStatus: "COMPLETE", financialStatus: "COMPLETE", attributionStatus: "COMPLETE", repeatStatus: "COMPLETE", ...over });
-const observation = (id, meta = {}, over = {}) => ({ ok: true,
+const observation = (id, meta = {}, over = {}) => ({
   data: { campaignId: id, coupons: [{ couponNo: "7000000000000000001", completeness: "COMPLETE", unverified: [], performance: { issuedCouponCount: 5, uniqueCustomerCount: 5, usedCouponCount: 0, couponUsageRate: 0, uniqueCouponUsers: 0 } }],
     crm: { completeness: "COMPLETE", performance: crmPerf(over) }, load: { upstreamCalls: 10, maxUpstreamCalls: 300, elapsedMs: 100, maxDurationMs: 90000, timeExceeded: false, budgetReached: false } },
   meta: { completeness: "COMPLETE", collectedAt: "2026-12-13T09:00:00.000Z", collectionMode: "INDEPENDENT_LEDGER_READS_SAME_ASOF", ledgerAgreement: "SAME", baselineStatus: "STORED", unverified: [], ...meta } });
 
-function stdServer(extra = {}) {
-  return (url) => {
-    if (url === "/api/promotion-analytics/campaigns") return reply({ ok: true, data: { campaigns: [campaign("draft-one", "DRAFT"), campaign("active-one", "ACTIVE"), campaign("active-two", "ACTIVE")] } });
-    const m = /campaigns\/([^/]+)(\/history|\/observation)?$/.exec(url);
-    if (extra[url]) return extra[url]();
-    if (m[2] === "/history") return reply({ ok: true, data: history(m[1]) });
-    if (m[2] === "/observation") return reply(observation(m[1]));
-    return reply({ ok: true, data: detail(m[1]) });
-  };
+// ---- Promotion (category) view harness ----
+function node(id) {
+  return { id, innerHTML: "", textContent: "", className: "", attrs: { hidden: "" }, listeners: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; }, addEventListener(t, f) { this.listeners[t] = f; } };
 }
-const obsCalls = (calls) => calls.filter((u) => u.endsWith("/observation")).length;
+const PI_IDS = ["promotionSummaryName", "promotionSummaryStatusBadge", "promotionSummaryStatusBadgeText", "promotionSummaryMeta", "promotionSummaryPeriodBadge",
+  "promotionSummaryProductBadge", "promotionSummaryBrandBadge", "promotionSummaryStatusBanner", "promotionSummaryInsight", "promotionSummaryInsightText",
+  "promotionSummaryTierOneBlock", "promotionSummaryTierOne", "promotionSummaryTierTwoBlock", "promotionSummaryTierTwo", "promotionSummaryBrandsBlock",
+  "promotionSummaryTopBrandsList", "promotionSummaryProductsBlock", "promotionSummaryTopProductsList", "promotionSelectorTriggerLabel", "promotionSelectorList",
+  "promotionSelectorDropdown", "promotionSelectorTrigger"];
+function loadPromotion(search, respond) {
+  const nodes = Object.fromEntries(PI_IDS.map((id) => [`#${id}`, node(id)]));
+  const calls = [];
+  const url = { href: `https://os.example/${search}#promotion-analytics`, search, hash: "#promotion-analytics" };
+  const window = { location: url, history: { pushState(_s, _t, next) { url.search = new URL(next, url.href).search; }, replaceState(_s, _t, next) { url.search = new URL(next, url.href).search; } } };
+  const getJson = async (path) => { calls.push(path); return respond(path); };
+  const won = (v) => `${Number(v || 0).toLocaleString("en-US")}원`;
+  const apiNum = (v) => Number(v || 0).toLocaleString("en-US");
+  const api = new Function("$", "$$", "window", "document", "getJson", "won", "apiNum", "brandCanonicalDisplayName",
+    `${escSource}\n${piBlock}\nreturn { renderPromotionSummaryView, PROMOTION_CATALOG, PROMOTION_SELECTABLE };`)(
+    (s) => nodes[s] || null, () => [], window, {}, getJson, won, apiNum, (b) => b.brand_name || b.brand_code);
+  return { ...api, nodes, calls, url };
+}
+const summary = { ok: true, categoryNo: 425, status: "UNKNOWN", since: "2026-12-01", until: "2026-12-28", productCount: 42, brandCount: 2,
+  revenue: 1000000, orderCount: 4, quantity: 6, averageOrderValue: 250000,
+  topBrands: [{ brand_code: "B1", brand_name: "BRAND ONE", salesAmount: 300000, quantitySold: 3, orderCount: 2 }],
+  topProducts: [{ productNo: "1", productName: "P1", brand_code: "B1", brand_name: "BRAND ONE", quantitySold: 3, salesAmount: 300000 }] };
 
-test("menu, hash and route are wired directly below Promotion Intelligence", () => {
+test("menu: Promotion Intelligence is merged into Promotion Analytics; #promotion-summary is a hidden alias; CRM Intelligence and Brand Intelligence stay", () => {
   const items = js.slice(0, js.indexOf("];"));
-  const summary = items.indexOf('view: "PromotionSummary"');
-  const analytics = items.indexOf('{ view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-analytics", group: "management", hidden: false }');
-  assert.ok(summary > 0 && analytics > summary);
-  assert.equal((items.slice(summary, analytics).match(/\{ view:/g) || []).length, 0, "no other item between them");
+  assert.match(items, /\{ view: "BrandDashboard", label: "Brand Intelligence", hash: "brand-dashboard", group: "management", hidden: false \}/);
+  assert.doesNotMatch(items, /label: "Promotion Intelligence"/, "no separate Promotion Intelligence menu");
+  assert.doesNotMatch(items, /view: "PromotionSummary"/);
+  assert.match(items, /\{ view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-summary", group: "management", hidden: true \}/);
+  assert.match(items, /\{ view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-analytics", group: "management", hidden: false \}/);
+  assert.match(items, /\{ view: "CrmIntelligence", label: "CRM Intelligence", hash: "crm-intelligence", group: "management", hidden: false \}/);
   assert.match(js, /PromotionAnalytics: "promotion-analytics",/);
-  assert.match(js, /if \(targetView === "PromotionAnalytics" && shouldLoadRoute\) renderPromotionAnalyticsView\(\);/);
-  assert.match(js, /if \(targetView === "PromotionSummary" && shouldLoadRoute\) renderPromotionSummaryView\(\);/);
-  assert.match(html, /<section id="PromotionAnalytics" class="view promotion-analytics">/);
-  assert.match(html, /<section id="PromotionSummary"/);
+  assert.match(js, /"promotion-summary": "PromotionAnalytics"/, "old address maps to the merged view");
+  assert.match(js, /if \(targetView === "PromotionAnalytics" && shouldLoadRoute\) renderPromotionSummaryView\(\);/);
+  assert.doesNotMatch(js, /targetView === "PromotionSummary"|renderPromotionAnalyticsView/);
+  assert.doesNotMatch(html, /<section id="PromotionSummary"/);
+  const section = html.slice(html.indexOf('<section id="PromotionAnalytics"'), html.indexOf('<section id="CrmIntelligence"'));
+  for (const id of ["promotionSelectorTrigger", "promotionSummaryTierOne", "promotionSummaryTopBrandsList", "promotionSummaryTopProductsList", "promotionGa4Block"]) assert.match(section, new RegExp(`id="${id}"`), id);
+  assert.match(section, /href="#crm-intelligence"/);
+  assert.doesNotMatch(section, /paCampaignSelect|paRefreshButton|data-pa-tab/, "no CRM campaign dashboard left in Promotion Analytics");
 });
 
-test("new CSS is scoped to the view and the page keeps no browser storage", () => {
+test("CSS stays scoped and the shared block keeps no browser storage and only reads", () => {
   const added = css.slice(css.indexOf("/* PROMOTION ANALYTICS STEP 5-C"));
   const selectors = added.replace(/\/\*[\s\S]*?\*\//g, "").match(/[^{}]+(?=\{)/g).map((s) => s.trim()).filter((s) => !s.startsWith("@media"));
   assert.ok(selectors.length > 10);
@@ -83,113 +95,60 @@ test("new CSS is scoped to the view and the page keeps no browser storage", () =
   assert.doesNotMatch(code, /localStorage|sessionStorage|indexedDB|document\.cookie/);
   assert.doesNotMatch(block, /method:\s*"(POST|PUT|PATCH|DELETE)"/i);
   assert.doesNotMatch(block, /Authorization|Basic /);
+  assert.doesNotMatch(block, /\/observation/, "the shared block never starts an observation itself");
 });
 
-test("entry loads campaigns, picks the first ACTIVE one, reads detail and history only", async () => {
-  const ui = load(stdServer());
-  await ui.renderPromotionAnalyticsView();
-  assert.equal(ui.paState.selectedId, "active-one");
-  assert.deepEqual(ui.calls, ["/api/promotion-analytics/campaigns", "/api/promotion-analytics/campaigns/active-one", "/api/promotion-analytics/campaigns/active-one/history"]);
-  for (const t of ui.tabs) { t.listeners.click(); }
-  await ui.renderPromotionAnalyticsView();
-  assert.equal(obsCalls(ui.calls), 0, "no observation on entry, re-entry or tab change");
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /아직 조회하지 않았습니다/);
-  assert.match(ui.panels[0].innerHTML, /미수집/);
+test("promotion view: total of orders containing promotion products is labelled as such; promotion-product sales is 미집계; brand and product analysis kept", async () => {
+  const ui = loadPromotion("", () => summary);
+  await ui.renderPromotionSummaryView();
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary"]);
+  assert.equal(ui.url.search, "?promotion=online-garage", "default selection");
+  const one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
+  assert.match(one, /기획전 포함 주문 총결제액<\/span><strong>1,000,000원/);
+  assert.match(one, /같은 주문의 다른 상품 포함/);
+  assert.match(one, /기획전 상품 판매액<\/span><strong><span class="promotion-unaggregated">미집계/);
+  assert.doesNotMatch(one, /<span>매출<\/span>/, "no bare 매출 label");
+  assert.match(ui.nodes["#promotionSummaryTierTwo"].innerHTML, /포함 주문 객단가/);
+  assert.match(ui.nodes["#promotionSummaryTopBrandsList"].innerHTML, /BRAND ONE[\s\S]*300,000원[\s\S]*포함 주문 총결제액 대비/);
+  assert.match(ui.nodes["#promotionSummaryTopProductsList"].innerHTML, /P1/);
+  assert.match(ui.nodes["#promotionSummaryInsightText"].textContent, /기획전 상품 판매액 1위 브랜드는 BRAND ONE\(포함 주문 총결제액 대비 30\.0%\)/);
+  assert.match(html, /<strong class="promotion-unaggregated">미연결<\/strong>/);
+  assert.equal((html.match(/class="promotion-unaggregated">미연결/g) || []).length, 4, "GA4 banner, click, CTR, inflow: 미연결, never 0");
 });
 
-test("campaign select reads detail and history only; observation runs only on REFRESH and is deduplicated", async () => {
-  let release;
-  const ui = load(stdServer({ "/api/promotion-analytics/campaigns/active-two/observation": () => new Promise((r) => { release = () => r(reply(observation("active-two")).then((x) => x)); }) }));
-  await ui.renderPromotionAnalyticsView();
-  ui.nodes["#paCampaignSelect"].listeners.change({ target: { value: "active-two" } });
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(obsCalls(ui.calls), 0);
-  const first = ui.paRefreshObservation();
-  ui.nodes["#paRefreshButton"].listeners.click();
-  ui.paRefreshObservation();
-  assert.equal(obsCalls(ui.calls), 1, "duplicate clicks do not send a second request");
-  assert.equal(ui.nodes["#paRefreshButton"].disabled, true);
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /조회하는 중/);
-  release();
-  await first;
-  assert.equal(ui.nodes["#paRefreshButton"].disabled, false);
-  assert.ok(ui.paState.observations.get("active-two"));
+test("437 is no longer offered but kept: an old ?promotion=irun-ssb link still opens it", async () => {
+  const ui = loadPromotion("?promotion=irun-ssb", () => ({ ...summary, categoryNo: 437 }));
+  assert.deepEqual(ui.PROMOTION_SELECTABLE.map((e) => e.categoryNo), ["425"]);
+  assert.ok(ui.PROMOTION_CATALOG.some((e) => e.categoryNo === "437" && e.ended));
+  await ui.renderPromotionSummaryView();
+  assert.doesNotMatch(ui.nodes["#promotionSelectorList"].innerHTML, /irun-ssb|이런/);
+  assert.deepEqual(ui.calls, ["/api/promotion/437/summary"]);
 });
 
-test("a late observation never shows under another campaign, a late detail is dropped", async () => {
-  let releaseObs, releaseDetail;
-  const ui = load(stdServer({
-    "/api/promotion-analytics/campaigns/active-one/observation": () => new Promise((r) => { releaseObs = () => r(reply(observation("active-one"))); }),
-    "/api/promotion-analytics/campaigns/draft-one": () => new Promise((r) => { releaseDetail = () => r(reply({ ok: true, data: detail("draft-one") })); })
-  }));
-  await ui.renderPromotionAnalyticsView();
-  const obs = ui.paRefreshObservation();
-  const slow = ui.paSelectCampaign("draft-one");
-  await ui.paSelectCampaign("active-two");
-  releaseObs(); await obs;
-  releaseDetail(); await slow;
-  assert.equal(ui.paState.selectedId, "active-two");
-  assert.equal(ui.paState.detail.has("draft-one"), false, "late detail of an old selection is dropped");
-  assert.ok(ui.paState.observations.get("active-one"), "kept under its own campaign");
-  assert.equal(ui.paContext().obs, null, "not shown for the selected campaign");
-  assert.doesNotMatch(ui.panels[0].innerHTML, /pa-kpi[^]*0\.0%/);
+test("summary error is shown, no figures", async () => {
+  const ui = loadPromotion("", () => ({ ok: false, error: "Cafe24 unavailable" }));
+  await ui.renderPromotionSummaryView();
+  assert.match(ui.nodes["#promotionSummaryStatusBanner"].innerHTML, /데이터를 불러오지 못했습니다[\s\S]*Cafe24 unavailable/);
+  assert.equal(ui.nodes["#promotionSummaryTierOne"].innerHTML.includes("원"), false);
 });
 
-test("an observation answer for another campaign ID is not stored", async () => {
-  const ui = load(stdServer({ "/api/promotion-analytics/campaigns/active-one/observation": () => reply(observation("active-two")) }));
-  await ui.renderPromotionAnalyticsView();
-  await ui.paRefreshObservation();
-  assert.equal(ui.paState.observations.size, 0);
-  assert.equal(ui.paState.observationErrors.get("active-one").error, "BAD_RESPONSE");
-});
-
-test("timeout and errors are shown in Korean; a failure keeps the earlier result as a past observation", async () => {
-  let mode = "ok";
-  const ui = load(stdServer({ "/api/promotion-analytics/campaigns/active-one/observation": () => {
-    if (mode === "ok") return reply(observation("active-one"));
-    if (mode === "busy") return reply({ ok: false, error: "OBSERVATION_BUSY", data: null }, 429);
-    const e = new Error("aborted"); e.name = "AbortError"; return Promise.reject(e);
-  } }));
-  await ui.renderPromotionAnalyticsView();
-  await ui.paRefreshObservation();
-  mode = "timeout";
-  await ui.paRefreshObservation();
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /응답 시간이 초과되었습니다/);
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /과거 값/);
-  assert.match(ui.nodes["#paHeaderMeta"].innerHTML, /과거 관측/);
-  assert.ok(ui.paState.observations.get("active-one"), "earlier success kept");
-  mode = "busy";
-  await ui.paRefreshObservation();
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /다른 캠페인의 성과를 조회하는 중/);
-  assert.match(block, /PA_OBSERVATION_TIMEOUT_MS = 125000/);
-});
-
-test("campaign list failure shows an error without numbers", async () => {
-  const ui = load(() => reply({ ok: false, error: "STORE_UNAVAILABLE", data: null }, 503));
-  await ui.renderPromotionAnalyticsView();
-  assert.match(ui.nodes["#paStatusBanner"].innerHTML, /분석 원장을 찾을 수 없습니다/);
-  assert.equal(ui.paState.selectedId, null);
-});
-
-test("null is never shown as 0, and a real 0 stays 0", () => {
-  const ui = load(stdServer());
+test("shared panels: null is never shown as 0, a real 0 stays 0", () => {
+  const ui = panels();
   assert.equal(ui.paRate(null), null);
   assert.equal(ui.paCount(undefined), null);
   assert.equal(ui.paRate(0), "0.0%");
   assert.equal(ui.paCount(0, "명"), "0명");
   assert.match(ui.paShow(null, "미수집"), /pa-null">미수집/);
-  const base = { id: "a", campaign: campaign("a", "ACTIVE"), detail: { data: detail("a") } };
-  const zero = ui.paOverviewHtml({ ...base, obs: observation("a") });
-  assert.match(zero, /0\.0%/, "COMPLETE 0 conversion is shown as 0");
-  assert.match(zero, /산출 대상 없음/, "repeat rate with no first purchasers");
-  const partial = ui.paOverviewHtml({ ...base, obs: observation("a", { completeness: "PARTIAL" }, { purchaseConversionRate: null, purchasingCustomerCount: null, campaignAudiencePaidAmount: null, paidAmountConfirmedSubtotal: 12000, confirmedPurchasingCustomerCount: 1 }) });
-  assert.match(partial, /Purchase conversion<\/span><strong><span class="pa-null">미확정/);
-  assert.match(partial, /확인된 부분합 12,000원 \(확정 아님\)/);
-  assert.doesNotMatch(partial, /Audience paid amount<\/span><strong>0원/);
+  const base = { campaign: campaign("a"), detail: { data: detail("a") } };
+  const none = ui.paCrmHtml(base);
+  assert.match(none, /BUYER<\/td><td><span class="pa-null">미수집/, "no observation: 미수집");
+  const zero = ui.paCrmHtml({ ...base, obs: observation("a") });
+  assert.match(zero, /NO_PURCHASE<\/td><td>5명/);
+  assert.match(zero, /재구매율<\/span><strong><span class="pa-null">산출 대상 없음/);
 });
 
-test("ledger mismatch, budget and time limits block a confirmed state; combined CRM figures are flagged", () => {
-  const ui = load(stdServer());
+test("shared panels: ledger mismatch, budget and time limits block a confirmed state; combined CRM figures are flagged", () => {
+  const ui = panels();
   const v = (meta, load = {}) => { const o = observation("a", meta); Object.assign(o.data.load, load); return ui.paObservationVerdict(o); };
   assert.deepEqual([v({}).confirmed, v({}).combinedConfirmed], [true, true]);
   assert.equal(v({ ledgerAgreement: "DIFFERENT" }).state, "INCONSISTENT");
@@ -197,49 +156,28 @@ test("ledger mismatch, budget and time limits block a confirmed state; combined 
   assert.equal(v({ ledgerAgreement: undefined }).confirmed, false);
   assert.equal(v({}, { budgetReached: true }).confirmed, false);
   assert.equal(v({}, { timeExceeded: true }).confirmed, false);
-  const base = { id: "a", campaign: campaign("a", "ACTIVE"), detail: { data: detail("a") } };
-  const crm = ui.paCrmHtml({ ...base, obs: observation("a", { ledgerAgreement: "DIFFERENT", completeness: "INCONSISTENT" }) });
-  assert.match(crm, /COUPON_ONLY<\/td><td>0명 <em class="pa-flag">미확정/);
-  assert.match(crm, /쿠폰·CRM 결합 성과는 확정값이 아닙니다/);
-  assert.match(crm, /INDEPENDENT|각각 따로 읽은 쿠폰 원장/);
-  const ok = ui.paCrmHtml({ ...base, obs: observation("a") });
-  assert.doesNotMatch(ok, /pa-flag">미확정/);
+  const base = { campaign: campaign("a"), detail: { data: detail("a") } };
+  const bad = { ...base, obs: observation("a", { ledgerAgreement: "DIFFERENT", completeness: "INCONSISTENT" }) };
+  assert.match(ui.paCrmHtml(bad), /COUPON_ONLY<\/td><td>0명 <em class="pa-flag">미확정/);
+  assert.match(ui.paLimitsHtml(bad), /쿠폰·CRM 결합 성과는 확정값이 아닙니다/);
+  assert.match(ui.paLimitsHtml(bad), /각각 따로 읽은 쿠폰 원장/);
+  assert.doesNotMatch(ui.paCrmHtml({ ...base, obs: observation("a") }), /pa-flag">미확정/);
 });
 
-test("BASELINE not STORED is warned and stays unconfirmed even with a COMPLETE purchase result", () => {
-  const ui = load(stdServer());
-  const ctx = { id: "a", campaign: campaign("a", "ACTIVE"), detail: { data: detail("a", "UNVERIFIED") }, obs: observation("a", { baselineStatus: "UNVERIFIED" }) };
-  const crm = ui.paCrmHtml(ctx);
-  assert.match(crm, /BASELINE이 검증 완료 상태가 아닙니다/);
+test("shared panels: BASELINE not STORED keeps the prior-purchase groups unconfirmed", () => {
+  const ui = panels();
+  const crm = ui.paCrmHtml({ campaign: campaign("a"), detail: { data: detail("a", "UNVERIFIED") }, obs: observation("a", { baselineStatus: "UNVERIFIED" }) });
   assert.match(crm, /BASELINE 미확정/);
   assert.match(crm, /BASELINE 상태는 확정으로 바뀌지 않습니다/);
-  assert.doesNotMatch(crm, /pa-status pa-tone-good">STORED/);
-  assert.match(crm, /생애 최초 구매나 휴면 고객을 뜻하지 않습니다/);
 });
 
-test("history shows stored snapshots only; 0 performance snapshots is normal; points are 미수집 / 수집 예정", () => {
-  const ui = load(stdServer());
-  const out = ui.paHistoryHtml({ id: "a", campaign: campaign("a", "ACTIVE"), history: { data: history("a") }, obs: observation("a") });
-  assert.match(out, /저장된 성과 스냅샷 0건/);
-  assert.match(out, /정상 상태입니다/);
-  assert.match(out, /D\+0<\/td><td>[^]*?미수집/);
-  assert.match(out, /D\+90<\/td><td>[^]*?수집 예정/);
-  assert.match(out, /저장되지 않으며 이 기록에 나타나지 않습니다/);
-  assert.doesNotMatch(out, /2026-12-13 18:00/, "current observation is not listed as a snapshot");
-  const two = history("a");
-  two.snapshots = [{ point: "D+7", calcVersion: "perf-v1", revision: 1, completeness: "COMPLETE" }, { point: "D+14", calcVersion: "perf-v2", revision: 1, completeness: "PARTIAL" }];
-  assert.match(ui.paHistoryHtml({ id: "a", campaign: campaign("a", "ACTIVE"), history: { data: two } }), /계산 버전 2종: perf-v1, perf-v2/);
-});
-
-test("coupon figures are per coupon and never summed", () => {
-  const ui = load(stdServer());
+test("shared panels: coupon figures are per coupon and never summed", () => {
+  const ui = panels();
   const d = detail("a");
   d.coupons.push({ couponNo: "7000000000000000002", terms: null });
   const obs = observation("a");
   obs.data.coupons.push({ couponNo: "7000000000000000002", completeness: "COMPLETE", unverified: [], performance: { issuedCouponCount: 5, usedCouponCount: 2, couponUsageRate: 0.4 } });
-  const ctx = { id: "a", campaign: campaign("a", "ACTIVE"), detail: { data: d }, obs };
-  assert.match(ui.paOverviewHtml(ctx), /Coupon usage rate<\/span><strong><span class="pa-null">쿠폰별 확인/);
-  const coupons = ui.paCouponHtml(ctx);
+  const coupons = ui.paCouponHtml({ campaign: campaign("a"), detail: { data: d }, obs });
   assert.equal(coupons.match(/class="pa-card"/g).length, 2);
   assert.match(coupons, /쿠폰명 미저장/);
   assert.match(coupons, /40\.0%/);
@@ -247,18 +185,15 @@ test("coupon figures are per coupon and never summed", () => {
   assert.match(coupons, /공헌이익과 증분 매출은 확정 지표가 아닙니다/);
 });
 
-test("all server text is escaped", async () => {
+test("all server text is escaped in the shared panels and the promotion view", async () => {
   const evil = "<img src=x onerror=alert(1)>";
-  const ui = load((url) => {
-    if (url === "/api/promotion-analytics/campaigns") return reply({ ok: true, data: { campaigns: [campaign("x-1", "ACTIVE", { campaignName: evil, campaignType: evil })] } });
-    if (url.endsWith("/history")) return reply({ ok: true, data: { ...history("x-1"), snapshots: [{ point: evil, calcVersion: evil, completeness: evil }] } });
-    if (url.endsWith("/observation")) return reply(observation("x-1", { unverified: [evil] }));
-    const d = detail("x-1"); d.coupons[0].terms.name = evil; return reply({ ok: true, data: d });
-  });
-  await ui.renderPromotionAnalyticsView();
-  await ui.paRefreshObservation();
-  const all = () => [ui.nodes["#paCampaignSelect"].innerHTML, ui.nodes["#paHeaderMeta"].innerHTML, ...ui.panels.map((p) => p.innerHTML)].join("");
-  for (const tab of ["Overview", "Coupon", "CRM", "History"]) { ui.paState.tab = tab; ui.paRender(); assert.doesNotMatch(all(), /<img/, tab); }
-  assert.match(all(), /&lt;img src=x onerror=alert\(1\)&gt;/);
-  assert.equal(ui.nodes["#paCampaignName"].textContent, evil, "name set as text, not HTML");
+  const ui = panels();
+  const d = detail("a"); d.coupons[0].terms.name = evil;
+  const out = ui.paCouponHtml({ campaign: campaign("a"), detail: { data: d }, obs: observation("a", { unverified: [evil] }) })
+    + ui.paLimitsHtml({ obs: observation("a", { unverified: [evil] }) });
+  assert.doesNotMatch(out, /<img/);
+  assert.match(out, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  const pv = loadPromotion("", () => ({ ...summary, topBrands: [{ ...summary.topBrands[0], brand_name: evil }], topProducts: [{ ...summary.topProducts[0], productName: evil }] }));
+  await pv.renderPromotionSummaryView();
+  assert.doesNotMatch(pv.nodes["#promotionSummaryTopBrandsList"].innerHTML + pv.nodes["#promotionSummaryTopProductsList"].innerHTML, /<img/);
 });

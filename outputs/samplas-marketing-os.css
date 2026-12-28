@@ -12462,6 +12462,12 @@ body.entity-compare-on .entity-compare-trend-legend {
   background: #faf8f2;
 }
 #CrmIntelligence .ci-aux .pa-table-wrap { margin-top: 4px; }
+#CrmIntelligence .ci-live {
+  padding: 12px 14px;
+  border: 1px solid var(--blue);
+  border-radius: 10px;
+}
+
 #CrmIntelligence .ci-history-toggle {
   border: 1px solid var(--line, #d9d5ca);
   border-radius: 999px;
@@ -12617,6 +12623,13 @@ body.entity-compare-on .entity-compare-trend-legend {
 }
 
 #PromotionAnalytics .pa-null {
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 0.8em;
+}
+
+/* STEP 03-B: figures not aggregated or not connected yet (미집계, 미연결) in the merged promotion view. */
+#PromotionAnalytics .promotion-unaggregated {
   color: var(--muted);
   font-weight: 700;
   font-size: 0.8em;
