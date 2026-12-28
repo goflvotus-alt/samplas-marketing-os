@@ -1841,6 +1841,12 @@ function promotionSalesValue(productSales) {
   return { html: `<span class="promotion-unaggregated">미집계</span>`, total: null, note: reasons || "판매액 정보를 받지 못했습니다" };
 }
 
+// A figure the server could not aggregate arrives as null: show 미집계, never 0.
+const PROMOTION_UNAGGREGATED = `<span class="promotion-unaggregated">미집계</span>`;
+// PARTIAL: the figure covers only the orders that could be checked, so it carries 부분 확인.
+const promotionFigure = (value, format, partial = false) => (!hasApiValue(value) ? PROMOTION_UNAGGREGATED
+  : partial ? `${format(value)} <span class="promotion-unaggregated">부분 확인</span>` : format(value));
+
 function promotionCoverageBarRow({ rank, label, sublabel, headline, share, desc }) {
   const barHtml = share === null ? "" : `<div class="inventory-intel-coverage-bar-track"><div class="inventory-intel-coverage-bar-fill" style="width:${Math.min(100, Math.max(0, share)).toFixed(2)}%"></div></div>`;
   return `<div class="inventory-intel-coverage-bar">
@@ -2155,15 +2161,17 @@ async function renderPromotionSummaryView() {
   metaTarget?.removeAttribute("hidden");
   if (periodBadge) periodBadge.textContent = data.since && data.until ? `${data.since} ~ ${data.until}` : "기간 확인 중";
   if (productBadge) productBadge.textContent = data.productCount === null || data.productCount === undefined ? "상품 수 미확인" : `상품 ${apiNum(data.productCount)}개`;
-  if (brandBadge) brandBadge.textContent = `브랜드 ${apiNum(data.brandCount)}개`;
+  if (brandBadge) brandBadge.textContent = hasApiValue(data.brandCount) ? `브랜드 ${apiNum(data.brandCount)}개` : "브랜드 미집계";
 
   // SECTION 2: Primary KPI. STEP 03-C: promotion-product sales lead; the whole-order total is a reference figure.
   const salesValue = promotionSalesValue(data.productSales);
+  const partial = data.productSales?.status === "PARTIAL";
+  const figure = (value, format) => promotionFigure(value, format, partial);
   tierOneBlock?.removeAttribute("hidden");
   tierOneTarget.innerHTML = [
     ["기획전 상품 판매액", salesValue.html, salesValue.note],
-    ["판매 수량", apiNum(data.quantity), "기획전 상품 판매 수량(취소·반품 제외)"],
-    ["포함 주문 수", apiNum(data.orderCount), "기획전 상품이 포함된 주문 수"]
+    ["판매 수량", figure(data.quantity, apiNum), "기획전 상품 판매 수량(취소·반품 제외)"],
+    ["포함 주문 수", figure(data.orderCount, apiNum), "기획전 상품이 포함된 주문 수"]
   ].map(([label, value, note]) => `<article class="action-item ad-summary-card ad-core-kpi-card"><span>${esc(label)}</span><strong>${value}</strong><small class="hint-text">${esc(note)}</small></article>`).join("");
   const basisNote = $("#promotionSummaryBasisNote");
   if (basisNote) {
@@ -2177,23 +2185,30 @@ async function renderPromotionSummaryView() {
   // SECTION 3: Reference and secondary KPI.
   tierTwoBlock?.removeAttribute("hidden");
   tierTwoTarget.innerHTML = [
-    ["참고 · 포함 주문 총결제액", won(data.revenue), "기획전 상품이 1개 이상 포함된 주문의 전체 결제액(같은 주문의 다른 상품·배송비 포함)"],
-    ["포함 주문 객단가", won(data.averageOrderValue), "포함 주문 총결제액 ÷ 포함 주문 수"],
-    ["판매 브랜드 수", apiNum(data.brandCount), ""],
-    ["소속 상품 수", data.productCount === null || data.productCount === undefined ? `<span class="promotion-unaggregated">미확인</span>` : apiNum(data.productCount), `판매 상품 ${apiNum(data.soldProductCount)}개`]
+    ["참고 · 포함 주문 총결제액", figure(data.revenue, won), "기획전 상품이 1개 이상 포함된 주문의 전체 결제액(같은 주문의 다른 상품·배송비 포함)"],
+    ["포함 주문 객단가", data.orderCount === 0 ? "산출 대상 없음" : figure(data.averageOrderValue, won), "포함 주문 총결제액 ÷ 포함 주문 수"],
+    ["판매 브랜드 수", figure(data.brandCount, apiNum), ""],
+    ["소속 상품 수", data.productCount === null || data.productCount === undefined ? `<span class="promotion-unaggregated">미확인</span>` : apiNum(data.productCount), hasApiValue(data.soldProductCount) ? `판매 상품 ${apiNum(data.soldProductCount)}개${partial ? " (부분 확인)" : ""}` : "판매 상품 미집계"]
   ].map(([label, value, note]) => `<article class="kpi"><span>${esc(label)}</span><strong>${value}</strong>${note ? `<small class="hint-text">${esc(note)}</small>` : ""}</article>`).join("");
 
   // SECTION 4: Performance Summary. 전부 API가 이미 준 값(topBrands[0]/topProducts[0]/
   // productCount)의 문장 조합일 뿐 새 추론/계산이 아니다.
+  // UNAVAILABLE = nothing could be counted; it must not read as "no sales".
+  const salesUnavailable = !data.productSales || data.productSales.status === "UNAVAILABLE";
   const topBrands = Array.isArray(data.topBrands) ? data.topBrands : [];
   const topProducts = Array.isArray(data.topProducts) ? data.topProducts : [];
   // Brand shares use promotion-product sales as the denominator, and only when that total is confirmed.
   const salesTotal = salesValue.total;
   const brandAmount = (brand) => Number(brand.productSalesAmount || 0);
   if (insightBlock && insightText) {
-    if (!topBrands.length && !topProducts.length) {
+    if (salesUnavailable) {
       insightBlock.removeAttribute("hidden");
-      insightText.textContent = `${entry.name}에 판매 실적이 있는 상품이 아직 없습니다.`;
+      insightText.textContent = `${entry.name}의 판매 실적을 집계하지 못했습니다. ${salesValue.note}. 판매가 없다는 뜻이 아닙니다.`;
+    } else if (!topBrands.length && !topProducts.length) {
+      insightBlock.removeAttribute("hidden");
+      insightText.textContent = data.productSales.status === "COMPLETE"
+        ? `조회 기간에 ${entry.name}에서 판매된 상품이 없습니다(판매 0건 확인).`
+        : `확인된 주문에서는 ${entry.name} 판매가 없지만, 일부 주문을 확인하지 못해 판매 0건으로 확정할 수 없습니다.`;
     } else {
       const topBrand = topBrands[0];
       const topProduct = topProducts[0];
@@ -2221,7 +2236,7 @@ async function renderPromotionSummaryView() {
       share,
       desc: `판매수량 ${apiNum(brand.quantitySold)} · 주문수 ${apiNum(brand.orderCount)} · 비율은 기획전 상품 판매액 대비`
     });
-  }).join("") : `<p class="hint-text">데이터 없음</p>`;
+  }).join("") : salesUnavailable ? `<p class="hint-text">미집계</p>` : `<p class="hint-text">데이터 없음</p>`;
 
   // SECTION 6: Top Products. 표 대신 같은 rank row 컴포넌트를 막대 없이 재사용한다.
   productsBlock?.removeAttribute("hidden");
@@ -2234,7 +2249,7 @@ async function renderPromotionSummaryView() {
       share: null,
       desc: `${esc(product.brand_name || product.brand_code || "-")} · 판매수량 ${apiNum(product.quantitySold)}`
     })
-  )).join("") : `<p class="hint-text">데이터 없음</p>`;
+  )).join("") : salesUnavailable ? `<p class="hint-text">미집계</p>` : `<p class="hint-text">데이터 없음</p>`;
 }
 
 async function renderOverviewLiveData(data, renderSeq) {
