@@ -48,7 +48,7 @@ const PI_IDS = ["promotionSummaryName", "promotionSummaryStatusBadge", "promotio
   "promotionSummaryProductBadge", "promotionSummaryBrandBadge", "promotionSummaryStatusBanner", "promotionSummaryInsight", "promotionSummaryInsightText",
   "promotionSummaryTierOneBlock", "promotionSummaryTierOne", "promotionSummaryTierTwoBlock", "promotionSummaryTierTwo", "promotionSummaryBrandsBlock",
   "promotionSummaryTopBrandsList", "promotionSummaryProductsBlock", "promotionSummaryTopProductsList", "promotionSelectorTriggerLabel", "promotionSelectorList",
-  "promotionSelectorDropdown", "promotionSelectorTrigger"];
+  "promotionSelectorDropdown", "promotionSelectorTrigger", "promotionSinceInput", "promotionUntilInput", "promotionSummaryBasisNote"];
 function loadPromotion(search, respond) {
   const nodes = Object.fromEntries(PI_IDS.map((id) => [`#${id}`, node(id)]));
   const calls = [];
@@ -57,15 +57,18 @@ function loadPromotion(search, respond) {
   const getJson = async (path) => { calls.push(path); return respond(path); };
   const won = (v) => `${Number(v || 0).toLocaleString("en-US")}원`;
   const apiNum = (v) => Number(v || 0).toLocaleString("en-US");
-  const api = new Function("$", "$$", "window", "document", "getJson", "won", "apiNum", "brandCanonicalDisplayName",
+  const api = new Function("$", "$$", "window", "document", "getJson", "won", "apiNum", "brandCanonicalDisplayName", "todayDateKey",
     `${escSource}\n${piBlock}\nreturn { renderPromotionSummaryView, PROMOTION_CATALOG, PROMOTION_SELECTABLE };`)(
-    (s) => nodes[s] || null, () => [], window, {}, getJson, won, apiNum, (b) => b.brand_name || b.brand_code);
+    (s) => nodes[s] || null, () => [], window, {}, getJson, won, apiNum, (b) => b.brand_name || b.brand_code, () => "2026-12-28");
   return { ...api, nodes, calls, url };
 }
-const summary = { ok: true, categoryNo: 425, status: "UNKNOWN", since: "2026-12-01", until: "2026-12-28", productCount: 42, brandCount: 2,
+const summary = { ok: true, categoryNo: 425, status: "UNKNOWN", since: "2026-12-01", until: "2026-12-28", productCount: 515, soldProductCount: 2, brandCount: 2,
+  productSales: { status: "COMPLETE", amount: 400000, confirmedSubtotal: 400000, unverified: [] },
+  membership: { basis: "CURRENT_CATEGORY", source: "cafe24_admin_api", fetchedAt: "2026-12-28T03:00:00.000Z", categories: [{ categoryNo: 425, name: "ONLINE GARAGE" }] },
   revenue: 1000000, orderCount: 4, quantity: 6, averageOrderValue: 250000,
-  topBrands: [{ brand_code: "B1", brand_name: "BRAND ONE", salesAmount: 300000, quantitySold: 3, orderCount: 2 }],
-  topProducts: [{ productNo: "1", productName: "P1", brand_code: "B1", brand_name: "BRAND ONE", quantitySold: 3, salesAmount: 300000 }] };
+  topBrands: [{ brand_code: "B1", brand_name: "BRAND ONE", salesAmount: 330000, productSalesAmount: 300000, quantitySold: 3, orderCount: 2 },
+    { brand_code: "B2", brand_name: "BRAND TWO", salesAmount: 110000, productSalesAmount: 100000, quantitySold: 1, orderCount: 1 }],
+  topProducts: [{ productNo: "1", productName: "P1", brand_code: "B1", brand_name: "BRAND ONE", quantitySold: 3, salesAmount: 330000, productSalesAmount: 300000 }] };
 
 test("menu: Promotion Intelligence is merged into Promotion Analytics; #promotion-summary is a hidden alias; CRM Intelligence and Brand Intelligence stay", () => {
   const items = js.slice(0, js.indexOf("];"));
@@ -98,31 +101,71 @@ test("CSS stays scoped and the shared block keeps no browser storage and only re
   assert.doesNotMatch(block, /\/observation/, "the shared block never starts an observation itself");
 });
 
-test("promotion view: total of orders containing promotion products is labelled as such; promotion-product sales is 미집계; brand and product analysis kept", async () => {
+test("promotion view: promotion-product sales lead, the whole-order total is a reference figure, brand shares use promotion-product sales", async () => {
   const ui = loadPromotion("", () => summary);
   await ui.renderPromotionSummaryView();
-  assert.deepEqual(ui.calls, ["/api/promotion/425/summary"]);
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-01&until=2026-12-28"], "default period: this month to today (KST)");
   assert.equal(ui.url.search, "?promotion=online-garage", "default selection");
   const one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
-  assert.match(one, /기획전 포함 주문 총결제액<\/span><strong>1,000,000원/);
-  assert.match(one, /같은 주문의 다른 상품 포함/);
-  assert.match(one, /기획전 상품 판매액<\/span><strong><span class="promotion-unaggregated">미집계/);
-  assert.doesNotMatch(one, /<span>매출<\/span>/, "no bare 매출 label");
-  assert.match(ui.nodes["#promotionSummaryTierTwo"].innerHTML, /포함 주문 객단가/);
-  assert.match(ui.nodes["#promotionSummaryTopBrandsList"].innerHTML, /BRAND ONE[\s\S]*300,000원[\s\S]*포함 주문 총결제액 대비/);
-  assert.match(ui.nodes["#promotionSummaryTopProductsList"].innerHTML, /P1/);
-  assert.match(ui.nodes["#promotionSummaryInsightText"].textContent, /기획전 상품 판매액 1위 브랜드는 BRAND ONE\(포함 주문 총결제액 대비 30\.0%\)/);
+  assert.match(one, /^<article[^>]*><span>기획전 상품 판매액<\/span><strong>400,000원/, "first core KPI");
+  assert.match(one, /배송비·취소·반품 제외/);
+  assert.doesNotMatch(one, /총결제액/, "the whole-order total is not a core KPI");
+  const two = ui.nodes["#promotionSummaryTierTwo"].innerHTML;
+  assert.match(two, /참고 · 포함 주문 총결제액<\/span><strong>1,000,000원[\s\S]*같은 주문의 다른 상품·배송비 포함/);
+  assert.match(two, /소속 상품 수<\/span><strong>515[\s\S]*판매 상품 2개/);
+  assert.doesNotMatch(one + two, /<span>매출<\/span>/, "no bare 매출 label");
+  const brands = ui.nodes["#promotionSummaryTopBrandsList"].innerHTML;
+  assert.match(brands, /BRAND ONE[\s\S]*300,000원 \(75\.0%\)[\s\S]*기획전 상품 판매액 대비/, "300,000 / 400,000, not / 1,000,000");
+  assert.match(brands, /BRAND TWO[\s\S]*100,000원 \(25\.0%\)/);
+  assert.match(ui.nodes["#promotionSummaryTopProductsList"].innerHTML, /P1[\s\S]*300,000원/);
+  assert.match(ui.nodes["#promotionSummaryInsightText"].textContent, /1위 브랜드는 BRAND ONE\(기획전 상품 판매액의 75\.0%\)/);
+  assert.match(ui.nodes["#promotionSummaryBasisNote"].textContent, /조회 시점의 Cafe24 카테고리 소속 상품[\s\S]*현재 소속으로 집계/);
   assert.match(html, /<strong class="promotion-unaggregated">미연결<\/strong>/);
   assert.equal((html.match(/class="promotion-unaggregated">미연결/g) || []).length, 4, "GA4 banner, click, CTR, inflow: 미연결, never 0");
+  assert.match(html, /유입 귀속 매출도 연결 후 별도 지표/);
+});
+
+test("PARTIAL or unavailable promotion-product sales are never a total or 0, and brand shares are not computed", async () => {
+  let ui = loadPromotion("", () => ({ ...summary, productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 380000, unverified: ["ORDER_LIMIT_REACHED"] } }));
+  await ui.renderPromotionSummaryView();
+  let one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
+  assert.match(one, /기획전 상품 판매액<\/span><strong><span class="promotion-unaggregated">부분 확인<\/span> <small class="hint-text">확인된 부분합 380,000원/);
+  assert.match(one, /조회 상한\(500건\)/);
+  assert.match(ui.nodes["#promotionSummaryTopBrandsList"].innerHTML, /300,000원 \(구성비 미확정\)/);
+  ui = loadPromotion("", () => ({ ...summary, productCount: null, membership: { source: "product_cache" }, productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: ["CATEGORY_MEMBERSHIP_UNAVAILABLE"] } }));
+  await ui.renderPromotionSummaryView();
+  one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
+  assert.match(one, /기획전 상품 판매액<\/span><strong><span class="promotion-unaggregated">미집계<\/span>[\s\S]*카테고리 소속 상품을 조회하지 못했습니다/);
+  assert.doesNotMatch(one, /기획전 상품 판매액<\/span><strong>0원/);
+  assert.match(ui.nodes["#promotionSummaryTierTwo"].innerHTML, /소속 상품 수<\/span><strong><span class="promotion-unaggregated">미확인/);
+  assert.equal(ui.nodes["#promotionSummaryProductBadge"].textContent, "상품 수 미확인");
+  assert.match(ui.nodes["#promotionSummaryBasisNote"].textContent, /소속을 확인하지 못해/);
+});
+
+test("period: kept in the URL, sent to the API, and a bad period makes no request", async () => {
+  let ui = loadPromotion("?promotion=merry-samplas&since=2026-12-15&until=2026-12-25", () => ({ ...summary, categoryNo: 471 }));
+  await ui.renderPromotionSummaryView();
+  assert.deepEqual(ui.calls, ["/api/promotion/471/summary?since=2026-12-15&until=2026-12-25"]);
+  assert.equal(ui.nodes["#promotionSinceInput"].value, "2026-12-15");
+  assert.equal(ui.nodes["#promotionUntilInput"].max, "2026-12-28");
+  for (const [search, message] of [["since=2026-12-20&until=2026-12-10", /시작일이 종료일보다 늦습니다/], ["since=2026-12-01&until=2026-12-29", /오늘 이후/], ["since=2026-02-30&until=2026-03-01", /YYYY-MM-DD/]]) {
+    ui = loadPromotion(`?promotion=online-garage&${search}`, () => summary);
+    await ui.renderPromotionSummaryView();
+    assert.deepEqual(ui.calls, [], search);
+    assert.match(ui.nodes["#promotionSummaryStatusBanner"].innerHTML, message);
+  }
+  const form = js.slice(js.indexOf('$("#promotionPeriodForm")'), js.indexOf("const PROMOTION_SALES_REASON"));
+  assert.match(form, /preventDefault\(\)[\s\S]*since: \$\("#promotionSinceInput"\)\?\.value, until: \$\("#promotionUntilInput"\)\?\.value[\s\S]*renderPromotionSummaryView\(\)/);
+  assert.match(html, /<form id="promotionPeriodForm"[\s\S]*type="date" id="promotionSinceInput"[\s\S]*type="date" id="promotionUntilInput"/);
 });
 
 test("437 is no longer offered but kept: an old ?promotion=irun-ssb link still opens it", async () => {
   const ui = loadPromotion("?promotion=irun-ssb", () => ({ ...summary, categoryNo: 437 }));
-  assert.deepEqual(ui.PROMOTION_SELECTABLE.map((e) => e.categoryNo), ["425"]);
+  assert.deepEqual(ui.PROMOTION_SELECTABLE.map((e) => e.categoryNo), ["425", "471"], "ONLINE GARAGE and MERRY SAMPLAS; no NEW YEAR 2027 until its category exists");
   assert.ok(ui.PROMOTION_CATALOG.some((e) => e.categoryNo === "437" && e.ended));
   await ui.renderPromotionSummaryView();
   assert.doesNotMatch(ui.nodes["#promotionSelectorList"].innerHTML, /irun-ssb|이런/);
-  assert.deepEqual(ui.calls, ["/api/promotion/437/summary"]);
+  assert.deepEqual(ui.calls, ["/api/promotion/437/summary?since=2026-12-01&until=2026-12-28"]);
 });
 
 test("summary error is shown, no figures", async () => {
@@ -196,4 +239,13 @@ test("all server text is escaped in the shared panels and the promotion view", a
   const pv = loadPromotion("", () => ({ ...summary, topBrands: [{ ...summary.topBrands[0], brand_name: evil }], topProducts: [{ ...summary.topProducts[0], productName: evil }] }));
   await pv.renderPromotionSummaryView();
   assert.doesNotMatch(pv.nodes["#promotionSummaryTopBrandsList"].innerHTML + pv.nodes["#promotionSummaryTopProductsList"].innerHTML, /<img/);
+});
+
+test("saved-order and exchange reasons are spelled out next to 부분 확인", async () => {
+  const ui = loadPromotion("", () => ({ ...summary, ordersBasis: "CACHE", productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 120000, unverified: ["ORDERS_FROM_CACHE", "EXCHANGE_UNVERIFIED"] } }));
+  await ui.renderPromotionSummaryView();
+  const one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
+  assert.match(one, /부분 확인<\/span> <small class="hint-text">확인된 부분합 120,000원/);
+  assert.match(one, /저장된 주문 기준이라 주문 누락·최신 상태를 확인할 수 없습니다 · 교환 주문은 상품별 금액을 확정할 수 없어 부분합에서 제외했습니다/);
+  assert.doesNotMatch(one, /기획전 상품 판매액<\/span><strong>120,000원/);
 });

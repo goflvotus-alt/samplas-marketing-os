@@ -2214,6 +2214,11 @@
                 <ul id="promotionSelectorList" class="brand-selector-list"></ul>
               </div>
             </div>
+            <form id="promotionPeriodForm" class="promotion-period">
+              <label>시작일 <input type="date" id="promotionSinceInput" required></label>
+              <label>종료일 <input type="date" id="promotionUntilInput" required></label>
+              <button type="submit" class="segment">조회</button>
+            </form>
           </div>
         </div>
 
@@ -2234,13 +2239,14 @@
           </div>
         </article>
 
-        <!-- SECTION 2: Primary KPI(기획전 포함 주문 총결제액 / 기획전 상품 판매액 미집계 / 포함 주문 수) -->
+        <!-- SECTION 2: Primary KPI(기획전 상품 판매액 / 판매 수량 / 포함 주문 수) and the membership basis note -->
         <div class="section-block" id="promotionSummaryTierOneBlock" hidden>
           <div class="section-title compact"><div><p class="eyebrow">핵심 지표</p></div></div>
           <div id="promotionSummaryTierOne" class="cards brand-hero-kpi-grid"></div>
+          <p id="promotionSummaryBasisNote" class="hint-text"></p>
         </div>
 
-        <!-- SECTION 3: Secondary KPI(판매수량/객단가/브랜드 수/상품 수) -->
+        <!-- SECTION 3: Reference and secondary KPI(포함 주문 총결제액/객단가/브랜드 수/상품 수) -->
         <div class="section-block" id="promotionSummaryTierTwoBlock" hidden>
           <div class="section-title compact"><div><p class="eyebrow">판매 지표</p></div></div>
           <div id="promotionSummaryTierTwo" class="kpi-grid"></div>
