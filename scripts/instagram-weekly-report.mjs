@@ -24,7 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import ExcelJS from "exceljs";
-import { seoulDateKey, previousTuesdayToMondayRange, previousWeekRange, wowChange } from "./naver-ads-weekly-report.mjs";
+import { seoulDateKey, previousTuesdayToMondayRange, previousWeekRange, wowChange, explicitMondaySundayPeriod } from "./naver-ads-weekly-report.mjs";
 
 import { analyzeInstagram } from "./instagram-weekly-analysis.mjs";
 import { writeDecisionSheet, addExecutiveRead, addWowFormatting, metricPresent } from "./weekly-report-analysis.mjs";
@@ -300,9 +300,9 @@ export async function writeInstagramWeeklyReportFile(workbook, { since, until, o
 // Orchestrator
 // ---------------------------------------------------------------------------
 
-export async function generateWeeklyInstagramReport({ referenceDateKey, month, requireCompleteData = false, fetchRange, outputDir, env = process.env, saveReport } = {}) {
+export async function generateWeeklyInstagramReport({ referenceDateKey, period, month, requireCompleteData = false, fetchRange, outputDir, env = process.env, saveReport } = {}) {
   if (typeof fetchRange !== "function") throw new Error("generateWeeklyInstagramReport requires fetchRange(since, until)");
-  const { since, until } = month ? calendarMonthPeriod(month) : previousTuesdayToMondayRange(referenceDateKey);
+  const { since, until } = month ? calendarMonthPeriod(month) : period ? explicitMondaySundayPeriod(period) : previousTuesdayToMondayRange(referenceDateKey);
   const { since: previousSince, until: previousUntil } = month ? calendarMonthPeriod(month, -1) : previousWeekRange({ since, until });
 
   const [current, previous] = await Promise.all([
