@@ -57,9 +57,10 @@ function loadPromotion(search, respond) {
   const getJson = async (path) => { calls.push(path); return respond(path); };
   const won = (v) => `${Number(v || 0).toLocaleString("en-US")}원`;
   const apiNum = (v) => Number(v || 0).toLocaleString("en-US");
-  const api = new Function("$", "$$", "window", "document", "getJson", "won", "apiNum", "brandCanonicalDisplayName", "todayDateKey",
+  const hasApiValue = (v) => v !== null && v !== undefined && v !== "";
+  const api = new Function("$", "$$", "window", "document", "getJson", "won", "apiNum", "brandCanonicalDisplayName", "todayDateKey", "hasApiValue",
     `${escSource}\n${piBlock}\nreturn { renderPromotionSummaryView, PROMOTION_CATALOG, PROMOTION_SELECTABLE };`)(
-    (s) => nodes[s] || null, () => [], window, {}, getJson, won, apiNum, (b) => b.brand_name || b.brand_code, () => "2026-12-28");
+    (s) => nodes[s] || null, () => [], window, {}, getJson, won, apiNum, (b) => b.brand_name || b.brand_code, () => "2026-12-28", hasApiValue);
   return { ...api, nodes, calls, url };
 }
 const summary = { ok: true, categoryNo: 425, status: "UNKNOWN", since: "2026-12-01", until: "2026-12-28", productCount: 515, soldProductCount: 2, brandCount: 2,
@@ -248,4 +249,54 @@ test("saved-order and exchange reasons are spelled out next to 부분 확인", a
   assert.match(one, /부분 확인<\/span> <small class="hint-text">확인된 부분합 120,000원/);
   assert.match(one, /저장된 주문 기준이라 주문 누락·최신 상태를 확인할 수 없습니다 · 교환 주문은 상품별 금액을 확정할 수 없어 부분합에서 제외했습니다/);
   assert.doesNotMatch(one, /기획전 상품 판매액<\/span><strong>120,000원/);
+});
+
+test("a failed lookup is 미집계 everywhere and never reads as no sales; a confirmed 0 and a partial 0 are told apart", async () => {
+  const failed = { ...summary, productCount: null, soldProductCount: null, brandCount: null, revenue: null, orderCount: null, quantity: null, averageOrderValue: null, topBrands: null, topProducts: null,
+    membership: { source: "product_cache" }, productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: ["CATEGORY_MEMBERSHIP_UNAVAILABLE"] } };
+  let ui = loadPromotion("", () => failed);
+  await ui.renderPromotionSummaryView();
+  const one = ui.nodes["#promotionSummaryTierOne"].innerHTML;
+  const two = ui.nodes["#promotionSummaryTierTwo"].innerHTML;
+  for (const label of ["판매 수량", "포함 주문 수"]) assert.match(one, new RegExp(`${label}</span><strong><span class="promotion-unaggregated">미집계`), label);
+  for (const label of ["참고 · 포함 주문 총결제액", "포함 주문 객단가", "판매 브랜드 수"]) assert.match(two, new RegExp(`${label}</span><strong><span class="promotion-unaggregated">미집계`), label);
+  assert.match(two, /판매 상품 미집계/);
+  assert.doesNotMatch(one + two, /<strong>0(원)?<\/strong>/);
+  assert.equal(ui.nodes["#promotionSummaryBrandBadge"].textContent, "브랜드 미집계");
+  let insight = ui.nodes["#promotionSummaryInsightText"].textContent;
+  assert.match(insight, /판매 실적을 집계하지 못했습니다\. Cafe24 카테고리 소속 상품을 조회하지 못했습니다\. 판매가 없다는 뜻이 아닙니다/);
+  assert.doesNotMatch(insight, /판매된 상품이 없습니다|아직 없습니다/);
+  assert.equal(ui.nodes["#promotionSummaryTopBrandsList"].innerHTML, `<p class="hint-text">미집계</p>`);
+  assert.equal(ui.nodes["#promotionSummaryTopProductsList"].innerHTML, `<p class="hint-text">미집계</p>`);
+
+  const zero = { ...summary, soldProductCount: 0, brandCount: 0, revenue: 0, orderCount: 0, quantity: 0, averageOrderValue: 0, topBrands: [], topProducts: [],
+    productSales: { status: "COMPLETE", amount: 0, confirmedSubtotal: 0, unverified: [] } };
+  ui = loadPromotion("", () => zero);
+  await ui.renderPromotionSummaryView();
+  assert.match(ui.nodes["#promotionSummaryTierOne"].innerHTML, /기획전 상품 판매액<\/span><strong>0원/);
+  assert.match(ui.nodes["#promotionSummaryTierOne"].innerHTML, /포함 주문 수<\/span><strong>0<\/strong>/);
+  assert.match(ui.nodes["#promotionSummaryTierTwo"].innerHTML, /포함 주문 객단가<\/span><strong>산출 대상 없음<\/strong>/);
+  assert.doesNotMatch(ui.nodes["#promotionSummaryTierOne"].innerHTML + ui.nodes["#promotionSummaryTierTwo"].innerHTML, /부분 확인/);
+  assert.match(ui.nodes["#promotionSummaryInsightText"].textContent, /판매된 상품이 없습니다\(판매 0건 확인\)/);
+  assert.equal(ui.nodes["#promotionSummaryTopBrandsList"].innerHTML, `<p class="hint-text">데이터 없음</p>`);
+
+  ui = loadPromotion("", () => ({ ...zero, productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 0, unverified: ["ORDERS_FROM_CACHE"] } }));
+  await ui.renderPromotionSummaryView();
+  insight = ui.nodes["#promotionSummaryInsightText"].textContent;
+  assert.match(insight, /판매 0건으로 확정할 수 없습니다/);
+  assert.doesNotMatch(insight, /0건 확인/);
+});
+
+test("PARTIAL marks every order-based figure 부분 확인; a COMPLETE result carries no such mark", async () => {
+  let ui = loadPromotion("", () => ({ ...summary, productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 400000, unverified: ["ORDERS_FROM_CACHE"] } }));
+  await ui.renderPromotionSummaryView();
+  const one = ui.nodes["#promotionSummaryTierOne"].innerHTML, two = ui.nodes["#promotionSummaryTierTwo"].innerHTML;
+  const mark = ' <span class="promotion-unaggregated">부분 확인</span></strong>';
+  assert.ok(one.includes(`판매 수량</span><strong>6${mark}`) && one.includes(`포함 주문 수</span><strong>4${mark}`), one);
+  for (const piece of [`참고 · 포함 주문 총결제액</span><strong>1,000,000원${mark}`, `포함 주문 객단가</span><strong>250,000원${mark}`, `판매 브랜드 수</span><strong>2${mark}`, "판매 상품 2개 (부분 확인)"]) assert.ok(two.includes(piece), piece);
+  assert.ok(two.includes("소속 상품 수</span><strong>515</strong>"), "membership is complete, so no mark");
+  ui = loadPromotion("", () => summary);
+  await ui.renderPromotionSummaryView();
+  assert.doesNotMatch(ui.nodes["#promotionSummaryTierOne"].innerHTML + ui.nodes["#promotionSummaryTierTwo"].innerHTML, /부분 확인/);
+  assert.match(ui.nodes["#promotionSummaryTierTwo"].innerHTML, /포함 주문 객단가<\/span><strong>250,000원<\/strong>/);
 });

@@ -5445,7 +5445,8 @@ export function promotionCategoryTree(categories = [], rootNo) {
 
 // STEP 03-C-F: own validated reads (the shared fetchCafe24CategoryList is left as is). Every page must carry
 // its array, and the rows read must equal Cafe24's /count, so a short or broken read never becomes the cache.
-async function readCafe24CountedList(fetchJson, path, key, params = {}) {
+// listOnly goes on the list pages only: Cafe24 answers /count with {} (no count) when it gets `fields`.
+async function readCafe24CountedList(fetchJson, path, key, params = {}, listOnly = {}) {
   const base = `https://${env.CAFE24_MALL_ID}.cafe24api.com/api/v2/admin`;
   const call = async (url) => {
     const body = await fetchJson(url);
@@ -5457,7 +5458,7 @@ async function readCafe24CountedList(fetchJson, path, key, params = {}) {
   for (let page = 0; ; page += 1) {
     if (page >= PROMOTION_MEMBERSHIP_MAX_PAGES) throw Object.assign(new Error(`Cafe24 ${path} exceeds the page cap.`), { code: "PAGE_CAP" });
     const url = new URL(`${base}${path}`);
-    for (const [name, value] of Object.entries({ ...params, limit: 100, offset: page * 100 })) url.searchParams.set(name, String(value));
+    for (const [name, value] of Object.entries({ ...params, ...listOnly, limit: 100, offset: page * 100 })) url.searchParams.set(name, String(value));
     const body = await call(url);
     calls += 1;
     if (!Array.isArray(body[key])) throw Object.assign(new Error(`Malformed Cafe24 ${path} page.`), { code: "BAD_PAGE" });
@@ -5484,7 +5485,7 @@ export async function fetchCafe24PromotionMembership(categoryNo, { fetchJson = c
   const productNos = new Set();
   let calls = categoryList.calls;
   for (const category of tree) {
-    const products = await readCafe24CountedList(fetchJson, "/products", "products", { category: category.categoryNo, fields: "product_no" });
+    const products = await readCafe24CountedList(fetchJson, "/products", "products", { category: category.categoryNo }, { fields: "product_no" });
     calls += products.calls;
     for (const product of products.rows) if (product.product_no !== undefined) productNos.add(String(product.product_no));
     category.productCount = products.rows.length;
@@ -5577,11 +5578,16 @@ export function buildPromotionSales({ orders: allOrders = [], catalog = [], prod
     ...(ordersWithoutItems ? ["ORDER_ITEMS_MISSING"] : []),
     ...(exchangeOrderIds.size ? ["EXCHANGE_UNVERIFIED"] : [])
   ];
+  // Without membership or orders nothing here is known: every figure stays null, never a cache-based guess or 0.
+  if (unavailable.length) {
+    return {
+      productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: unavailable, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size },
+      revenue: null, orderCount: null, quantity: null, averageOrderValue: null, brands: null, products: null
+    };
+  }
   const orderCount = matchedOrderIds.size;
   return {
-    productSales: unavailable.length
-      ? { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: unavailable, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size }
-      : { status: unverified.length ? "PARTIAL" : "COMPLETE", amount: unverified.length ? null : confirmed, confirmedSubtotal: confirmed, unverified, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size },
+    productSales: { status: unverified.length ? "PARTIAL" : "COMPLETE", amount: unverified.length ? null : confirmed, confirmedSubtotal: confirmed, unverified, ordersWithoutItems, exchangeOrders: exchangeOrderIds.size },
     revenue: commerceTotals.paidAmount || 0,
     orderCount,
     quantity: soldProducts.reduce((sum, product) => sum + product.quantitySold, 0),
@@ -5615,10 +5621,8 @@ async function buildPromotionSummary(categoryNo, since, until) {
   // from saved files whose coverage and freshness are not proven.
   const { orders, ordersSource, ordersBasis } = await resolvePromotionOrders(ordersResult, () => readCachedCafe24Orders(since, until));
   const membership = membershipResult.value || null;
-  // Without the API membership the old cache-based set is used only for the reference order
-  // total; promotion-product sales stay unaggregated.
-  const productNos = membership ? membership.productNos
-    : new Set(catalog.filter((product) => (product.categoryNos || []).map(String).includes(categoryNoStr)).map((product) => String(product.productNo)));
+  // No API membership, no figures: the old product cache misses most members, so it is not used as a fallback.
+  const productNos = membership ? membership.productNos : new Set();
   const { productBrandMap } = await backfillProductBrandMap(orders, catalog);
   const sales = buildPromotionSales({
     orders, catalog, productNos, brandMaster, productBrandMap, identityResolverContext,
@@ -5650,15 +5654,15 @@ async function buildPromotionSummary(categoryNo, since, until) {
       ? { basis: "CURRENT_CATEGORY", source: "cafe24_admin_api", fetchedAt: membership.fetchedAt, cached: membership.cached, cafe24Calls: membership.cached ? 0 : membership.cafe24Calls, categories: membership.categories }
       : { basis: "CURRENT_CATEGORY", source: "product_cache", error: safeErrorMessage(membershipResult.error) },
     productCount: membership ? membership.productNos.size : null,
-    soldProductCount: sales.products.length,
-    brandCount: sales.brands.length,
+    soldProductCount: sales.products ? sales.products.length : null,
+    brandCount: sales.brands ? sales.brands.length : null,
     productSales: sales.productSales,
     revenue: sales.revenue,
     orderCount: sales.orderCount,
     quantity: sales.quantity,
     averageOrderValue: sales.averageOrderValue,
-    topBrands: sales.brands.slice(0, 10),
-    topProducts: sales.products.slice(0, 10)
+    topBrands: sales.brands ? sales.brands.slice(0, 10) : null,
+    topProducts: sales.products ? sales.products.slice(0, 10) : null
   };
 }
 

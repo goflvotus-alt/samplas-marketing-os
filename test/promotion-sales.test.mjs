@@ -149,6 +149,8 @@ function cafe24(routes) {
   const fetchJson = async (url) => {
     const key = `${url.pathname.replace(/^\/api\/v2\/admin/, "")}?${url.searchParams.toString()}`;
     calls.push(key);
+    // Real Cafe24 (checked in production 2026-12-28): /count with `fields` answers 200 {} and no count.
+    if (/\/count$/.test(url.pathname) && url.searchParams.has("fields")) return {};
     const route = routes.find(([pattern]) => pattern.test(key));
     return route ? route[1](key) : { error: Object.assign(new Error(`no route ${key}`), { status: 404 }) };
   };
@@ -176,6 +178,8 @@ test("membership: pages and counts agree, child categories included, result cach
   const again = await fetchCafe24PromotionMembership("471", { fetchJson: fake.fetchJson });
   assert.equal(again.cached, true);
   assert.equal(fake.calls.length, first.cafe24Calls, "the second read made no call");
+  assert.ok(fake.calls.filter((key) => key.startsWith("/products?")).every((key) => key.includes("fields=product_no")), "list pages ask only for product_no");
+  assert.deepEqual(fake.calls.filter((key) => key.includes("/count")), ["/categories/count?", "/products/count?category=471", "/products/count?category=472"], "count calls carry no fields");
 });
 
 test("membership: a broken or short read throws and is never cached", async () => {
@@ -232,4 +236,13 @@ test("a live read with 0 orders is final: saved orders are not read, and the res
   const none = await resolvePromotionOrders({ source: "csv_required", orders: [] }, async () => null);
   assert.equal(none.ordersBasis, "NONE");
   assert.equal(run(none.orders, { ordersBasis: none.ordersBasis }).productSales.status, "UNAVAILABLE");
+});
+
+test("no membership or no orders: every figure is null, never a cache-based number or 0", () => {
+  const orders = [order("A", 138000, [item(1, 100000), item(9, 50000)], 3000)];
+  for (const extra of [{ membershipAvailable: false, productNos: new Set() }, { ordersBasis: "NONE" }]) {
+    const result = run(extra.ordersBasis ? [] : orders, extra);
+    assert.equal(result.productSales.status, "UNAVAILABLE");
+    assert.deepEqual([result.revenue, result.orderCount, result.quantity, result.averageOrderValue, result.brands, result.products], [null, null, null, null, null, null]);
+  }
 });
