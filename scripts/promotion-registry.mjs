@@ -305,7 +305,8 @@ export function promotionDetail(db, promotionId, nowMs) {
     observation: { policy, ...history },
     categories, banners,
     resultSchedule: resultSchedule(promotion),
-    results
+    results,
+    collectionRuns: { membership: recentCollectionRuns(db, "MEMBERSHIP", promotionId, 5).map(runRow), banners: recentCollectionRuns(db, "BANNERS", null, 5).map(runRow) }
   };
 }
 
@@ -329,5 +330,6 @@ export function startCollectionRun(db, { kind, promotionId = null, startedAt }) 
 export function finishCollectionRun(db, runId, { finishedAt, status, cafe24Calls = null, errorCode = null }) {
   db.prepare("UPDATE collection_runs SET finished_at = ?, status = ?, cafe24_calls = ?, error_code = ? WHERE rowid = ?").run(finishedAt, status, cafe24Calls, errorCode, runId);
 }
+const runRow = (r) => ({ kind: r.kind, startedAt: r.started_at, finishedAt: r.finished_at, status: r.status, cafe24Calls: r.cafe24_calls, errorCode: r.error_code });
 export const recentCollectionRuns = (db, kind, promotionId = null, limit = 5) => db.prepare(
   "SELECT rowid AS runId, * FROM collection_runs WHERE kind = ? AND promotion_id IS ? ORDER BY started_at DESC, rowid DESC LIMIT ?").all(kind, promotionId, limit);

@@ -12694,3 +12694,19 @@ body.entity-compare-on .entity-compare-trend-legend {
   #PromotionAnalytics .pa-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #PromotionAnalytics .pa-field select { min-width: 0; width: 100%; }
 }
+
+/* STEP 03-D-E: promotion registry panel (existing pa-card / pa-table-wrap / promotion-period patterns). */
+#PromotionAnalytics #promotionRegistryNotice { margin-top: 10px; }
+#PromotionAnalytics #promotionRegistryAdminBody .pa-card h4 { margin: 10px 0 4px; font-size: 13px; }
+#PromotionAnalytics #promotionRegistryAdminBody .promotion-period input[type="text"],
+#PromotionAnalytics #promotionRegistryAdminBody .promotion-period input[type="number"] { min-width: 0; max-width: 100%; }
+#PromotionAnalytics #promotionRegistryAdminBody .promotion-registry-preview { margin-top: 10px; }
+#PromotionAnalytics #promotionRegistryAdminBody .pa-table-wrap { overflow-x: auto; }
+#PromotionAnalytics #promotionRegistryAdminBody .pa-card-grid { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+#PromotionAnalytics #promotionRegistryAdminBody table { min-width: 0; width: 100%; font-size: 12px; }
+#PromotionAnalytics #promotionRegistryAdminBody th,
+#PromotionAnalytics #promotionRegistryAdminBody td { padding: 6px 8px; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  #PromotionAnalytics #promotionRegistryAdminBody .pa-card-grid { grid-template-columns: minmax(0, 1fr); }
+  #PromotionAnalytics #promotionRegistryAdminBody .promotion-period label { display: flex; flex-direction: column; width: 100%; }
+}

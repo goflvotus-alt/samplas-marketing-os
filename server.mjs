@@ -206,7 +206,14 @@ function loadPromotionDashboard() {
 let promotionRegistryPromise = null;
 function loadPromotionRegistry() {
   promotionRegistryPromise ||= import("./scripts/promotion-registry-api.mjs").then((m) => m.promotionRegistryFromEnv({ workDir,
-    authorized: isPromotionDashboardAuthorized, log: (entry) => console.warn(`[promotion-registry] ${JSON.stringify(entry)}`) }))
+    authorized: isPromotionDashboardAuthorized, log: (entry) => console.warn(`[promotion-registry] ${JSON.stringify(entry)}`),
+    // STEP 03-D-E writes: a loopback request, the internal Basic credential when one is configured, or a same-origin browser
+    // with an operator session (SameSite=Strict cookie + Origin check against Host = CSRF defence). Unlike
+    // isAuthorizedOperatorAction, a missing CAFE24_PROXY_BASIC_AUTH never turns every request into an internal one.
+    authorizedWrite: (req) => isLocalRequest(req) || (Boolean(env.CAFE24_PROXY_BASIC_AUTH) && isAuthorizedInternalRequest(req))
+      || (sameOriginRequest(req) && hasOperatorSession(req)),
+    actorOf: (req) => (isLocalRequest(req) ? "local" : env.CAFE24_PROXY_BASIC_AUTH && isAuthorizedInternalRequest(req) ? "internal" : "operator-session"),
+    readCategoryTree: async (rootNo) => promotionCategoryTree(await fetchCafe24CategoryList(), rootNo) }))
     .catch((error) => { promotionRegistryPromise = null; throw error; });
   return promotionRegistryPromise;
 }
@@ -3243,6 +3250,10 @@ export function isApiRequestAllowed(req, pathname, { readAuth = env.API_READ_AUT
 
 function isAuthorizedEcountImport(req) {
   return isAuthorizedOperatorAction(req);
+}
+
+function sameOriginRequest(req) {
+  try { return Boolean(req.headers.origin) && new URL(String(req.headers.origin)).host === String(req.headers.host || ""); } catch { return false; }
 }
 
 // Local, internal token, or a same-origin browser holding an operator session (/api/operator/session).

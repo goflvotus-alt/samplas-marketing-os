@@ -174,7 +174,8 @@ test("API: GET only, authorized only, read-only (store bytes unchanged), 503 wit
   const hash = () => createHash("sha256").update(readFileSync(path)).digest("hex");
   const before = hash();
   assert.equal((await call(createPromotionRegistryApi({ authorized: () => false, storePath: path, now }), "GET", "/api/promotion-registry/promotions")).status, 401);
-  assert.equal((await call(api, "POST", "/api/promotion-registry/promotions")).status, 405);
+  assert.equal((await call(api, "POST", "/api/promotion-registry/promotions")).status, 401, "STEP 03-D-E: writes need the separate write permission");
+  assert.equal((await call(api, "DELETE", "/api/promotion-registry/promotions/merry-samplas")).status, 405, "no delete");
   assert.equal((await call(api, "GET", "/api/promotion-registry/promotions?x=1")).status, 400);
   assert.equal((await call(api, "GET", "/api/promotion-registry/promotions/Bad%20Id")).status, 400);
   assert.equal((await call(api, "GET", "/api/promotion-registry/promotions/new-year-2027")).status, 404);
