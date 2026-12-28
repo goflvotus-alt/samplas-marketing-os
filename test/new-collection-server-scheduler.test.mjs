@@ -373,3 +373,201 @@ test("reports resource refusal, preview interruption, and an unresolved write se
     assert.equal((await scheduler.status()).previousRunUnresolved, mode === "apply");
   }
 });
+
+// MEMORY_LIMIT STEP 02: an apply run stopped after its POST is settled only from the server's own persisted result.
+async function stoppedApply(t, { result, liveFilter = "new", writeRunnerBackup = true, extraResult, receipt = true, groupUnresolved = false,
+  readLive, rawResults = [], onWait } = {}) {
+  const f = await fixture(t);
+  await f.saveMaster(master);
+  let clock = Date.parse(due);
+  const posts = [];
+  const record = { productSetId, filter: "today-original", sha256: sha256("today-original"), proposedSha256: sha256("new"), approval: sha256("approved-today") };
+  const options = { workDir: f.workDir, mode: "apply", readMemory: null, now: () => new Date(clock),
+    wait: async ms => { clock += ms; await onWait?.(f); },
+    readLiveFilter: readLive ?? (async () => liveFilter),
+    run: async (_config, _action, receiptPath) => {
+      await mkdir(join(f.rootDir, ".daily.lock"));
+      await mkdir(join(f.proofDir, productSetId + ".lock"));
+      if (writeRunnerBackup) {
+        const backup = join(f.proofDir, "200-" + record.sha256 + ".json");
+        await f.put(backup, { ...record, catalogId: "c", baseline: ["1"] });
+        await f.put(backup + ".attempt", backup);
+      }
+      if (receipt) await f.put(receiptPath, { at: new Date(clock).toISOString(), mode: "daily" });
+      posts.push("POST");
+      const server = join(f.workDir, "new-collection-backups");
+      if (result) await f.put(join(server, "201-" + record.sha256.slice(0, 16) + ".result.json"),
+        { at: new Date(clock + 3000).toISOString(), productSetId, mode: "daily", runDate: "2026-12-16", ...record, posted: true, members: 2497, removed: 0, missing: 0, unexpected: 0, ...result });
+      for (const [name, bytes] of rawResults) await f.put(join(server, name), bytes);
+      if (extraResult) await f.put(join(server, "202-" + record.sha256.slice(0, 16) + ".result.json"),
+        { at: new Date(clock + 4000).toISOString(), productSetId, runDate: "2026-12-16", ...record, posted: true, status: "VERIFIED" });
+      return { status: "FAILED", errorCode: "MEMORY_LIMIT", groupUnresolved, memory: { limit: 536870912, phases: { write: { peakUsed: 470581250, rssAtPeak: { server: 200, sync: 100 }, peakRss: { server: 210, secret: 1 } } } } };
+    } };
+  const scheduler = createNewCollectionServerScheduler(options);
+  await scheduler.tick();
+  return { f, scheduler, options, posts, status: await scheduler.status(), setClock: value => { clock = Date.parse(value); } };
+}
+
+test("runner stopped right after its POST: server VERIFIED + live filter settles the day; no second write", async t => {
+  const { f, scheduler, posts, status } = await stoppedApply(t, { result: { status: "VERIFIED", members: 2497 } });
+  assert.equal(status.status, "VERIFIED");
+  assert.equal(status.verified, true);
+  assert.equal(status.recovery, null);
+  assert.equal(status.resolution, "SERVER_RESULT");
+  assert.equal(status.supervisorStop, "MEMORY_LIMIT");
+  assert.deepEqual([status.removed, status.missing, status.unexpected], [0, 0, 0]);
+  assert.deepEqual([status.failedLock, status.dailyLock, status.schedulerLock], [false, false, false]);
+  assert.deepEqual(status.memory.phases.write, { peakUsed: 470581250, rssAtPeak: { server: 200, sync: 100 }, peakRss: { server: 210 } }, "fixed role names only");
+  await scheduler.tick();
+  assert.equal(posts.length, 1, "same-day terminal status: no rerun");
+  const { readdir } = await import("node:fs/promises");
+  assert.equal((await readdir(join(f.rootDir, "receipts"))).length, 1, "receipt kept as evidence");
+  assert.equal((await readdir(f.proofDir)).filter(name => name.endsWith(".attempt")).length, 1, "runner backup and attempt kept");
+});
+
+test("missing server result, or no receipt: WRITE_UNKNOWN and both locks kept", async t => {
+  for (const options of [{}, { receipt: false, result: { status: "VERIFIED" } }]) {
+    const { status } = await stoppedApply(t, options);
+    assert.equal(status.status, "FAILED");
+    assert.equal(status.errorCode, "MEMORY_LIMIT");
+    assert.equal(status.recovery, "WRITE_UNKNOWN");
+    assert.equal(status.resolution, null);
+    assert.deepEqual([status.failedLock, status.dailyLock], [true, true]);
+  }
+});
+
+test("server VERIFIED but evidence does not hold: WRITE_UNKNOWN", async t => {
+  const cases = [
+    { result: { status: "VERIFIED" }, liveFilter: "something-else" },            // live set no longer the verified filter
+    { result: { status: "VERIFIED" }, readLive: async () => { throw new Error("Meta down"); } },
+    { result: { status: "VERIFIED", posted: false } },
+    { result: { status: "VERIFIED" }, writeRunnerBackup: false },               // not bound to this run's preflight backup
+    { result: { status: "VERIFIED", approval: sha256("other") } },
+    { result: { status: "VERIFIED" }, extraResult: true },                      // ambiguous: two results after the receipt
+    { result: { status: "VERIFIED", runDate: "2026-12-15" } },
+    { result: { status: "VERIFIED", at: "2026-12-16T02:00:00.000Z" } },         // older than the receipt
+    { result: { status: "VERIFIED" }, groupUnresolved: true },
+    { result: { status: "ROLLBACK_FAILED" }, liveFilter: "new" },
+    { result: { status: "VERIFY_FAILED" }, liveFilter: "new" }                  // partial: filter still applied
+  ];
+  for (const options of cases) {
+    const { status } = await stoppedApply(t, options);
+    assert.equal(status.recovery, "WRITE_UNKNOWN", JSON.stringify(options.result));
+    assert.equal(status.status, "FAILED");
+    assert.equal(status.failedLock, true);
+  }
+});
+
+test("server rolled back (or refused before its POST) and Meta holds the original: META_UNCHANGED, locks kept", async t => {
+  for (const result of [{ status: "ROLLED_BACK" }, { status: "WRITE_FAILED" }, { status: "VERIFY_FAILED" }, { status: "ECOUNT_STALE", posted: false }]) {
+    const { status, scheduler, setClock, f } = await stoppedApply(t, { result, liveFilter: "today-original" });
+    assert.equal(status.status, "FAILED");
+    assert.equal(status.recovery, "META_UNCHANGED");
+    assert.equal(status.resolution, "SERVER_RESULT");
+    assert.deepEqual([status.failedLock, status.dailyLock], [true, true]);
+    setClock("2026-12-17T02:35:00.000Z");
+    await f.saveMaster({ ...master, fetchedAt: "2026-12-17T02:30:00.000Z" });
+    await scheduler.tick();
+    assert.equal((await scheduler.status()).status, "BLOCKED_LOCK", "the failed lock still needs an operator");
+  }
+  const { status } = await stoppedApply(t, { result: { status: "ECOUNT_STALE", posted: true }, liveFilter: "today-original" });
+  assert.equal(status.recovery, "WRITE_UNKNOWN", "a refusal is only trusted when it never posted");
+});
+
+test("server restart during a run: RUNNING is left unresolved even if a server result exists", async t => {
+  const f = await fixture(t);
+  await f.saveMaster(master);
+  await f.put(join(f.rootDir, "status.json"), { status: "RUNNING", date: "2026-12-16", mode: "apply", updatedAt: due });
+  await f.put(join(f.workDir, "new-collection-backups", "1-x.result.json"), { productSetId, runDate: "2026-12-16", at: due, status: "VERIFIED", posted: true });
+  const scheduler = createNewCollectionServerScheduler({ workDir: f.workDir, mode: "apply", readMemory: null, now: () => new Date(due),
+    readLiveFilter: async () => "new", run: () => assert.fail("no run after an unresolved restart") });
+  await scheduler.tick();
+  assert.equal((await scheduler.status()).status, "RUNNING");
+});
+
+test("a normal child report keeps its memory record; pre-write stops are unchanged", async t => {
+  const f = await fixture(t);
+  await f.saveMaster(master);
+  const scheduler = createNewCollectionServerScheduler({ workDir: f.workDir, mode: "apply", readMemory: null, now: () => new Date(due),
+    run: async () => ({ status: "FAILED", errorCode: "MEMORY_LIMIT", memory: { limit: 10, phases: { prepare: { peakUsed: 9, rssAtPeak: {}, peakRss: {} } } } }) });
+  await scheduler.tick();
+  const status = await scheduler.status();
+  assert.deepEqual([status.status, status.errorCode, status.recovery], ["FAILED", "MEMORY_LIMIT", "PRE_WRITE"]);
+  assert.equal(status.memory.phases.prepare.peakUsed, 9);
+});
+
+test("memory phases follow the receipt and the server's pre-POST backup", async t => {
+  const f = await fixture(t);
+  await f.saveMaster(master);
+  const seen = [];
+  const scheduler = createNewCollectionServerScheduler({ workDir: f.workDir, mode: "apply", readMemory: null, now: () => new Date(due),
+    run: async (_config, _action, receipt) => {
+      const phaseOf = (await import("../scripts/new-collection-server-scheduler.mjs")).newCollectionRunPhase;
+      seen.push(await phaseOf(f.workDir, receipt));
+      await f.put(receipt, { at: new Date().toISOString() });
+      seen.push(await phaseOf(f.workDir, receipt));
+      await f.put(join(f.workDir, "new-collection-backups", Date.now() + "-" + "a".repeat(16) + ".json"), {});
+      seen.push(await phaseOf(f.workDir, receipt));
+      return { status: "NO_CHANGES", additions: [], excludedProducts: [], excludedOptions: [], removed: 0, missing: [], unexpected: [] };
+    } });
+  await scheduler.tick();
+  assert.deepEqual(seen, ["prepare", "write", "verify"]);
+});
+
+// STEP 02-R-FIX: VERIFIED needs the server comparison's exact zeros and a member count; unreadable results block settlement.
+test("server VERIFIED is accepted only with numeric zero removed/missing/unexpected and an integer member count", async t => {
+  const rejected = [{ removed: 1 }, { missing: 2 }, { unexpected: 3 }, { removed: null }, { missing: undefined }, { unexpected: "0" },
+    { removed: -1 }, { members: undefined }, { members: -1 }, { members: 1.5 }, { members: "2497" }];
+  for (const extra of rejected) {
+    const { status, posts } = await stoppedApply(t, { result: { status: "VERIFIED", ...extra } });
+    const label = JSON.stringify(extra) + (Object.values(extra)[0] === undefined ? " (undefined)" : "");
+    assert.equal(status.status, "FAILED", label);
+    assert.equal(status.recovery, "WRITE_UNKNOWN", label);
+    assert.deepEqual([status.failedLock, status.dailyLock], [true, true], label);
+    assert.equal(posts.length, 1, label);
+  }
+  for (const members of [0, 2497]) {
+    const { status } = await stoppedApply(t, { result: { status: "VERIFIED", members } });
+    assert.equal(status.status, "VERIFIED");
+    assert.deepEqual([status.removed, status.missing, status.unexpected], [0, 0, 0]);
+  }
+});
+
+test("an unreadable result from this run blocks settlement even beside a valid one; older damage does not", async t => {
+  const name = at => at + "-" + sha256("today-original").slice(0, 16) + ".result.json";
+  const fresh = name(Date.parse(due) + 2000), old = name(Date.parse(due) - 86_400_000);
+  for (const bytes of ['{"status":"VERI', "", "null", "[]", "{}", '{"productSetId":"648461198260362"}']) {
+    const alone = await stoppedApply(t, { rawResults: [[fresh, bytes]] });
+    assert.equal(alone.status.recovery, "WRITE_UNKNOWN", "alone: " + bytes);
+    const beside = await stoppedApply(t, { result: { status: "VERIFIED" }, rawResults: [[fresh, bytes]] });
+    assert.equal(beside.status.recovery, "WRITE_UNKNOWN", "beside: " + bytes);
+    assert.deepEqual([beside.status.failedLock, beside.status.dailyLock], [true, true]);
+  }
+  const before = await stoppedApply(t, { result: { status: "VERIFIED" }, rawResults: [[old, "{"]] });
+  assert.equal(before.status.status, "VERIFIED", "damage from an earlier day is not this run's result");
+});
+
+test("a result still being written is settled once complete within the wait; files are never removed or rewritten", async t => {
+  const fileName = (Date.parse(due) + 2000) + "-" + sha256("today-original").slice(0, 16) + ".result.json";
+  const partial = '{"status":"VERI';
+  let completed = false;
+  const { status, f, scheduler, posts } = await stoppedApply(t, { rawResults: [[fileName, partial]], onWait: async fx => {
+    if (completed) return;
+    completed = true;
+    await fx.put(join(fx.workDir, "new-collection-backups", fileName), { at: new Date(Date.parse(due) + 3000).toISOString(), productSetId,
+      mode: "daily", runDate: "2026-12-16", sha256: sha256("today-original"), proposedSha256: sha256("new"), approval: sha256("approved-today"),
+      posted: true, status: "VERIFIED", members: 2497, removed: 0, missing: 0, unexpected: 0 });
+  } });
+  assert.equal(status.status, "VERIFIED");
+  assert.equal(JSON.parse(await readFile(join(f.workDir, "new-collection-backups", fileName), "utf8")).status, "VERIFIED");
+  await scheduler.tick();
+  assert.equal(posts.length, 1);
+
+  const stuck = await stoppedApply(t, { rawResults: [[fileName, partial]] });
+  assert.equal(stuck.status.recovery, "WRITE_UNKNOWN");
+  assert.equal(await readFile(join(stuck.f.workDir, "new-collection-backups", fileName), "utf8"), partial, "damaged file kept as is");
+  const { readdir } = await import("node:fs/promises");
+  assert.deepEqual((await readdir(join(stuck.f.workDir, "new-collection-backups"))).filter(n => n.endsWith(".result.json")), [fileName]);
+  await stuck.scheduler.tick();
+  assert.equal(stuck.posts.length, 1, "WRITE_UNKNOWN: no second run");
+});

@@ -374,3 +374,58 @@ test("server pin: rollback stays exempt; initial is refused even when the recomp
   assert.equal((await applyNewCollectionFilter(initial, { ...second.deps, targetPin: pinFor(initial) })).status, "TARGET_MISMATCH");
   assert.deepEqual([second.state.posts.length, second.state.backups.length], [0, 0]);
 });
+
+// MEMORY_LIMIT STEP 02: the server keeps the outcome of every request that reached the backup, independent of the caller.
+const withResults = harnessResult => {
+  const results = [];
+  harnessResult.deps.saveResult = async (backup, result) => { results.push({ backup, result, posts: harnessResult.state.posts.length }); };
+  return results;
+};
+
+test("server result: one record per backed-up request, written after the outcome is known", async () => {
+  const ok = harness();
+  const okResults = withResults(ok);
+  assert.equal((await applyNewCollectionFilter(request(), ok.deps)).status, "VERIFIED");
+  assert.equal(okResults.length, 1);
+  assert.deepEqual({ ...okResults[0].result, at: undefined }, { at: undefined, productSetId, mode: "initial", runDate, approval: request().approval,
+    sha256: sha256(original), proposedSha256: request().filterSha256, posted: true, status: "VERIFIED", members: 4, removed: 0, missing: 0, unexpected: 0 });
+  assert.equal(okResults[0].backup, "backup.json");
+  assert.equal(okResults[0].posts, 1, "recorded after the one POST and its verification");
+
+  const rolled = harness({ membersAfter: [current[0], ...added] });
+  const rolledResults = withResults(rolled);
+  assert.equal((await applyNewCollectionFilter(request(), rolled.deps)).status, "ROLLED_BACK");
+  assert.deepEqual([rolledResults[0].result.status, rolledResults[0].result.posted, rolledResults[0].result.removed], ["ROLLED_BACK", true, 1]);
+
+  const broken = harness({ membersAfter: [current[0]], onPost: async (filter, state) => { if (state.posts.length > 1) throw new Error("HTTP 500"); state.filter = filter; return { success: true }; } });
+  const brokenResults = withResults(broken);
+  assert.equal((await applyNewCollectionFilter(request(), broken.deps)).status, "ROLLBACK_FAILED");
+  assert.equal(brokenResults[0].result.status, "ROLLBACK_FAILED");
+
+  const failed = harness({ onPost: async () => { throw new Error("HTTP 500"); } });
+  const failedResults = withResults(failed);
+  assert.equal((await applyNewCollectionFilter(request(), failed.deps)).status, "WRITE_FAILED");
+  assert.deepEqual([failedResults[0].result.status, failedResults[0].result.posted], ["WRITE_FAILED", true], "a sent POST is never reported as not posted");
+});
+
+test("server result: a refusal after the backup is recorded as not posted; refusals before the backup record nothing", async () => {
+  const stale = harness();
+  const staleResults = withResults(stale);
+  stale.deps.verifyEcountSource = async () => { throw new Error("source switched"); };
+  const hashes = [SRC, APPROVED, SRC];
+  assert.equal((await applyNewCollectionFilter(request({ mode: "daily", ecountSourceHashes: hashes, brandSourceHashes: [APPROVED, APPROVED, APPROVED] }), stale.deps)).status, "ECOUNT_STALE");
+  assert.deepEqual([staleResults.length, staleResults[0].result.posted, stale.state.posts.length], [1, false, 0]);
+
+  const early = harness();
+  const earlyResults = withResults(early);
+  assert.equal((await applyNewCollectionFilter(request({ currentFilterSha256: "c".repeat(64) }), early.deps)).status, "FILTER_CHANGED");
+  assert.equal(earlyResults.length, 0);
+});
+
+test("server result: a failed result save never changes the write, its verification or the response", async () => {
+  const { state, deps } = harness();
+  deps.saveResult = async () => { throw new Error("disk full"); };
+  const result = await applyNewCollectionFilter(request(), deps);
+  assert.equal(result.status, "VERIFIED");
+  assert.equal(state.posts.length, 1);
+});
