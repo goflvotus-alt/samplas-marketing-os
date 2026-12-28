@@ -12,7 +12,9 @@ const navItems = [
   { view: "BrandDashboard", label: "Brand Intelligence", hash: "brand-dashboard", group: "management", hidden: false },
   // STEP65-5: Navigation Integration. hidden 진입(URL 직접 입력)만 있던 STEP65-3/65-4를
   // 대체해 Sidebar에 정식 노출한다 — 직원이 클릭만으로 진입 가능해야 한다는 지시대로.
-  { view: "PromotionSummary", label: "Promotion Intelligence", hash: "promotion-summary", group: "management", hidden: false },
+  // STEP 03-B: Promotion Intelligence is merged into Promotion Analytics. The old address stays as a hidden alias
+  // (#promotion-summary, ?promotion=<id> kept), so bookmarks open the merged view.
+  { view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-summary", group: "management", hidden: true },
   // PROMOTION ANALYTICS STEP 5-C: campaign dashboard (read-only /api/promotion-analytics/*).
   { view: "PromotionAnalytics", label: "Promotion Analytics", hash: "promotion-analytics", group: "management", hidden: false },
   // CRM INTELLIGENCE STEP 02-A: stored CRM campaign results (WELCOME daily, GARAGE RECEIPT D+n).
@@ -733,7 +735,6 @@ const viewHashMap = {
   "Editorial AI": "editorial-ai",
   BrandDashboard: "brand-dashboard",
   EntityOverview: "brands",
-  PromotionSummary: "promotion-summary",
   PromotionAnalytics: "promotion-analytics",
   CrmIntelligence: "crm-intelligence",
   ApgujeongIntelligence: "store-apgujeong-intelligence",
@@ -743,7 +744,8 @@ const viewHashMap = {
 const hashViewMap = {
   ...Object.fromEntries(Object.entries(viewHashMap).map(([view, hash]) => [hash, view])),
   "annual-report": "Reports",
-  "master-data": "Settings"
+  "master-data": "Settings",
+  "promotion-summary": "PromotionAnalytics"
 };
 
 function currentRouteHash() {
@@ -799,8 +801,7 @@ function setActiveView(view, options = {}) {
   if (targetView === "InventoryOverview" && shouldLoadRoute) renderInventoryWorkspaceView({ reset: true });
   if (targetView === "InventoryIntelligence" && shouldLoadRoute) renderInventoryIntelligenceView();
   if (targetView === "Calendar" && shouldLoadRoute) renderCalendarView();
-  if (targetView === "PromotionSummary" && shouldLoadRoute) renderPromotionSummaryView();
-  if (targetView === "PromotionAnalytics" && shouldLoadRoute) renderPromotionAnalyticsView();
+  if (targetView === "PromotionAnalytics" && shouldLoadRoute) renderPromotionSummaryView();
   if (targetView === "CrmIntelligence" && shouldLoadRoute) renderCrmIntelligenceView();
   // Store Intelligence는 동일한 read-only endpoint에서 매장 코드만 바꿔 조회한다.
   if (targetView === "ApgujeongIntelligence" && shouldLoadRoute) renderApgujeongIntelligenceView();
@@ -1063,10 +1064,10 @@ function renderKpis(data) {
 }
 
 // ---- PROMOTION ANALYTICS (STEP 5-C) -------------------------------------------------------------------------
-// Read-only dashboard over GET /api/promotion-analytics/*. Campaigns come from the API (no ID, coupon number or
-// customer count is hard-coded). Campaign selection reads only the stored detail and history; the live observation
-// (Cafe24 GET on the server) runs only on REFRESH PERFORMANCE, one at a time, and its result is kept in this page's
-// memory only (never localStorage). Every value is escaped; null is never shown as 0.
+// Shared helpers over GET /api/promotion-analytics/* (request, labels, formatting, observation verdict, coupon and
+// CRM panels). STEP 03-B: the campaign dashboard moved to CRM Intelligence, which is now the only user of this block;
+// the Promotion Analytics menu shows the promotion (category) sales analysis below. Every value is escaped; null is
+// never shown as 0.
 const PA_API = "/api/promotion-analytics/campaigns";
 const PA_TIMEOUT_MS = 15000;
 // The server may take about 110 s (90 s limit plus one in-flight call); the observation waits a little longer.
@@ -1096,12 +1097,6 @@ const PA_ERROR_LABELS = {
   TIMEOUT: "응답 시간이 초과되었습니다.",
   NETWORK: "서버에 연결하지 못했습니다.",
   BAD_RESPONSE: "응답을 읽지 못했습니다."
-};
-
-const paState = {
-  campaigns: null, campaignsLoading: false, campaignsError: null, selectedId: null, tab: "Overview",
-  detail: new Map(), history: new Map(), loadErrors: new Map(), loadSeq: 0,
-  observations: new Map(), observationErrors: new Map(), observing: null, bound: false
 };
 
 async function paRequest(path, timeoutMs = PA_TIMEOUT_MS) {
@@ -1196,60 +1191,7 @@ function paObservationVerdict(obs) {
   return { state, confirmed: state === "COMPLETE", combinedConfirmed: state === "COMPLETE" && meta.ledgerAgreement === "SAME", reasons };
 }
 
-function paProgress(campaign, now = Date.now()) {
-  const start = Date.parse(campaign?.campaignStartAt), end = Date.parse(campaign?.campaignEndAt);
-  if (!Number.isFinite(start)) return "관측 기간 미확인";
-  if (now < start) return "관측 시작 전";
-  const day = Math.floor((now - start) / 86400000);
-  if (Number.isFinite(end) && now > end) return `캠페인 종료 · 후속 관측 D+${day}`;
-  return `관측 진행 중 · D+${day}`;
-}
-
-function paContext() {
-  const id = paState.selectedId;
-  const campaign = paState.campaigns?.find((c) => c.campaignId === id) || null;
-  return {
-    id, campaign,
-    detail: id ? paState.detail.get(id) || null : null,
-    history: id ? paState.history.get(id) || null : null,
-    loadError: id ? paState.loadErrors.get(id) || null : null,
-    obs: id ? paState.observations.get(id) || null : null,
-    obsError: id ? paState.observationErrors.get(id) || null : null,
-    observing: paState.observing
-  };
-}
-
 // ---- Panels (pure: context in, HTML out) ----
-function paHeaderHtml(ctx, now = Date.now()) {
-  const c = ctx.campaign;
-  if (!c) return "";
-  const verdict = paObservationVerdict(ctx.obs);
-  const observedAt = ctx.obs ? paKst(ctx.obs.meta?.collectedAt) : null;
-  const items = [
-    ["Type", esc(c.campaignType || "-")],
-    ["Registration", `${esc(c.campaignStatus || "-")} <small class="pa-note">등록 상태</small>`],
-    ["Period", `${paShow(paKst(c.campaignStartAt), "미확인")} ~ ${paShow(paKst(c.campaignEndAt), "종료 미정")}`],
-    ["Observation", `${esc(paProgress(c, now))} <small class="pa-note">실제 관측 기간</small>`],
-    ["Last observed", `${paShow(observedAt, "미수집")}${ctx.obs && ctx.obsError ? ` ${paFlag("과거 관측")}` : ""}`],
-    ["Data", paBadge(verdict.state)]
-  ];
-  return items.map(([label, value]) => `<div class="pa-meta-item"><span>${esc(label)}</span><strong>${value}</strong></div>`).join("");
-}
-
-function paBannerHtml(ctx) {
-  if (paState.campaignsError) return { tone: "error", html: `<span class="status-dot"></span><strong>캠페인 목록을 불러오지 못했습니다.</strong><span class="note">${esc(paErrorText(paState.campaignsError))}</span>` };
-  if (paState.campaignsLoading) return { tone: "loading", html: `<span class="status-dot"></span><strong>캠페인 목록을 불러오는 중입니다.</strong>` };
-  if (paState.campaigns && !paState.campaigns.length) return { tone: "warn", html: `<span class="status-dot"></span><strong>등록된 캠페인이 없습니다.</strong>` };
-  if (ctx.loadError) return { tone: "error", html: `<span class="status-dot"></span><strong>캠페인 정보를 불러오지 못했습니다.</strong><span class="note">${esc(paErrorText(ctx.loadError))}</span>` };
-  if (ctx.observing === ctx.id && ctx.id) return { tone: "loading", html: `<span class="status-dot"></span><strong>현재 성과를 조회하는 중입니다.</strong><span class="note">Cafe24 원장을 읽고 있습니다. 최대 2분 정도 걸릴 수 있습니다.</span>` };
-  if (ctx.obsError) {
-    const prior = ctx.obs ? ` 아래 값은 ${paKst(ctx.obs.meta?.collectedAt) || "이전"}에 관측한 과거 값입니다.` : "";
-    return { tone: "error", html: `<span class="status-dot"></span><strong>현재 성과 조회에 실패했습니다.</strong><span class="note">${esc(paErrorText(ctx.obsError.error) + prior)}</span>` };
-  }
-  if (ctx.id && !ctx.obs) return { tone: "warn", html: `<span class="status-dot"></span><strong>현재 성과는 아직 조회하지 않았습니다.</strong><span class="note">REFRESH PERFORMANCE를 누르면 Cafe24에서 현재 성과를 읽습니다. 저장된 BASELINE과 기록은 바로 확인할 수 있습니다.</span>` };
-  return null;
-}
-
 function paLimitsHtml(ctx) {
   if (!ctx.obs) return "";
   const meta = ctx.obs.meta || {};
@@ -1262,43 +1204,6 @@ function paLimitsHtml(ctx) {
   const loadText = `조회 ${paCount(load.upstreamCalls) ?? "-"}회 / 한도 ${paCount(load.maxUpstreamCalls) ?? "-"}회 · 소요 ${Number.isFinite(load.elapsedMs) ? (load.elapsedMs / 1000).toFixed(1) : "-"}초 / 한도 ${Number.isFinite(load.maxDurationMs) ? load.maxDurationMs / 1000 : "-"}초`;
   return `<div class="pa-status-row">${paBadge(verdict.state)}${paBadge(meta.ledgerAgreement || "UNKNOWN")}<span class="pa-status-label">BASELINE</span>${paBadge(meta.baselineStatus || "UNAVAILABLE")}<span class="pa-note">${esc(loadText)}</span></div>`
     + (lines.length ? paNotice(verdict.confirmed ? "good" : "warn", verdict.confirmed ? "조회 상태" : "제한사항", lines) : "");
-}
-
-function paOverviewHtml(ctx) {
-  if (!ctx.campaign) return "";
-  const audience = ctx.detail?.data?.audienceSummary || ctx.campaign.audienceSummary || {};
-  const obs = ctx.obs;
-  const crm = obs?.data?.crm?.performance || null;
-  const coupons = obs?.data?.coupons || [];
-  const missing = obs ? "미확정" : "미수집";
-  const single = coupons.length === 1 ? coupons[0].performance : null;
-  const usage = !obs ? paShow(null, "미수집")
-    : coupons.length > 1 ? `<span class="pa-null">쿠폰별 확인</span>` : paShow(paRate(single?.couponUsageRate), missing);
-  const purchasers = crm ? (crm.purchasingCustomerCount ?? null) : null;
-  const paid = crm ? crm.campaignAudiencePaidAmount : null;
-  const repeatNa = crm && crm.repeatPurchaseRate === null && crm.firstCampaignPurchaseCustomerCount === 0;
-  const kpis = [
-    paKpi("Target customers", paShow(paCount(crm ? crm.eligibleCustomerCount : audience.uniqueCustomerCount, "명"), audience.audienceStatus === "NOT_IMPORTED" ? "미등록" : "미확정"),
-      crm ? "현재 조회 기준 실제 대상 고객(테스트 발급 제외)" : "저장된 대상 고객(테스트 발급 제외)"),
-    paKpi("Coupon usage rate", usage, coupons.length > 1 ? "여러 쿠폰은 합산하지 않습니다. Coupon 탭에서 쿠폰별로 확인하세요." : "고객 발급 건 기준"),
-    paKpi("Purchase conversion", paShow(paRate(crm?.purchaseConversionRate), missing), "쿠폰 사용 여부와 관계없는 구매 전환"),
-    paKpi("Purchasing customers", paShow(paCount(purchasers, "명"), missing),
-      crm && purchasers === null && Number.isFinite(crm.confirmedPurchasingCustomerCount) ? `확인된 구매 고객 ${crm.confirmedPurchasingCustomerCount}명(부분)` : ""),
-    paKpi("Audience paid amount", paShow(paWon(paid), missing),
-      crm && paid === null && Number.isFinite(crm.paidAmountConfirmedSubtotal) ? `확인된 부분합 ${paWon(crm.paidAmountConfirmedSubtotal)} (확정 아님)` : "캠페인 대상 고객의 전체 결제금액(쿠폰 귀속 매출과 다름)"),
-    paKpi("Repeat purchase rate", paShow(paRate(crm?.repeatPurchaseRate), repeatNa ? "산출 대상 없음" : missing), "최초 캠페인 구매 고객 기준")
-  ];
-  const couponUsers = !obs ? null : coupons.length === 1 ? single?.uniqueCouponUsers ?? null : undefined;
-  const counts = [
-    paKpi("Target", paShow(paCount(crm ? crm.eligibleCustomerCount : audience.uniqueCustomerCount, "명"), missing)),
-    paKpi("Coupon users", couponUsers === undefined ? `<span class="pa-null">쿠폰별 확인</span>` : paShow(paCount(couponUsers, "명"), missing)),
-    paKpi("Purchasers", paShow(paCount(purchasers, "명"), missing)),
-    paKpi("Repeat purchasers", paShow(paCount(crm?.repeatPurchasingCustomerCount ?? null, "명"), repeatNa ? "산출 대상 없음" : missing))
-  ];
-  return paLimitsHtml(ctx)
-    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Key Metrics</p><h3>Overview</h3></div></div><div class="kpi-grid pa-kpi-grid">${kpis.join("")}</div></div>`
-    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Customers</p><h3>Customer Counts</h3></div></div><div class="kpi-grid pa-kpi-grid pa-count-grid">${counts.join("")}</div>`
-    + `<p class="pa-note">쿠폰 사용과 구매는 순차 퍼널이 아닙니다. 쿠폰을 쓰지 않고 구매한 고객도 구매 고객에 포함됩니다.</p></div>`;
 }
 
 function paCouponHtml(ctx) {
@@ -1329,8 +1234,7 @@ function paCouponHtml(ctx) {
       + (r?.unverified?.length ? paNotice("warn", "확인 필요", r.unverified.map(paReasonText)) : "")
       + `</article>`;
   });
-  return paLimitsHtml(ctx)
-    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Coupons</p><h3>Coupon Performance</h3></div></div>`
+  return `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Coupons</p><h3>쿠폰별 성과</h3></div></div>`
     + (cards.length ? `<div class="pa-card-grid">${cards.join("")}</div>` : paNotice("warn", "등록된 쿠폰이 없습니다."))
     + `<p class="pa-note">테스트 발급 ${paShow(paCount(audience.testIssueCount, "건"), "미확인")} · 제외 발급 ${paShow(paCount(audience.excludedIssueCount, "건"), "미확인")}는 성과에서 제외됩니다. 쿠폰별 고객 수와 사용률은 서로 더하지 않습니다.</p>`
     + `<p class="pa-note">공헌이익과 증분 매출은 확정 지표가 아닙니다(비교 집단이 없어 causalLift를 산출하지 않음).</p></div>`;
@@ -1343,16 +1247,7 @@ function paCrmHtml(ctx) {
   const crm = ctx.obs?.data?.crm || null;
   const p = crm?.performance || null;
   const missing = ctx.obs ? "미확정" : "미수집";
-  const counts = baseline?.initialMemberStatus || null;
-  const period = baseline?.payload?.period;
   const baselineOk = baseline?.status === "STORED";
-  const baselineBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Initial Baseline</p><h3>BASELINE</h3></div>${paBadge(baseline?.status || "UNAVAILABLE")}</div>`
-    + paTable(["Revision", "기준 기간(KST)", "BUYER", "NON_BUYER", "UNVERIFIED"], [[
-      paShow(paCount(baseline?.revision), "미저장"), paShow(period ? `${period.since} ~ ${period.until}` : null, "미저장"),
-      paShow(paCount(counts?.BUYER, "명"), "미저장"), paShow(paCount(counts?.NON_BUYER, "명"), "미저장"), paShow(paCount(counts?.UNVERIFIED, "명"), "미저장")]])
-    + `<p class="pa-note">BUYER / NON_BUYER는 쿠폰 발급 전 기준 기간의 온라인 구매 여부입니다. 생애 최초 구매나 휴면 고객을 뜻하지 않습니다.</p>`
-    + (!baselineOk ? paNotice("warn", "BASELINE이 검증 완료 상태가 아닙니다.", ["기존 구매 여부별 그룹 분석은 확정값이 아닙니다.", ...(baseline?.unverified || []).map(paReasonText)]) : "")
-    + `</div>`;
   const group = (key) => p?.byBaseline?.[key] || null;
   const groupRows = ["BUYER", "NON_BUYER", "UNVERIFIED"].map((key) => {
     const g = group(key);
@@ -1360,24 +1255,24 @@ function paCrmHtml(ctx) {
       paShow(paRate(g?.conversionRate), g && g.customers === 0 ? "산출 대상 없음" : missing),
       `${paShow(paWon(g?.paidAmount), missing)}${g && g.paidAmount === null && Number.isFinite(g.paidAmountConfirmedSubtotal) ? ` <small class="pa-note">확인된 부분합 ${esc(paWon(g.paidAmountConfirmedSubtotal))}</small>` : ""}`];
   });
-  const groupBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">By Baseline Group</p><h3>Conversion by Prior Purchase</h3></div>${baselineOk ? "" : paFlag("BASELINE 미확정")}</div>`
+  const groupBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">By Baseline Group</p><h3>기존 구매 여부별 전환</h3></div>${baselineOk ? "" : paFlag("BASELINE 미확정")}</div>`
     + paTable(["기존 구매 여부", "대상 고객", "구매 고객", "구매 전환율", "결제금액"], groupRows)
     + (ctx.obs && !baselineOk ? `<p class="pa-note">현재 구매 성과가 검증되어도 BASELINE 상태는 확정으로 바뀌지 않습니다.</p>` : "") + `</div>`;
   const combined = (text) => (ctx.obs && !verdict.combinedConfirmed && text !== null ? `${esc(text)} ${paFlag("미확정")}` : paShow(text, missing));
   const typeRows = [["COUPON_ONLY", "couponOnlyCustomerCount", "캠페인 쿠폰으로만 구매"], ["NON_COUPON_ONLY", "nonCouponOnlyCustomerCount", "캠페인 쿠폰 없이만 구매"],
     ["MIXED", "mixedCustomerCount", "두 경우 모두 구매"], ["NO_PURCHASE", "noPurchaseCustomerCount", "구매 없음"], ["UNVERIFIED", "attributionUnverifiedCustomerCount", "확인 필요"]]
     .map(([key, field, note]) => [esc(key), combined(paCount(p?.[field] ?? null, "명")), esc(note)]);
-  const typeBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Customer Types</p><h3>Coupon Attribution</h3></div>${paBadge(p?.attributionStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
+  const typeBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Customer Types</p><h3>쿠폰 귀속 고객 유형</h3></div>${paBadge(p?.attributionStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
     + paTable(["유형", "고객 수", "설명"], typeRows)
     + `<p class="pa-note">유형은 서로 겹치지 않으며 합계는 대상 고객 수와 같습니다. 쿠폰 구매 고객과 비쿠폰 구매 고객 수는 MIXED가 양쪽에 포함되므로 더하지 않습니다.</p></div>`;
   const repeatNa = p && p.firstCampaignPurchaseCustomerCount === 0;
   const naOr = (label) => (repeatNa ? "산출 대상 없음" : label);
   const repeatKpis = [
-    paKpi("First campaign purchasers", paShow(paCount(p?.firstCampaignPurchaseCustomerCount ?? null, "명"), missing)),
-    paKpi("Repeat purchasers", paShow(paCount(p?.repeatPurchasingCustomerCount ?? null, "명"), naOr(missing))),
-    paKpi("Repeat purchase rate", paShow(paRate(p?.repeatPurchaseRate), naOr(missing))),
-    paKpi("Days to first purchase", paShow(paDays(p?.averageDaysToFirstPurchase), naOr(missing)), Number.isFinite(p?.medianDaysToFirstPurchase) ? `중앙값 ${paDays(p.medianDaysToFirstPurchase)}` : ""),
-    paKpi("Days to repeat", paShow(paDays(p?.averageDaysToRepeatPurchase), repeatNa || p?.repeatPurchasingCustomerCount === 0 ? "산출 대상 없음" : missing))
+    paKpi("최초 캠페인 구매 고객", paShow(paCount(p?.firstCampaignPurchaseCustomerCount ?? null, "명"), missing)),
+    paKpi("재구매 고객", paShow(paCount(p?.repeatPurchasingCustomerCount ?? null, "명"), naOr(missing))),
+    paKpi("재구매율", paShow(paRate(p?.repeatPurchaseRate), naOr(missing))),
+    paKpi("첫 구매까지 평균", paShow(paDays(p?.averageDaysToFirstPurchase), naOr(missing)), Number.isFinite(p?.medianDaysToFirstPurchase) ? `중앙값 ${paDays(p.medianDaysToFirstPurchase)}` : ""),
+    paKpi("재구매까지 평균", paShow(paDays(p?.averageDaysToRepeatPurchase), repeatNa || p?.repeatPurchasingCustomerCount === 0 ? "산출 대상 없음" : missing))
   ];
   const windows = p?.repeatWithinDays || {};
   const windowRows = [7, 14, 30, 60, 90].map((d) => {
@@ -1387,136 +1282,18 @@ function paCrmHtml(ctx) {
       paShow(paCount(w?.observingCustomers ?? null, "명"), naOr(missing)), paShow(paCount(w?.truncatedCustomers ?? null, "명"), naOr(missing)),
       paShow(paCount(w?.undecidedCustomers ?? null, "명"), naOr(missing))];
   });
-  const repeatBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">After Purchase</p><h3>Repeat Purchase</h3></div>${paBadge(p?.repeatStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
+  const repeatBlock = `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">After Purchase</p><h3>재구매</h3></div>${paBadge(p?.repeatStatus || (ctx.obs ? "UNAVAILABLE" : "NOT_COLLECTED"))}</div>`
     + `<div class="kpi-grid pa-kpi-grid">${repeatKpis.join("")}</div>`
     + paTable(["기간", "재구매율", "관측 완료", "재구매", "관측 중", "관측 불가", "미확정"], windowRows)
     + `<p class="pa-note">관측 중 고객은 기간이 끝나지 않아 재구매율에 넣지 않습니다. 관측 불가는 후속 관측 한도를 넘는 고객입니다.</p></div>`;
-  const statusRow = p ? `<div class="pa-status-row"><span class="pa-status-label">Purchase</span>${paBadge(p.purchaseStatus)}<span class="pa-status-label">Order history</span>${paBadge(p.orderHistoryStatus)}<span class="pa-status-label">Financial</span>${paBadge(p.financialStatus)}<span class="pa-status-label">CRM</span>${paBadge(crm.completeness)}</div>` : "";
-  return paLimitsHtml(ctx) + statusRow + baselineBlock + groupBlock + typeBlock + repeatBlock;
-}
-
-function paHistoryHtml(ctx) {
-  if (!ctx.campaign) return "";
-  const h = ctx.history?.data || null;
-  if (!h) return paNotice("muted", ctx.loadError ? "기록을 불러오지 못했습니다." : "기록을 불러오는 중입니다.");
-  const snaps = Array.isArray(h.snapshots) ? h.snapshots : [];
-  const baselineSnaps = snaps.filter((s) => s.point === "BASELINE");
-  const perf = snaps.filter((s) => s.point !== "BASELINE");
-  const row = (s) => [esc(s.point), esc(s.calcVersion), paShow(paCount(s.revision), "-"), paShow(paKst(s.asOf), "-"), paShow(paKst(s.collectedAt), "-"), paBadge(s.completeness)];
-  const head = ["Point", "calcVersion", "Revision", "asOf", "collectedAt", "Completeness"];
-  const versions = [...new Set(perf.map((s) => s.calcVersion))];
-  const points = (Array.isArray(h.reportingPoints) ? h.reportingPoints : []).map((p) => [esc(p.point), paShow(paKst(p.asOf), "-"),
-    p.stored ? `<span class="pa-status pa-tone-good">저장됨</span>` : `<span class="pa-null">${p.reached ? "미수집" : "수집 예정"}</span>`]);
-  return `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Stored</p><h3>Initial Baseline</h3></div></div>`
-    + (baselineSnaps.length ? paTable(head, baselineSnaps.map(row)) : paNotice("warn", "저장된 BASELINE이 없습니다.")) + `</div>`
-    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Stored</p><h3>Performance Snapshots</h3></div></div>`
-    + (perf.length ? paTable(head, perf.map(row)) + (versions.length > 1 ? `<p class="pa-note">계산 버전 ${versions.length}종: ${esc(versions.join(", "))}. 버전이 다른 스냅샷은 서로 비교하지 않습니다.</p>` : "")
-      : paNotice("muted", "저장된 성과 스냅샷 0건", ["아직 저장된 성과 스냅샷이 없습니다. 정상 상태입니다."]))
-    + `<p class="pa-note">REFRESH PERFORMANCE로 조회한 현재 성과는 저장되지 않으며 이 기록에 나타나지 않습니다.</p></div>`
-    + `<div class="section-block"><div class="section-title compact"><div><p class="eyebrow">Schedule</p><h3>Reporting Points</h3></div></div>`
-    + paTable(["Point", "기준 시각", "상태"], points) + `</div>`;
-}
-
-function paRender() {
-  const ctx = paContext();
-  const select = $("#paCampaignSelect");
-  if (select) {
-    const list = paState.campaigns || [];
-    select.innerHTML = list.map((c) => `<option value="${esc(c.campaignId)}"${c.campaignId === ctx.id ? " selected" : ""}>${esc(c.campaignName || c.campaignId)} · ${esc(c.campaignStatus || "")}</option>`).join("");
-    select.disabled = !list.length;
-  }
-  const name = $("#paCampaignName");
-  if (name) name.textContent = ctx.campaign ? ctx.campaign.campaignName || ctx.campaign.campaignId : paState.campaignsLoading ? "캠페인을 불러오는 중입니다" : "캠페인 없음";
-  const meta = $("#paHeaderMeta");
-  if (meta) meta.innerHTML = paHeaderHtml(ctx);
-  const banner = $("#paStatusBanner");
-  const b = paBannerHtml(ctx);
-  if (banner) {
-    banner.hidden = !b;
-    banner.className = `ad-status-banner ${b ? b.tone : ""}`.trim();
-    banner.innerHTML = b ? b.html : "";
-  }
-  const button = $("#paRefreshButton");
-  if (button) {
-    button.disabled = !ctx.id || Boolean(paState.observing) || !ctx.detail;
-    button.textContent = paState.observing ? "조회 중…" : "REFRESH PERFORMANCE";
-    button.setAttribute("aria-busy", paState.observing ? "true" : "false");
-  }
-  $$("[data-pa-tab]").forEach((node) => {
-    const active = node.dataset.paTab === paState.tab;
-    node.classList.toggle("active", active);
-    node.setAttribute("aria-selected", active ? "true" : "false");
-  });
-  const panels = { Overview: paOverviewHtml, Coupon: paCouponHtml, CRM: paCrmHtml, History: paHistoryHtml };
-  $$("[data-pa-panel]").forEach((node) => {
-    const key = node.dataset.paPanel;
-    node.hidden = key !== paState.tab;
-    if (key === paState.tab) node.innerHTML = panels[key](ctx);
-  });
-}
-
-async function paLoadCampaigns() {
-  paState.campaignsLoading = true;
-  paState.campaignsError = null;
-  paRender();
-  const result = await paRequest(PA_API);
-  paState.campaignsLoading = false;
-  if (!result.ok) { paState.campaignsError = result.error; paRender(); return; }
-  paState.campaigns = Array.isArray(result.data?.campaigns) ? result.data.campaigns : [];
-  const first = paState.campaigns.find((c) => c.campaignStatus === "ACTIVE") || paState.campaigns[0];
-  if (first) await paSelectCampaign(first.campaignId);
-  else paRender();
-}
-
-// Detail and history only (stored data, no Cafe24 call). A response for an earlier selection is dropped.
-async function paSelectCampaign(id) {
-  if (!paState.campaigns?.some((c) => c.campaignId === id)) return;
-  paState.selectedId = id;
-  const seq = ++paState.loadSeq;
-  paState.loadErrors.delete(id);
-  paState.detail.delete(id);
-  paState.history.delete(id);
-  paRender();
-  const path = `${PA_API}/${encodeURIComponent(id)}`;
-  const [detail, history] = await Promise.all([paRequest(path), paRequest(`${path}/history`)]);
-  if (seq !== paState.loadSeq || paState.selectedId !== id) return;
-  if (detail.ok) paState.detail.set(id, detail); else paState.loadErrors.set(id, detail.error);
-  if (history.ok) paState.history.set(id, history); else if (!paState.loadErrors.has(id)) paState.loadErrors.set(id, history.error);
-  paRender();
-}
-
-// The only live read. One at a time; the result is kept under the campaign it was requested for, so a late answer
-// never appears under another campaign. A failure keeps the earlier success, shown as a past observation.
-async function paRefreshObservation() {
-  const id = paState.selectedId;
-  if (!id || paState.observing) return;
-  paState.observing = id;
-  paState.observationErrors.delete(id);
-  paRender();
-  const result = await paRequest(`${PA_API}/${encodeURIComponent(id)}/observation`, PA_OBSERVATION_TIMEOUT_MS);
-  paState.observing = null;
-  if (result.ok && result.data?.campaignId === id) paState.observations.set(id, { data: result.data, meta: result.meta });
-  else paState.observationErrors.set(id, { error: result.ok ? "BAD_RESPONSE" : result.error, at: Date.now() });
-  paRender();
-}
-
-function paBind() {
-  if (paState.bound) return;
-  paState.bound = true;
-  $("#paCampaignSelect")?.addEventListener("change", (event) => { paSelectCampaign(event.target.value); });
-  $("#paRefreshButton")?.addEventListener("click", () => { paRefreshObservation(); });
-  $$("[data-pa-tab]").forEach((node) => node.addEventListener("click", () => { paState.tab = node.dataset.paTab; paRender(); }));
-}
-
-async function renderPromotionAnalyticsView() {
-  paBind();
-  if (!paState.campaigns && !paState.campaignsLoading) await paLoadCampaigns();
-  else paRender();
+  const statusRow = p ? `<div class="pa-status-row"><span class="pa-status-label">구매</span>${paBadge(p.purchaseStatus)}<span class="pa-status-label">주문 이력</span>${paBadge(p.orderHistoryStatus)}<span class="pa-status-label">재무</span>${paBadge(p.financialStatus)}<span class="pa-status-label">CRM</span>${paBadge(crm.completeness)}</div>` : "";
+  return statusRow + groupBlock + typeBlock + repeatBlock;
 }
 
 // ---- CRM INTELLIGENCE (STEP 02-A) ---------------------------------------------------------------------------
-// Read-only view of STORED CRM campaign results over the existing GET /api/promotion-analytics/* routes (no new API,
-// no Cafe24 call from this view; the live REFRESH stays in Promotion Analytics).
+// CRM campaign results over the existing GET /api/promotion-analytics/* routes (no new API). Stored results load
+// with the view. STEP 03-B: the live observation (Cafe24 GET on the server) moved here from Promotion Analytics; it
+// runs only on an explicit REFRESH click, never for WELCOME, and is kept in page memory only, apart from stored data.
 //  - WELCOME (welcome-signup): /campaigns/welcome-signup/daily?day= and /history (DAILY:<day> snapshots, calc
 //    versions welcome-cohort-v1 and -v2). The general audience table and D+n points are not used for it.
 //  - Other CRM campaigns (GARAGE RECEIPT): /campaigns/:id and /history. The overview shows the latest COMPLETE stored
@@ -1529,7 +1306,8 @@ const CI_WELCOME_ID = "welcome-signup";
 const CI_HISTORY_DAYS = 7;
 const ciState = {
   campaigns: null, campaignsLoading: false, campaignsError: null, selectedId: null, day: null, historyAll: false,
-  detail: new Map(), history: new Map(), daily: new Map(), loadErrors: new Map(), loadSeq: 0, bound: false
+  detail: new Map(), history: new Map(), daily: new Map(), loadErrors: new Map(), loadSeq: 0, bound: false,
+  observations: new Map(), observationErrors: new Map(), observing: null
 };
 const ciIsWelcome = (id) => id === CI_WELCOME_ID;
 const ciPointDay = (point) => (/^D\+(\d{1,3})$/.exec(point || "") ? Number(point.slice(2)) : null);
@@ -1576,7 +1354,8 @@ function ciContext() {
   return {
     id, campaign: ciState.campaigns?.find((c) => c.campaignId === id) || null,
     detail: id ? ciState.detail.get(id) || null : null, history: id ? ciState.history.get(id) || null : null,
-    daily: id ? ciState.daily.get(`${id}|${ciState.day}`) || null : null, loadError: id ? ciState.loadErrors.get(id) || null : null
+    daily: id ? ciState.daily.get(`${id}|${ciState.day}`) || null : null, loadError: id ? ciState.loadErrors.get(id) || null : null,
+    obs: id ? ciState.observations.get(id) || null : null, obsError: id ? ciState.observationErrors.get(id) || null : null
   };
 }
 
@@ -1688,6 +1467,23 @@ function ciPointState(x) {
   return x.reached ? ciNull("미수집 · 수집 일정 미확인") : ciNull("수집 예정");
 }
 
+// The six campaign KPIs from one CRM performance object and one coupon performance object (a stored snapshot payload
+// or a live observation, same fields). A missing object = every figure 미수집.
+function ciCampaignKpis(crm, cp, couponNote = null) {
+  const c = crm || undefined, k = cp || undefined;
+  const paidHtml = crm && crm.campaignAudiencePaidAmount === null && Number.isFinite(crm.paidAmountConfirmedSubtotal) ? ciPartial(paWon(crm.paidAmountConfirmedSubtotal))
+    : ciField(c, "campaignAudiencePaidAmount", paWon);
+  const kpis = [
+    paKpi("대상 고객", ciField(c, "eligibleCustomerCount", (x) => paCount(x, "명")), "테스트 발급 제외"),
+    paKpi("쿠폰 사용률", couponNote ? ciNull(couponNote) : ciField(k, "couponUsageRate", paRate, cp?.issuedCouponCount === 0 ? "산출 대상 없음" : "미확정"), cp ? `사용 ${cp.usedCouponCount ?? "-"}건 / 발급 ${cp.issuedCouponCount ?? "-"}건` : ""),
+    paKpi("구매 전환율", ciField(c, "purchaseConversionRate", paRate), "쿠폰 사용 여부와 관계없는 구매 전환"),
+    paKpi("구매 고객", ciField(c, "purchasingCustomerCount", (x) => paCount(x, "명"))),
+    paKpi("대상 고객 결제액", paidHtml, "대상 고객 전체 결제금액(쿠폰 귀속 매출과 다름)"),
+    paKpi("재구매율", ciField(c, "repeatPurchaseRate", paRate, crm?.firstCampaignPurchaseCustomerCount === 0 ? "산출 대상 없음" : "미확정"), "최초 캠페인 구매 고객 기준")
+  ];
+  return `<div class="kpi-grid pa-kpi-grid ci-grid-3">${kpis.join("")}</div>`;
+}
+
 function ciCampaignHtml(ctx) {
   const detail = ctx.detail?.data || null;
   const history = ctx.history?.data || null;
@@ -1709,17 +1505,7 @@ function ciCampaignHtml(ctx) {
   for (const s of v.skipped) notes.push(`${s.point} 스냅샷은 ${s.completeness} 상태라 표시하지 않았습니다.`);
   if (v.crm && !v.coupon) notes.push(v.couponRow ? `같은 시점의 쿠폰 스냅샷이 ${v.couponRow.completeness} 상태라 쿠폰 지표를 표시하지 않았습니다.` : "같은 시점의 쿠폰 스냅샷이 없습니다.");
   const status = ok && !notes.length ? paNotice("good", "정상 수집 완료", [`${v.crm.point} 스냅샷(쿠폰·CRM)이 모두 COMPLETE로 저장되었습니다.`]) : paNotice("warn", "제한사항", notes);
-  const c = crm || undefined, k = cp || undefined; // no snapshot: every field 미수집
-  const paidHtml = crm && crm.campaignAudiencePaidAmount === null && Number.isFinite(crm.paidAmountConfirmedSubtotal) ? ciPartial(paWon(crm.paidAmountConfirmedSubtotal))
-    : ciField(c, "campaignAudiencePaidAmount", paWon);
-  const kpis = [
-    paKpi("대상 고객", ciField(c, "eligibleCustomerCount", (x) => paCount(x, "명")), "테스트 발급 제외"),
-    paKpi("쿠폰 사용률", ciField(k, "couponUsageRate", paRate, cp?.issuedCouponCount === 0 ? "산출 대상 없음" : "미확정"), cp ? `사용 ${cp.usedCouponCount ?? "-"}건 / 발급 ${cp.issuedCouponCount ?? "-"}건` : ""),
-    paKpi("구매 전환율", ciField(c, "purchaseConversionRate", paRate), "쿠폰 사용 여부와 관계없는 구매 전환"),
-    paKpi("구매 고객", ciField(c, "purchasingCustomerCount", (x) => paCount(x, "명"))),
-    paKpi("대상 고객 결제액", paidHtml, "대상 고객 전체 결제금액(쿠폰 귀속 매출과 다름)"),
-    paKpi("재구매율", ciField(c, "repeatPurchaseRate", paRate, crm?.firstCampaignPurchaseCustomerCount === 0 ? "산출 대상 없음" : "미확정"), "최초 캠페인 구매 고객 기준")
-  ];
+  const c = crm || undefined; // no snapshot: every field 미수집
   const typeRows = [["COUPON_ONLY", "couponOnlyCustomerCount", "캠페인 쿠폰으로만 구매"], ["NON_COUPON_ONLY", "nonCouponOnlyCustomerCount", "캠페인 쿠폰 없이만 구매"],
     ["MIXED", "mixedCustomerCount", "두 경우 모두 구매"], ["NO_PURCHASE", "noPurchaseCustomerCount", "구매 없음"], ["UNVERIFIED", "attributionUnverifiedCustomerCount", "확인 필요"]]
     .map(([key, f, note]) => [esc(key), ciField(c, f, (x) => paCount(x, "명")), esc(note)]);
@@ -1734,16 +1520,56 @@ function ciCampaignHtml(ctx) {
     .map((s) => [esc(s.point), esc(s.calcVersion), esc(paCount(s.revision) ?? "-"), esc(paKst(s.asOf) || "-"), esc(paKst(s.collectedAt) || "-"), ciBadge(s.completeness)]);
   const points = (history.reportingPoints || []).map((x) => [esc(x.point), esc(paKst(x.asOf) || "-"), ciPointState(x)]);
   return `<div class="pa-header-meta">${header}</div>` + status
-    + `<div class="section-block">${ciSection(`Stored ${v.crm?.point || ""}`.trim(), "핵심 성과 (저장 스냅샷 기준)", crm ? ciBadge(crm.financialStatus || "UNVERIFIED") : "")}<div class="kpi-grid pa-kpi-grid ci-grid-3">${kpis.join("")}</div>`
-    + `<p class="pa-note">저장된 스냅샷 값입니다(수동 REFRESH 없이 표시). 현재 시점 값은 Promotion Analytics의 REFRESH PERFORMANCE로 조회합니다.</p></div>`
+    + `<div class="section-block">${ciSection(`Stored ${v.crm?.point || ""}`.trim(), "핵심 성과 (저장 스냅샷 기준)", crm ? ciBadge(crm.financialStatus || "UNVERIFIED") : "")}${ciCampaignKpis(crm, cp)}`
+    + `<p class="pa-note">저장된 스냅샷 값입니다(수동 REFRESH 없이 표시). 현재 시점 값은 아래 실시간 조회에서 REFRESH로 확인합니다.</p></div>`
     + `<div class="section-block">${ciSection("Customer Types", "쿠폰 귀속 고객 유형", ciBadge(crm?.attributionStatus || "NOT_COLLECTED"))}`
     + paTable(["유형", "고객 수", "설명"], typeRows) + `</div>`
     + `<div class="section-block">${ciSection("Initial Baseline", "BASELINE")}`
-    + paTable(["상태", "Revision", "기준 기간(KST)", "BUYER", "NON_BUYER", "UNVERIFIED", "수집 시각"], [baselineRow]) + `</div>`
+    + paTable(["상태", "Revision", "기준 기간(KST)", "BUYER", "NON_BUYER", "UNVERIFIED", "수집 시각"], [baselineRow])
+    + `<p class="pa-note">BUYER / NON_BUYER는 쿠폰 발급 전 기준 기간의 온라인 구매 여부입니다. 생애 최초 구매나 휴면 고객을 뜻하지 않습니다.</p>`
+    + (baseline.status !== "STORED" ? paNotice("warn", "BASELINE이 검증 완료 상태가 아닙니다.", ["기존 구매 여부별 그룹 분석은 확정값이 아닙니다.", ...(baseline.unverified || []).map(paReasonText)]) : "")
+    + `</div>`
     + `<div class="section-block">${ciSection("Stored", "D+n 수집 이력")}`
     + (storedRows.length ? paTable(["시점", "계산 버전", "Revision", "asOf", "수집 시각", "완성도"], storedRows) : paNotice("muted", "저장된 성과 스냅샷 0건", ["아직 저장된 성과 스냅샷이 없습니다."]))
     + paTable(["시점", "기준 시각", "상태"], points)
-    + `<p class="pa-note">수집 일정 미확인: 자동 수집 시작 시점 설정이 이 화면에 제공되지 않아, 저장되지 않은 지난 시점이 수집 대상이었는지 확인할 수 없습니다. 수집 지연이나 실패를 뜻하지 않습니다.</p></div>`;
+    + `<p class="pa-note">수집 일정 미확인: 자동 수집 시작 시점 설정이 이 화면에 제공되지 않아, 저장되지 않은 지난 시점이 수집 대상이었는지 확인할 수 없습니다. 수집 지연이나 실패를 뜻하지 않습니다.</p></div>`
+    + ciLiveHtml(ctx);
+}
+
+// Live observation block: never stored, never mixed into the stored figures above.
+function ciLiveHtml(ctx) {
+  const busy = ciState.observing === ctx.id;
+  const obs = ctx.obs;
+  const button = `<button type="button" class="today-jump-button" data-ci-refresh${busy || ciState.observing ? " disabled" : ""}>${busy ? "조회 중…" : "REFRESH PERFORMANCE"}</button>`;
+  const at = obs ? paKst(obs.meta?.collectedAt) || "-" : null;
+  const status = busy ? paNotice("muted", "현재 성과를 조회하는 중입니다.", ["Cafe24 원장을 읽고 있습니다. 최대 2분 정도 걸릴 수 있습니다."])
+    : ctx.obsError ? paNotice("bad", "현재 성과 조회에 실패했습니다.", [paErrorText(ctx.obsError.error) + (obs ? ` 아래 값은 ${at}에 조회한 과거 값입니다.` : "")])
+    : !obs ? paNotice("muted", "아직 조회하지 않았습니다.", ["REFRESH PERFORMANCE를 누를 때만 Cafe24에서 현재 성과를 읽습니다. 조회 결과는 저장되지 않습니다."])
+    : "";
+  const coupons = obs?.data?.coupons || [];
+  const pctx = { campaign: ctx.campaign, detail: ctx.detail, obs };
+  return `<div class="section-block ci-live">${ciSection("Live · Cafe24 현재 값", "실시간 조회 (저장되지 않음)", button)}`
+    + `<p class="pa-note">이 영역의 값은 조회한 순간의 현재 값이며 저장되지 않습니다. 위 저장 스냅샷과 기준 시각이 달라 서로 비교하거나 더하지 않습니다.${obs ? ` 조회 시각 ${esc(at)}.` : ""}</p>`
+    + status
+    + (obs ? paLimitsHtml(pctx) + ciCampaignKpis(obs.data?.crm?.performance || null, coupons.length === 1 ? coupons[0].performance : null, coupons.length > 1 ? "쿠폰별 확인" : null)
+      + (coupons.length > 1 ? `<p class="pa-note">쿠폰이 여러 개라 쿠폰 사용률은 쿠폰별 성과에서 확인합니다.</p>` : "") : "")
+    + paCouponHtml(pctx) + paCrmHtml(pctx) + `</div>`;
+}
+
+// The only live read in this view: an explicit REFRESH click, one at a time, never for WELCOME. The result is kept
+// under the campaign it was asked for, so a late answer never shows under another campaign; a failure keeps the
+// earlier result, shown as a past value.
+async function ciRefreshObservation() {
+  const id = ciState.selectedId;
+  if (!id || ciIsWelcome(id) || ciState.observing || !ciState.detail.has(id)) return;
+  ciState.observing = id;
+  ciState.observationErrors.delete(id);
+  ciRender();
+  const result = await paRequest(`${PA_API}/${encodeURIComponent(id)}/observation`, PA_OBSERVATION_TIMEOUT_MS);
+  ciState.observing = null;
+  if (result.ok && result.data?.campaignId === id) ciState.observations.set(id, { data: result.data, meta: result.meta });
+  else ciState.observationErrors.set(id, { error: result.ok ? "BAD_RESPONSE" : result.error, at: Date.now() });
+  ciRender();
 }
 
 function ciBannerHtml(ctx) {
@@ -1837,6 +1663,7 @@ function ciBind() {
   $("#ciCampaignSelect")?.addEventListener("change", (event) => { ciSelectCampaign(event.target.value); });
   $("#ciDaySelect")?.addEventListener("change", (event) => { if (ciState.selectedId) ciSelectCampaign(ciState.selectedId, event.target.value); });
   $("#ciBody")?.addEventListener("click", (event) => {
+    if (event.target?.closest?.("[data-ci-refresh]")) { ciRefreshObservation(); return; }
     if (!event.target?.closest?.("[data-ci-history-toggle]")) return;
     ciState.historyAll = !ciState.historyAll;
     ciRender();
@@ -1860,10 +1687,13 @@ async function renderCrmIntelligenceView() {
 // 진열돼 있음까지 재확인했다(work/reports/STEP65-4.md 2번 항목). Category API가 아직
 // 배포되지 않아 서버가 이름을 못 줄 뿐, 이 두 값 자체는 실측된 사실이다. 새 카테고리를
 // 추가하려면(가상 프로모션 금지) 반드시 동일한 방식으로 실측 확인해야 한다.
+// STEP 03-B: 437 ended (its store page redirects to the home page since 2026-12). It is kept here, so an old
+// ?promotion=irun-ssb link still opens its figures, but it is no longer offered in the selector.
 const PROMOTION_CATALOG = [
   { id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425" },
-  { id: "irun-ssb", name: "이런 ㅅㅂ", categoryNo: "437" }
+  { id: "irun-ssb", name: "이런 ㅅㅂ", categoryNo: "437", ended: true }
 ];
+const PROMOTION_SELECTABLE = PROMOTION_CATALOG.filter((entry) => !entry.ended);
 
 let promotionSummaryRenderSeq = 0;
 let promotionSelectorOpen = false;
@@ -1897,7 +1727,7 @@ function renderPromotionSelectorList() {
   const list = $("#promotionSelectorList");
   if (!list) return;
   const activeId = promotionIdentifierFromQuery();
-  list.innerHTML = PROMOTION_CATALOG.map((entry) => (
+  list.innerHTML = PROMOTION_SELECTABLE.map((entry) => (
     `<li class="${entry.id === activeId ? "active" : ""}" data-promotion-id="${esc(entry.id)}" tabindex="0">${esc(entry.name)}</li>`
   )).join("");
 }
@@ -2202,8 +2032,8 @@ async function renderPromotionSummaryView() {
   // ?promotion=이 없는 정상 진입 경로에서 "프로모션을 선택하세요" 빈 상태를 보여주지
   // 않고, PROMOTION_CATALOG의 첫 항목(ONLINE GARAGE)을 바로 보여준다. 사람이 URL을
   // 직접 편집할 필요가 없어야 한다는 지시 그대로.
-  if (!entry && PROMOTION_CATALOG.length) {
-    entry = PROMOTION_CATALOG[0];
+  if (!entry && PROMOTION_SELECTABLE.length) {
+    entry = PROMOTION_SELECTABLE[0];
     updatePromotionQuery(entry.id, { replace: true });
   }
   renderPromotionSelectorList();
@@ -2229,7 +2059,7 @@ async function renderPromotionSummaryView() {
     hideDetailBlocks();
     bannerTarget.removeAttribute("hidden");
     bannerTarget.className = "ad-status-banner error";
-    bannerTarget.innerHTML = `<span class="status-dot"></span><strong>프로모션을 선택해주세요.</strong><span class="note">상단 Promotion Selector에서 ONLINE GARAGE 또는 이런 ㅅㅂ를 선택하세요.</span>`;
+    bannerTarget.innerHTML = `<span class="status-dot"></span><strong>프로모션을 선택해주세요.</strong><span class="note">상단 선택 메뉴에서 기획전을 선택하세요.</span>`;
     return;
   }
 
@@ -2269,10 +2099,14 @@ async function renderPromotionSummaryView() {
   // SECTION 2: Primary KPI(매출/주문 수) -> ad-core-kpi-card. 전부 API 값 그대로,
   // 새 계산 없음.
   tierOneBlock?.removeAttribute("hidden");
+  // STEP 03-B: data.revenue is the whole paid amount of the orders that contain a promotion product (other products
+  // in the same order included), so it is labelled as such. The promotion-product-only amount needs the STEP 03-C
+  // aggregation and is shown as 미집계 until then (never as 0 or as this total).
   tierOneTarget.innerHTML = [
-    ["매출", won(data.revenue)],
-    ["주문 수", apiNum(data.orderCount)]
-  ].map(([label, value]) => `<article class="action-item ad-summary-card ad-core-kpi-card"><span>${esc(label)}</span><strong>${value}</strong></article>`).join("");
+    ["기획전 포함 주문 총결제액", won(data.revenue), "기획전 상품이 1개 이상 포함된 주문의 전체 결제액(같은 주문의 다른 상품 포함)"],
+    ["기획전 상품 판매액", `<span class="promotion-unaggregated">미집계</span>`, "기획전 상품만의 판매액은 집계 보정(STEP 03-C) 후 표시합니다"],
+    ["포함 주문 수", apiNum(data.orderCount), "기획전 상품이 포함된 주문 수"]
+  ].map(([label, value, note]) => `<article class="action-item ad-summary-card ad-core-kpi-card"><span>${esc(label)}</span><strong>${value}</strong><small class="hint-text">${esc(note)}</small></article>`).join("");
 
   // SECTION 3: Secondary KPI(판매수량/객단가/브랜드 수/상품 수) -> kpi. 브랜드/상품
   // 수는 이전에는 헤더 아래 텍스트 한 줄이었으나, 이번 STEP에서 정식 KPI 카드로
@@ -2281,7 +2115,7 @@ async function renderPromotionSummaryView() {
   tierTwoBlock?.removeAttribute("hidden");
   tierTwoTarget.innerHTML = [
     ["판매 수량", apiNum(data.quantity)],
-    ["객단가", won(data.averageOrderValue)],
+    ["포함 주문 객단가", won(data.averageOrderValue)],
     ["브랜드 수", apiNum(data.brandCount)],
     ["상품 수", apiNum(data.productCount)]
   ].map(([label, value]) => `<article class="kpi"><span>${esc(label)}</span><strong>${value}</strong></article>`).join("");
@@ -2300,7 +2134,7 @@ async function renderPromotionSummaryView() {
       const topProduct = topProducts[0];
       const topBrandShare = topBrand && revenue > 0 ? `${(Number(topBrand.salesAmount || 0) / revenue * 100).toFixed(1)}%` : null;
       const parts = [];
-      if (topBrand) parts.push(`매출 1위 브랜드는 ${brandCanonicalDisplayName(topBrand)}${topBrandShare ? `(기여도 ${topBrandShare})` : ""}`);
+      if (topBrand) parts.push(`기획전 상품 판매액 1위 브랜드는 ${brandCanonicalDisplayName(topBrand)}${topBrandShare ? `(포함 주문 총결제액 대비 ${topBrandShare})` : ""}`);
       if (topProduct) parts.push(`1위 상품은 "${topProduct.productName || "상품명 없음"}"`);
       parts.push(`총 ${apiNum(data.productCount)}개 상품, ${apiNum(data.brandCount)}개 브랜드가 참여 중`);
       insightBlock.removeAttribute("hidden");
@@ -2321,7 +2155,7 @@ async function renderPromotionSummaryView() {
       sublabel: brand.brand_code || "",
       headline: `${won(brand.salesAmount)} (${shareLabel})`,
       share,
-      desc: `판매수량 ${apiNum(brand.quantitySold)} · 주문수 ${apiNum(brand.orderCount)}`
+      desc: `판매수량 ${apiNum(brand.quantitySold)} · 주문수 ${apiNum(brand.orderCount)} · 비율은 포함 주문 총결제액 대비`
     });
   }).join("") : `<p class="hint-text">데이터 없음</p>`;
 

@@ -2198,13 +2198,16 @@
            (.action-item/.brand-hero-status-badge/.clients-tooltip-badge/
            .brand-hero-kpi-grid)만 재사용한다. API/Selector 로직/Category Mapping은
            이 STEP에서 손대지 않았다(JS 렌더 함수 내부 구조만 변경). -->
-      <section id="PromotionSummary" class="view">
+      <!-- PROMOTION ANALYTICS (STEP 03-B): promotion (category) sales analysis, merged from Promotion Intelligence.
+           #promotion-summary opens this view too. CRM campaigns moved to CRM Intelligence.
+           Rendered by renderPromotionSummaryView(). -->
+      <section id="PromotionAnalytics" class="view promotion-analytics">
         <div class="section-title home-hero">
           <div>
-            <p class="eyebrow">PROMOTION INTELLIGENCE</p>
+            <p class="eyebrow">PROMOTION ANALYTICS · 기획전</p>
             <div class="brand-selector promotion-selector">
               <button type="button" id="promotionSelectorTrigger" class="brand-selector-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="promotionSelectorDropdown">
-                <span id="promotionSelectorTriggerLabel">프로모션 선택</span>
+                <span id="promotionSelectorTriggerLabel">기획전 선택</span>
                 <i class="brand-selector-trigger-chevron" aria-hidden="true"></i>
               </button>
               <div id="promotionSelectorDropdown" class="brand-selector-dropdown" hidden>
@@ -2231,7 +2234,7 @@
           </div>
         </article>
 
-        <!-- SECTION 2: Primary KPI(매출/주문) -->
+        <!-- SECTION 2: Primary KPI(기획전 포함 주문 총결제액 / 기획전 상품 판매액 미집계 / 포함 주문 수) -->
         <div class="section-block" id="promotionSummaryTierOneBlock" hidden>
           <div class="section-title compact"><div><p class="eyebrow">핵심 지표</p></div></div>
           <div id="promotionSummaryTierOne" class="cards brand-hero-kpi-grid"></div>
@@ -2265,41 +2268,22 @@
           </div>
           <div id="promotionSummaryTopProductsList" class="inventory-intel-coverage-bars"></div>
         </div>
-      </section>
 
-      <!-- PROMOTION ANALYTICS STEP 5-C: read-only dashboard over GET /api/promotion-analytics/*.
-           Campaigns are loaded from the API (nothing hard-coded). Live performance is read only when
-           REFRESH PERFORMANCE is pressed and kept in memory only. Rendered by renderPromotionAnalyticsView(). -->
-      <section id="PromotionAnalytics" class="view promotion-analytics">
-        <div class="section-title home-hero">
-          <div>
-            <p class="eyebrow">PROMOTION ANALYTICS</p>
-            <h3 id="paCampaignName">캠페인을 불러오는 중입니다</h3>
+        <!-- STEP 03-B: GA4 banner and inflow metrics. Not connected yet (no GA4 Data API in Marketing OS): shown as
+             미연결, never as 0. -->
+        <div class="section-block" id="promotionGa4Block">
+          <div class="section-title compact">
+            <div><p class="eyebrow">GA4 · Banner &amp; Inflow</p><h3>배너·유입 지표</h3></div>
           </div>
-          <div class="pa-header-actions">
-            <label class="pa-field">
-              <span>Campaign</span>
-              <select id="paCampaignSelect" aria-label="캠페인 선택" disabled></select>
-            </label>
-            <button id="paRefreshButton" class="today-jump-button" type="button" disabled>REFRESH PERFORMANCE</button>
+          <div class="kpi-grid">
+            <article class="kpi"><span>배너 노출</span><strong class="promotion-unaggregated">미연결</strong></article>
+            <article class="kpi"><span>배너 클릭</span><strong class="promotion-unaggregated">미연결</strong></article>
+            <article class="kpi"><span>배너 CTR</span><strong class="promotion-unaggregated">미연결</strong></article>
+            <article class="kpi"><span>기획전 유입 세션</span><strong class="promotion-unaggregated">미연결</strong></article>
           </div>
+          <p class="hint-text">GA4 배너 이벤트(banner_impression, banner_click)는 홈페이지에서 수집 중이지만 Marketing OS에는 아직 GA4 조회 연결이 없습니다. 연결 후 표시합니다. 기획전 유입 귀속 매출도 연결 후 별도 지표로 표시합니다.</p>
         </div>
-
-        <div id="paHeaderMeta" class="pa-header-meta" aria-live="polite"></div>
-        <div id="paStatusBanner" class="ad-status-banner loading" hidden></div>
-        <p class="pa-note">CRM 캠페인(WELCOME, GARAGE RECEIPT)의 저장된 성과는 <a href="#crm-intelligence">CRM Intelligence</a>에서 확인합니다. 이 화면의 기능은 그대로 유지됩니다.</p>
-
-        <div class="segmented pa-tabs" role="tablist" aria-label="Promotion Analytics 보기">
-          <button class="segment active" data-pa-tab="Overview" type="button" role="tab">Overview</button>
-          <button class="segment" data-pa-tab="Coupon" type="button" role="tab">Coupon</button>
-          <button class="segment" data-pa-tab="CRM" type="button" role="tab">CRM</button>
-          <button class="segment" data-pa-tab="History" type="button" role="tab">History</button>
-        </div>
-
-        <div class="pa-panel" data-pa-panel="Overview" id="paOverviewPanel"></div>
-        <div class="pa-panel" data-pa-panel="Coupon" id="paCouponPanel" hidden></div>
-        <div class="pa-panel" data-pa-panel="CRM" id="paCrmPanel" hidden></div>
-        <div class="pa-panel" data-pa-panel="History" id="paHistoryPanel" hidden></div>
+        <p class="hint-text">CRM 캠페인(WELCOME, GARAGE RECEIPT)의 성과와 실시간 조회는 <a href="#crm-intelligence">CRM Intelligence</a>에서 확인합니다.</p>
       </section>
 
       <!-- CRM INTELLIGENCE STEP 02-A: stored CRM campaign results over the existing GET /api/promotion-analytics/*
