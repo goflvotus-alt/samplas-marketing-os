@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -31,11 +31,32 @@ export async function readServiceMemory(fsRoot = "/") {
   throw new Error("Service memory limit is unavailable");
 }
 
+// Diagnostic only (never a stop condition): resident memory of the web server and of each role in the run's process group,
+// from /proc. Roles are fixed by script name; anything else in the group is "other".
+export async function readProcessMemory(groupPid, { fsRoot = "/", serverPid = process.pid } = {}) {
+  const proc = join(fsRoot, "proc");
+  const totals = {};
+  for (const name of await readdir(proc)) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const [stat, status, cmdline] = await Promise.all(["stat", "status", "cmdline"].map(file => readFile(join(proc, name, file), "utf8").catch(() => null)));
+    if (stat === null || status === null) continue;
+    const pgrp = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]);
+    if (pid !== serverPid && pgrp !== groupPid) continue;
+    const rss = Number(status.match(/^VmRSS:\s+(\d+) kB/m)?.[1] ?? 0) * 1024;
+    const args = String(cmdline ?? "");
+    const role = pid === serverPid ? "server" : args.includes("run-new-collection-sync.mjs") ? "sync"
+      : args.includes("--collect-worker") ? "collector" : args.includes("run-new-collection-daily.mjs") ? "runner" : "other";
+    totals[role] = (totals[role] ?? 0) + rss;
+  }
+  return totals;
+}
+
 export function admitsRun(memory) {
   return memory && memory.used <= memory.limit * 0.5 && memory.limit - memory.used >= 256 * 1024 * 1024;
 }
 
-export async function superviseRun(args, { env, sampleMemory, timeoutMs = runTimeoutMs, pollMs = memoryPollMs,
+export async function superviseRun(args, { env, sampleMemory, sampleProcesses, phase, timeoutMs = runTimeoutMs, pollMs = memoryPollMs,
   graceMs = shutdownGraceMs } = {}) {
   const child = spawn(process.execPath, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stopCode, outputBytes = 0, stopping, finished = false;
@@ -62,12 +83,23 @@ export async function superviseRun(args, { env, sampleMemory, timeoutMs = runTim
   child.stderr.resume();
   const timer = setTimeout(() => stop("TIMEOUT"), timeoutMs);
   let polling = false;
+  // Peak cgroup use per phase, with per-role RSS at that peak and per-role RSS peaks. Diagnostic failures are ignored.
+  const memory = { limit: null, phases: {} };
+  const record = async used => {
+    const name = phase ? await phase().catch(() => "unknown") : "run";
+    const current = memory.phases[name] ??= { peakUsed: 0, rssAtPeak: {}, peakRss: {} };
+    const rss = sampleProcesses && child.pid ? await sampleProcesses(child.pid).catch(() => ({})) : {};
+    for (const [role, bytes] of Object.entries(rss)) current.peakRss[role] = Math.max(current.peakRss[role] ?? 0, bytes);
+    if (used >= current.peakUsed) Object.assign(current, { peakUsed: used, rssAtPeak: rss });
+  };
   const watch = sampleMemory && setInterval(async () => {
     if (polling || stopping) return;
     polling = true;
     try {
       const { used, limit } = await sampleMemory();
       if (used >= limit * 0.88) stop("MEMORY_LIMIT");
+      memory.limit = limit;
+      await record(used).catch(() => {});
     } catch { stop("MEMORY_UNAVAILABLE"); }
     finally { polling = false; }
   }, pollMs);
@@ -87,7 +119,7 @@ export async function superviseRun(args, { env, sampleMemory, timeoutMs = runTim
     if (!stopping && groupSignal(0)) stop("DESCENDANT_REMAINED");
     finished = true;
     if (stopping) await stopping;
-    return { ...exit, stdout, stopCode, groupUnresolved: groupSignal(0) };
+    return { ...exit, stdout, stopCode, groupUnresolved: groupSignal(0), memory: memory.limit ? memory : null };
   } finally {
     clearTimeout(timer);
     if (watch) clearInterval(watch);

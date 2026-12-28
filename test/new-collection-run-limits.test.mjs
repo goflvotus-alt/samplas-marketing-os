@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { admitsRun, readServiceMemory, superviseRun } from "../scripts/new-collection-run-limits.mjs";
+import { admitsRun, readProcessMemory, readServiceMemory, superviseRun } from "../scripts/new-collection-run-limits.mjs";
 
 const MiB = 1024 * 1024;
 async function fakeCgroup(t, { cgroup = "0::/\n", dir = "sys/fs/cgroup", files }) {
@@ -102,4 +102,40 @@ test("the supervised child and its own children inherit the pinned target unchan
     { env: { ...process.env, NEW_COLLECTION_TARGET_SHA256: pin }, timeoutMs: 10_000, graceMs: 80 });
   assert.equal(run.code, 0);
   assert.equal(JSON.parse(run.stdout), pin);
+});
+
+test("memory diagnostics: peak per phase with per-role RSS; the 88% stop is unchanged and diagnostics never stop a run", async () => {
+  let used = 40, phase = "prepare";
+  const run = await superviseRun(["--input-type=module", "-e", "setTimeout(() => {}, 400)"], {
+    sampleMemory: async () => ({ used: used += 5, limit: 100 }), pollMs: 30, graceMs: 80, timeoutMs: 3000,
+    phase: async () => { const value = phase; if (used > 60) phase = "write"; return value; },
+    sampleProcesses: async () => { if (used % 2) throw new Error("proc unreadable"); return { server: used * 10, sync: 7 }; }
+  });
+  assert.equal(run.stopCode, "MEMORY_LIMIT", "reached 88 with diagnostics running");
+  assert.equal(run.memory.limit, 100);
+  assert.ok(run.memory.phases.prepare.peakUsed > 40 && run.memory.phases.prepare.peakUsed <= 65);
+  assert.ok(run.memory.phases.write.peakUsed >= 88);
+  assert.equal(run.memory.phases.write.peakRss.sync, 7);
+  const quiet = await superviseRun(["--input-type=module", "-e", ""], { pollMs: 30, graceMs: 80 });
+  assert.equal(quiet.memory, null, "no cgroup sample, no record");
+});
+
+test("readProcessMemory sums RSS by fixed role for the server and the run's process group only", async t => {
+  const root = await mkdtemp(join(tmpdir(), "nc-proc-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const proc = async (pid, pgrp, kb, args) => {
+    await mkdir(join(root, "proc", String(pid)), { recursive: true });
+    await writeFile(join(root, "proc", String(pid), "stat"), `${pid} (node a) b) S 1 ${pgrp} ${pgrp} 0\n`);
+    await writeFile(join(root, "proc", String(pid), "status"), `Name:\tnode\nVmRSS:\t ${kb} kB\n`);
+    await writeFile(join(root, "proc", String(pid), "cmdline"), ["node", ...args].join("\0"));
+  };
+  await proc(31, 30, 1000, ["server.mjs"]);
+  await proc(50, 50, 200, ["scripts/run-new-collection-daily.mjs", "c.json", "--apply", "--server"]);
+  await proc(51, 50, 300, ["scripts/run-new-collection-daily.mjs", "c.json", "--collect-worker"]);
+  await proc(52, 50, 400, ["scripts/run-new-collection-sync.mjs", "daily"]);
+  await proc(53, 50, 5, ["sh"]);
+  await proc(60, 60, 9999, ["unrelated"]);
+  await mkdir(join(root, "proc", "self"), { recursive: true });
+  assert.deepEqual(await readProcessMemory(50, { fsRoot: root, serverPid: 31 }),
+    { server: 1024000, runner: 204800, collector: 307200, sync: 409600, other: 5120 });
 });

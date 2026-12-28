@@ -28,7 +28,7 @@ function validate(body) {
 }
 
 // meta.readSet() → { filter, ids: Set }, meta.postFilter(filter) → Graph body; productMaster() → Render's ECOUNT product master.
-export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, findBackup, verifyEcountSource, targetPin, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
+export async function applyNewCollectionFilter(body, { meta, productMaster, saveBackup, saveResult, findBackup, verifyEcountSource, targetPin, now = () => new Date(), wait = ms => new Promise(r => setTimeout(r, ms)), verifyAttempts = 6, verifyDelayMs = 10000 }) {
   const invalid = validate(body);
   if (invalid) return refuse(400, "INVALID_REQUEST", invalid);
   if (busy) return refuse(409, "BUSY");
@@ -106,6 +106,18 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
     const record = { at: now().toISOString(), productSetId, mode: body.mode, approval, filter: live.filter, sha256: sha256(live.filter),
       members: [...live.ids].sort(), excludedProducts, excludedOptions, proposedSha256: body.filterSha256 };
     const backup = await saveBackup(record);
+    // The outcome is kept next to the backup by this server process, so it survives the runner being stopped mid-request
+    // (MEMORY_LIMIT, TIMEOUT). Members are never stored here; the backup already has them. A failed save leaves no
+    // result and the scheduler keeps WRITE_UNKNOWN.
+    let posted = false;
+    const finish = async result => {
+      await saveResult?.(backup, { at: now().toISOString(), productSetId, mode: body.mode, runDate: body.runDate, approval,
+        sha256: record.sha256, proposedSha256: body.filterSha256, posted, status: result.status,
+        members: result.members ?? null, removed: result.removed ?? result.detail?.comparison?.removed ?? null,
+        missing: result.missing ?? result.detail?.comparison?.missing ?? null, unexpected: result.unexpected ?? result.detail?.comparison?.unexpected ?? null
+      }).catch(() => {});
+      return result;
+    };
 
     const settle = async () => {
       let last;
@@ -122,11 +134,12 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
     if (!rollback && (verifyEcountSource || body.ecountSourceHashes !== undefined)) {
       if (body.runDate !== kstDate(now()) || !verifyEcountSource ||
           !await verifyEcountSource(body.ecountSourceHashes, body.brandSourceHashes).then(() => true, () => false)) {
-        return refuse(409, "ECOUNT_STALE");
+        return finish(refuse(409, "ECOUNT_STALE"));
       }
     }
     let writeError = null, verified = null;
     try {
+      posted = true;
       const reply = await meta.postFilter(body.filter);
       if (reply?.success !== true && reply?.id !== productSetId) throw new Error("Meta did not acknowledge the filter update");
     } catch (error) { writeError = error.message; }
@@ -135,13 +148,13 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
     }
     if (verified?.ok) {
       const { removed, missing, unexpected } = verified.comparison;
-      return { ok: true, httpStatus: 200, status: "VERIFIED", backup, record, members: verified.last.ids.size, approvedRemoved: excludedOptions.length, removed: removed.length, missing: missing.length, unexpected: unexpected.length };
+      return finish({ ok: true, httpStatus: 200, status: "VERIFIED", backup, record, members: verified.last.ids.size, approvedRemoved: excludedOptions.length, removed: removed.length, missing: missing.length, unexpected: unexpected.length });
     }
     // Failure: put the backed-up filter back when Meta's filter is no longer the original, and prove the members returned.
     const current = await meta.readSet().catch(() => null);
     const comparison = verified?.last?.comparison ? { removed: verified.last.comparison.removed.length, missing: verified.last.comparison.missing.length, unexpected: verified.last.comparison.unexpected.length } : null;
     if (current && sameFilter(current.filter, live.filter) && isDeepStrictEqual(current.ids, live.ids)) {
-      return refuse(502, writeError ? "WRITE_FAILED" : "VERIFY_FAILED", { writeError, comparison, backup, restored: "unchanged" });
+      return finish(refuse(502, writeError ? "WRITE_FAILED" : "VERIFY_FAILED", { writeError, comparison, backup, restored: "unchanged" }));
     }
     let restoreError = null;
     try { await meta.postFilter(live.filter); } catch (error) { restoreError = error.message; }
@@ -150,10 +163,10 @@ export async function applyNewCollectionFilter(body, { meta, productMaster, save
       if (i) await wait(verifyDelayMs);
       restored = await meta.readSet().catch(() => null);
       if (restored && sameFilter(restored.filter, live.filter) && isDeepStrictEqual(restored.ids, live.ids)) {
-        return refuse(502, "ROLLED_BACK", { writeError, comparison, backup });
+        return finish(refuse(502, "ROLLED_BACK", { writeError, comparison, backup }));
       }
     }
-    return refuse(500, "ROLLBACK_FAILED", { writeError, restoreError, comparison, backup });
+    return finish(refuse(500, "ROLLBACK_FAILED", { writeError, restoreError, comparison, backup }));
   } finally {
     busy = false;
   }

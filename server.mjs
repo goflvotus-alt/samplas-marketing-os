@@ -139,7 +139,7 @@ import { claimDispatch, openStore as openCouponWriteStore, parseTestReleaseMembe
 import { COUPON_APPROVAL_PREFIX, handleCouponApprovalRequest } from "./scripts/coupon-approval-page.mjs";
 import { passkeySiteFromEnv } from "./scripts/coupon-passkey.mjs";
 import { assertNewCollectionSourcesUnchanged, bindEcountInventoryUpload, readNewCollectionBrands, readNewCollectionEcountSource } from "./scripts/new-collection-ecount-source.mjs";
-import { createNewCollectionServerScheduler, newCollectionServerMode } from "./scripts/new-collection-server-scheduler.mjs";
+import { createNewCollectionServerScheduler, newCollectionResultName, newCollectionServerMode } from "./scripts/new-collection-server-scheduler.mjs";
 import { createTrackingTestScheduler } from "./scripts/tracking-test-run.mjs";
 import { createWeeklyWorkReportScheduler } from "./scripts/weekly-work-scheduler.mjs";
 import { createWeeklyPerformanceScheduler } from "./scripts/weekly-performance-scheduler.mjs";
@@ -172,7 +172,8 @@ let metaStoredAccessTokenCache = "";
 await readMetaTokenRecord().catch(() => {});
 const port = Number(env.PORT || 8787);
 const newCollectionServerModeValue = newCollectionServerMode(env, workDir);
-const newCollectionServer = createNewCollectionServerScheduler({ workDir, mode: newCollectionServerModeValue, port });
+const newCollectionServer = createNewCollectionServerScheduler({ workDir, mode: newCollectionServerModeValue, port,
+  readLiveFilter: async () => (await graphGet("648461198260362", { fields: "filter" })).filter });
 const host = env.HOST || "127.0.0.1";
 const graphVersion = env.GRAPH_VERSION || "v25.0";
 const isMainModule = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -10001,6 +10002,11 @@ function newCollectionWriteDeps() {
       const name = `${Date.now()}-${record.sha256.slice(0, 16)}.json`;
       await writeFile(join(dir, name), JSON.stringify(record), { mode: 0o600, flag: "wx" });
       return name;
+    },
+    // One result per backup, never overwritten: "<backup>.result.json" (findBackup only matches "-<sha16>.json").
+    async saveResult(backup, result) {
+      const dir = join(workDir, "new-collection-backups");
+      await writeFile(join(dir, newCollectionResultName(backup)), JSON.stringify(result), { mode: 0o600, flag: "wx", flush: true });
     }
   };
 }
