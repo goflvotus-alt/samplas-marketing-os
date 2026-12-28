@@ -2043,6 +2043,12 @@ const server = isMainModule ? createServer(async (req, res) => {
   setTimeout(() => setInterval(() => (welcomeDailyTick ||= import("./scripts/welcome-daily-scheduler.mjs").then((m) => m.createWelcomeDailyScheduler({ workDir, env,
     load: () => import("./scripts/promotion-dashboard-api.mjs").then((d) => ({ gate: promotionGateOf(d) })) })))
     .then((tick) => tick()).catch(() => { welcomeDailyTick = null; console.error("[WELCOME_DAILY_SCHEDULER] check failed"); }), 60000), 30000);
+  // STEP 03-D-D promotion registry collection: off unless WORK_DIR/promotion-registry/scheduler/config.json is {"enabled": true};
+  // never creates the registry store. 45 s offset from the snapshot (0 s) and WELCOME (30 s) ticks.
+  let promotionRegistryTick = null;
+  setTimeout(() => setInterval(() => (promotionRegistryTick ||= import("./scripts/promotion-registry-scheduler.mjs").then((m) => m.createPromotionRegistryScheduler({ workDir,
+    fetchMembership: fetchCafe24PromotionMembership })))
+    .then((tick) => tick()).catch(() => { promotionRegistryTick = null; console.error("[PROMOTION_REGISTRY_SCHEDULER] check failed"); }), 60000), 45000);
   // CRM acquisition: Cafe24 Analytics daily 04:00 KST (last 7 days) + monthly on the 3rd 04:30 KST. Off unless CRM_ANALYTICS_COLLECT=on.
   if (env.CRM_ANALYTICS_COLLECT === "on") {
     const crmAnalyticsTick = createCrmAnalyticsCollector({
@@ -5495,14 +5501,18 @@ export async function fetchCafe24PromotionMembership(categoryNo, { fetchJson = c
   const tree = promotionCategoryTree(categoryList.rows, categoryNo);
   if (!tree) throw Object.assign(new Error(`Category ${categoryNo} not found.`), { code: "CATEGORY_NOT_FOUND" });
   const productNos = new Set();
+  const productCategory = new Map(); // STEP 03-D-D: first tree category each product was read under (registry history)
   let calls = categoryList.calls;
   for (const category of tree) {
     const products = await readCafe24CountedList(fetchJson, "/products", "products", { category: category.categoryNo }, { fields: "product_no" });
     calls += products.calls;
-    for (const product of products.rows) if (product.product_no !== undefined) productNos.add(String(product.product_no));
+    for (const product of products.rows) if (product.product_no !== undefined) {
+      productNos.add(String(product.product_no));
+      if (!productCategory.has(String(product.product_no))) productCategory.set(String(product.product_no), category.categoryNo);
+    }
     category.productCount = products.rows.length;
   }
-  const value = { categories: tree, productNos, cafe24Calls: calls, fetchedAt: new Date(now()).toISOString() };
+  const value = { categories: tree, productNos, productCategory, cafe24Calls: calls, fetchedAt: new Date(now()).toISOString() };
   promotionMembershipCache.set(categoryNo, { at: now(), value });
   return { ...value, cached: false };
 }

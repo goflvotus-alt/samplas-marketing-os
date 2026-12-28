@@ -317,3 +317,17 @@ export function promotionList(db, nowMs) {
       status: d.promotion.status, endOpen: d.promotion.endOpen, defaultPeriod: d.defaultPeriod, states: d.states };
   }).sort((a, b) => order[a.status] - order[b.status] || String(b.startDate ?? "").localeCompare(String(a.startDate ?? "")));
 }
+
+// ---- collection runs (STEP 03-D-D) -----------------------------------------------------------------------------------
+
+// A run row is written RUNNING before any read and closed after it, so a run cut short by a restart stays visible
+// (finished_at null) and counts as a failed attempt instead of being forgotten.
+export function startCollectionRun(db, { kind, promotionId = null, startedAt }) {
+  return Number(db.prepare("INSERT INTO collection_runs (kind, promotion_id, started_at, status) VALUES (?, ?, ?, 'RUNNING')")
+    .run(kind, promotionId, startedAt).lastInsertRowid);
+}
+export function finishCollectionRun(db, runId, { finishedAt, status, cafe24Calls = null, errorCode = null }) {
+  db.prepare("UPDATE collection_runs SET finished_at = ?, status = ?, cafe24_calls = ?, error_code = ? WHERE rowid = ?").run(finishedAt, status, cafe24Calls, errorCode, runId);
+}
+export const recentCollectionRuns = (db, kind, promotionId = null, limit = 5) => db.prepare(
+  "SELECT rowid AS runId, * FROM collection_runs WHERE kind = ? AND promotion_id IS ? ORDER BY started_at DESC, rowid DESC LIMIT ?").all(kind, promotionId, limit);
