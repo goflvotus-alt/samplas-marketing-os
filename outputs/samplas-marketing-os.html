@@ -2287,6 +2287,7 @@
 
         <div id="paHeaderMeta" class="pa-header-meta" aria-live="polite"></div>
         <div id="paStatusBanner" class="ad-status-banner loading" hidden></div>
+        <p class="pa-note">CRM 캠페인(WELCOME, GARAGE RECEIPT)의 저장된 성과는 <a href="#crm-intelligence">CRM Intelligence</a>에서 확인합니다. 이 화면의 기능은 그대로 유지됩니다.</p>
 
         <div class="segmented pa-tabs" role="tablist" aria-label="Promotion Analytics 보기">
           <button class="segment active" data-pa-tab="Overview" type="button" role="tab">Overview</button>
@@ -2299,6 +2300,30 @@
         <div class="pa-panel" data-pa-panel="Coupon" id="paCouponPanel" hidden></div>
         <div class="pa-panel" data-pa-panel="CRM" id="paCrmPanel" hidden></div>
         <div class="pa-panel" data-pa-panel="History" id="paHistoryPanel" hidden></div>
+      </section>
+
+      <!-- CRM INTELLIGENCE STEP 02-A: stored CRM campaign results over the existing GET /api/promotion-analytics/*
+           routes (WELCOME daily, other CRM campaigns' stored D+n snapshots). No live Cafe24 read in this view.
+           Rendered by renderCrmIntelligenceView(). -->
+      <section id="CrmIntelligence" class="view crm-intelligence">
+        <div class="section-title home-hero">
+          <div>
+            <p class="eyebrow">CRM INTELLIGENCE</p>
+            <h3 id="ciCampaignName">캠페인을 불러오는 중입니다</h3>
+          </div>
+          <div class="pa-header-actions">
+            <label class="pa-field">
+              <span>Campaign</span>
+              <select id="ciCampaignSelect" aria-label="CRM 캠페인 선택" disabled></select>
+            </label>
+            <label class="pa-field" hidden>
+              <span>기준일</span>
+              <select id="ciDaySelect" aria-label="WELCOME 기준일 선택" disabled></select>
+            </label>
+          </div>
+        </div>
+        <div id="ciStatusBanner" class="ad-status-banner loading" hidden></div>
+        <div id="ciBody" aria-live="polite"></div>
       </section>
 
       <!-- STORE-INTEL-UI-A: UI Shell only — 실제 ECOUNT/Clients/Inventory 연결 없음.
