@@ -139,9 +139,13 @@ export async function watchFiles(workDir, extraDirs = []) {
   for (const d of [...WATCH_DIRS, ...extraDirs]) for (const n of await readdir(resolve(workDir, d), { recursive: true }).catch(() => [])) await add(join(d, n));
   return out;
 }
+// SQLite readers (this CLI's read-only WELCOME query and the server itself) rewrite read marks inside the WELCOME
+// store's WAL index (-shm): its content changing is not a write. Only that one file, and only a content change:
+// a created or removed -shm, the database and its -wal stay watched.
+const SHM_CONTENT_OK = new Set([join("promotion-analytics", "promotion-analytics.sqlite-shm")]);
 export function diffWatch(before, after) {
   const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-  return keys.filter((k) => before[k]?.sha256 !== after[k]?.sha256).map((k) => ({ file: k, change: !before[k] ? "created" : !after[k] ? "removed" : "modified" }));
+  return keys.filter((k) => before[k]?.sha256 !== after[k]?.sha256 && !(SHM_CONTENT_OK.has(k) && before[k] && after[k])).map((k) => ({ file: k, change: !before[k] ? "created" : !after[k] ? "removed" : "modified" }));
 }
 
 export async function runPackageCli(argv, { env = process.env, now = Date.now, fetchImpl = fetch, loadServer = () => import("../server.mjs"),

@@ -225,3 +225,36 @@ test("cli two-phase: --phase snapshot records without judgments (no report, no p
   await assert.rejects(build(s.dir), /already exists/);
   await assert.rejects(runPackageCli(["--phase", "build", "--snapshot", snap], deps), /required/);
 });
+
+test("production watch: a read-only SQLite read changes the WELCOME -shm content and passes; database, -wal, -shm create/remove and other files still fail", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { rm } = await import("node:fs/promises");
+  const work = await mkdtemp(join(tmpdir(), "pkg-shm-")), dir = join(work, "promotion-analytics"), db = join(dir, "promotion-analytics.sqlite");
+  await mkdir(dir);
+  const writer = new DatabaseSync(db); // like the server: one connection keeps the store open in WAL mode
+  writer.exec("pragma journal_mode=wal; create table t(a); insert into t values(1); pragma wal_checkpoint(TRUNCATE);");
+  const { execFileSync } = await import("node:child_process");
+  const read = () => execFileSync(process.execPath, ["--no-warnings", "-e", `const { DatabaseSync } = require("node:sqlite"); const r = new DatabaseSync(${JSON.stringify(db)}, { readOnly: true }); r.prepare("select count(*) c from t").get(); r.close();`]); // a separate reader process, like the CLI
+  let before = await watchFiles(work);
+  read();
+  let after = await watchFiles(work);
+  assert.notEqual(before[join("promotion-analytics", "promotion-analytics.sqlite-shm")].sha256, after[join("promotion-analytics", "promotion-analytics.sqlite-shm")].sha256); // the read really rewrote -shm
+  assert.deepEqual(diffWatch(before, after), []);
+  before = after; writer.exec("insert into t values(2)"); // a write lands in -wal (and -shm)
+  assert.deepEqual(diffWatch(before, await watchFiles(work)).map((w) => w.file), [join("promotion-analytics", "promotion-analytics.sqlite-wal")]);
+  before = await watchFiles(work); writer.exec("pragma wal_checkpoint(TRUNCATE)"); // database file changes
+  assert.ok(diffWatch(before, await watchFiles(work)).some((w) => w.file === join("promotion-analytics", "promotion-analytics.sqlite")));
+  // -shm removed or created: still a change (closing the last connection removes -wal and -shm)
+  const shm = join(dir, "promotion-analytics.sqlite-shm");
+  before = await watchFiles(work); writer.close(); await rm(shm, { force: true });
+  const removed = diffWatch(before, after = await watchFiles(work));
+  assert.ok(removed.some((w) => w.file.endsWith("-shm") && w.change === "removed"));
+  await writeFile(shm, "x");
+  assert.deepEqual(diffWatch(after, await watchFiles(work)), [{ file: join("promotion-analytics", "promotion-analytics.sqlite-shm"), change: "created" }]);
+  // another -shm (not the WELCOME store) and other production files are not excused
+  before = await watchFiles(work); await writeFile(join(dir, "other.sqlite-shm"), "a");
+  await writeFile(join(work, "meta-ads-campaign-2026-12-21_2026-12-27.json"), "{}");
+  assert.deepEqual(diffWatch(before, await watchFiles(work)).map((w) => w.file).sort(), ["meta-ads-campaign-2026-12-21_2026-12-27.json", join("promotion-analytics", "other.sqlite-shm")]);
+  before = await watchFiles(work); await writeFile(join(dir, "other.sqlite-shm"), "b");
+  assert.deepEqual(diffWatch(before, await watchFiles(work)).map((w) => w.file), [join("promotion-analytics", "other.sqlite-shm")]);
+});
