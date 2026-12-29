@@ -21,6 +21,9 @@ export const fmt = (v, unit = "") => {
 };
 const pct = (d) => (metricPresent(d) ? `${d > 0 ? "+" : d < 0 ? "−" : "±"}${Math.abs(d).toFixed(1)}%` : "—");
 export const wow = (cur, prev) => pct(change(cur, prev));
+// Meta's weekly model gives CTR as a fraction (0.0501 = 5.01%); NAVER's gives percent points (0.26 = 0.26%).
+// The PDF shows percent points, so only Meta CTR is scaled here. Week-over-week change is a ratio: unaffected.
+const metaCtr = (v) => (metricPresent(v) ? v * 100 : v);
 const STATUS = { OK: "정상", PARTIAL: "일부 누락", FAILED: "조회 실패" };
 
 function pen(doc) {
@@ -141,12 +144,12 @@ function metaPage(doc, t, d) {
     { label: "ROAS · Meta 귀속", value: fmt(s?.roas, "x"), sub: `전주 ${fmt(p?.roas, "x")}` }
   ], y);
   y = table(doc, t, "주요 지표 · 전주 대비", CMP, cmpRows([
-    ["노출", s?.impressions, p?.impressions, "회"], ["클릭", s?.clicks, p?.clicks, "건"], ["CTR", s?.ctr, p?.ctr, "%"], ["CPC", s?.cpc, p?.cpc, "원"], ["CPA · Meta 귀속", s?.cpa, p?.cpa, "원"],
+    ["노출", s?.impressions, p?.impressions, "회"], ["클릭", s?.clicks, p?.clicks, "건"], ["CTR", metaCtr(s?.ctr), metaCtr(p?.ctr), "%"], ["CPC", s?.cpc, p?.cpc, "원"], ["CPA · Meta 귀속", s?.cpa, p?.cpa, "원"],
     ["온라인 결제금액 · Cafe24", m?.revenueEvidence?.current?.onlineRevenue, m?.revenueEvidence?.previous?.onlineRevenue, "원", "결제일 기준 · Meta 귀속 매출과 별도"]]), y, { rowH: 16 });
   const camps = [...(m?.campaigns || [])].sort((a, b) => (b.spend || 0) - (a.spend || 0));
   table(doc, t, `주요 캠페인 · 광고비 순 (상위 ${Math.min(6, camps.length)} / ${camps.length})`,
     [{ h: "캠페인", w: 0.36 }, { h: "광고비", w: 0.13, align: "right" }, { h: "구매", w: 0.08, align: "right" }, { h: "귀속 매출", w: 0.14, align: "right" }, { h: "ROAS", w: 0.09, align: "right" }, { h: "CTR", w: 0.08, align: "right" }, { h: "광고비 증감", w: 0.12, align: "right" }],
-    camps.map(c => [c.campaignName || c.campaignId || "", fmt(c.spend, "원"), fmt(c.purchases, "건"), fmt(c.purchaseValue, "원"), fmt(c.roas, "x"), fmt(c.ctr, "%"), pct(c.wowSpend)]), y, { rowH: 16, max: 6 });
+    camps.map(c => [c.campaignName || c.campaignId || "", fmt(c.spend, "원"), fmt(c.purchases, "건"), fmt(c.purchaseValue, "원"), fmt(c.roas, "x"), fmt(metaCtr(c.ctr), "%"), pct(c.wowSpend)]), y, { rowH: 16, max: 6 });
   notes(doc, t, [COMMON_NOTE(d), "SOURCE: Meta Marketing API Insights (기존 주간 보고서와 같은 조회·계산). 구매·매출은 Meta 귀속값이며 클릭 후 7일간 추가 반영될 수 있습니다."]);
 }
 
@@ -177,7 +180,7 @@ function instagramPage(doc, t, d) {
     { label: "팔로워 순증", value: fmt(f?.delta, "명"), sub: f?.reason || `현재 ${fmt(f?.followers, "명")}` },
     { label: "계정 고유 도달", value: fmt(m?.weeklyUniqueReach, "명"), sub: `전주 대비 ${wow(m?.weeklyUniqueReach, pw?.reach)}` },
     { label: "계정 조회", value: fmt(aw?.views, "회"), sub: `전주 대비 ${wow(aw?.views, pw?.views)}` },
-    { label: "게시물 참여 합계", value: fmt(s?.engagement, "건"), sub: `전주 대비 ${wow(s?.engagement, p?.engagement)}` }
+    { label: "게시물 참여 합계 · Instagram 집계", value: fmt(s?.engagement, "건"), sub: `전주 대비 ${wow(s?.engagement, p?.engagement)}` }
   ], y);
   y = table(doc, t, "주요 지표 · 전주 대비 (게시물 지표는 이번 주 게시물 합계)", CMP, cmpRows([
     ["프로필 방문", aw?.profile_views, pw?.profile_views, "회"], ["게시물 수", s?.postCount, p?.postCount, "건"], ["좋아요", s?.likes, p?.likes, "건"], ["댓글", s?.comments, p?.comments, "건"], ["저장", s?.saves, p?.saves, "건"], ["공유", s?.shares, p?.shares, "건"]]), y, { rowH: 16 });
@@ -188,10 +191,10 @@ function instagramPage(doc, t, d) {
   notes(doc, t, [COMMON_NOTE(d), "SOURCE: Instagram Graph API (기존 주간 보고서와 같은 조회·계산). 게시물 도달 합계는 중복이 포함되므로 계정 고유 도달과 구분합니다."]);
 }
 
-export async function renderPerformancePdf(data) {
+export async function renderPerformancePdf(data, { compress = true } = {}) {
   const { default: PDFDocument } = await import("pdfkit");
   const [kr, krb] = await Promise.all([readFile(FONT_DIR + "NotoSansKR-Regular.otf"), readFile(FONT_DIR + "NotoSansKR-Bold.otf")]);
-  const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 0, autoFirstPage: false,
+  const doc = new PDFDocument({ size: "A4", layout: "landscape", margin: 0, autoFirstPage: false, compress,
     info: { Title: `SAMPLAS WEEKLY PERFORMANCE ${data.since} – ${data.until}`, Author: "SAMPLAS" } });
   doc.registerFont("kr", kr); doc.registerFont("krb", krb);
   const chunks = []; doc.on("data", c => chunks.push(c));

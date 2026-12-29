@@ -1,11 +1,11 @@
 // Synthetic preview data (fictional numbers, real model functions).
 const lvl = (rows, totals) => ({ ok: true, rows, totals });
-const camp = (id, name, spend, purchases, value, clicks) => ({ campaignId: id, campaignName: name, status: "ACTIVE", spend, impressions: spend * 40, reach: spend * 25, clicks, ctr: clicks / (spend * 40) * 100, cpc: spend / clicks, cpm: 25000, purchases, purchaseValue: value, cpa: purchases ? spend / purchases : null, roas: value / spend });
+const camp = (id, name, spend, purchases, value, clicks) => ({ campaignId: id, campaignName: name, status: "ACTIVE", spend, impressions: spend * 40, reach: spend * 25, clicks, ctr: clicks / (spend * 40), cpc: spend / clicks, cpm: 25000, purchases, purchaseValue: value, cpa: purchases ? spend / purchases : null, roas: value / spend });
 export function fetchers({ weekSince }) {
   const cur = (s) => s === weekSince;
   const metaRows = (c) => c ? [camp("c1", "26AW 신상품 카탈로그 · ADVANTAGE+ 쇼핑", 182000, 6, 1520000, 2100), camp("c2", "MEANTIME 데님 리타겟팅", 96000, 2, 410000, 1180), camp("c3", "GARAGE SALE 리마인드 · 컬렉션 광고 (아주 긴 캠페인 이름 테스트 잘림 확인용)", 54000, 0, 0, 640), camp("c4", "브랜드 인지도 릴스", 31000, 1, 89000, 900)]
     : [camp("c1", "26AW 신상품 카탈로그 · ADVANTAGE+ 쇼핑", 160000, 5, 1210000, 1900), camp("c2", "MEANTIME 데님 리타겟팅", 120000, 3, 520000, 1300), camp("c4", "브랜드 인지도 릴스", 40000, 0, 0, 1000)];
-  const totals = (rows) => { const t = { spend: 0, impressions: 0, reach: 0, clicks: 0, purchases: 0, purchaseValue: 0 }; for (const r of rows) for (const k in t) t[k] += r[k]; return { ...t, ctr: t.clicks / t.impressions * 100, cpc: t.spend / t.clicks, cpm: t.spend / t.impressions * 1000, cpa: t.spend / t.purchases, roas: t.purchaseValue / t.spend }; };
+  const totals = (rows) => { const t = { spend: 0, impressions: 0, reach: 0, clicks: 0, purchases: 0, purchaseValue: 0 }; for (const r of rows) for (const k in t) t[k] += r[k]; return { ...t, ctr: t.clicks / t.impressions, cpc: t.spend / t.clicks, cpm: t.spend / t.impressions * 1000, cpa: t.spend / t.purchases, roas: t.purchaseValue / t.spend }; };
   return {
     meta: {
       fetchByLevel: async (s, u, level) => { const r = metaRows(cur(s)); return { ...lvl(level === "campaign" ? r : [], totals(r)), since: s, until: u }; },
