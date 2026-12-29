@@ -43,6 +43,28 @@ const itemFields = ["order_item_code", "product_no", "variant_code", "quantity",
   "order_status", "claim_code", "claim_quantity", "ordered_date", "cancel_date", "refund_date", "return_confirmed_date"];
 const orderCouponFields = ["order_id", "order_item_code", "coupon_no", "coupon_code", "coupon_name",
   "coupon_percent", "coupon_value", "coupon_value_final"];
+// STEP 07-K-5: claim and refund money for the WELCOME financial check (docs 2026-12-01: GET /orders/{order_id} embed
+// cancellation, return, refunds; scope READ_ORDER). Money, state and item codes only: no bank, account, reason or e-mail.
+// The embedded key names are not live-verified (no claimed coupon order yet): a missing array is read as unread.
+export const CLAIM_EMBED = "items,cancellation,return,refunds";
+const shippingDetailFields = ["shipping_fee", "cancel_shipping_fee", "additional_shipping_fee", "refunded_shipping_fee", "return_shipping_fee"];
+const claimFields = ["claim_code", "status", "undone", "coupon_discount_amount", "refund_amounts", "point_used", "credit_used"];
+const claimItemFields = ["order_item_code", "order_status", "status_code", "claim_quantity"];
+const refundFields = ["refund_code", "order_item_code", "status", "refund_date", "refund_amount", "actual_refund_amount", "changed_refund_amount",
+  "refund_point", "refund_credit", "refund_shipping_fee", "return_shipping_fee", "additional_shipping_fee", "coupon_discount_amount"];
+const claimsOf = rows => pickAll(rows, claimFields)?.map((c, i) => ({ ...c,
+  ...(Array.isArray(rows[i].refund_amounts) ? { refund_amounts: pickAll(rows[i].refund_amounts, ["payment_method", "amount"]) } : {}),
+  ...(Array.isArray(rows[i].items) ? { items: pickAll(rows[i].items, claimItemFields) } : {}) })) ?? null;
+function projectOrder(order) {
+  if (!order || typeof order !== "object") return null;
+  const out = pick(order, orderFields);
+  if (Array.isArray(order.items)) out.items = pickAll(order.items, itemFields);
+  if (Array.isArray(order.shipping_fee_detail)) out.shipping_fee_detail = pickAll(order.shipping_fee_detail, shippingDetailFields);
+  if (Array.isArray(order.cancellation)) out.cancellation = claimsOf(order.cancellation);
+  if (Array.isArray(order.return)) out.return = claimsOf(order.return);
+  if (Array.isArray(order.refunds)) out.refunds = pickAll(order.refunds, refundFields);
+  return out;
+}
 
 export const pick = (row, fields) => Object.fromEntries(fields.filter(field => row && Object.hasOwn(row, field)).map(field => [field, row[field]]));
 export const pickAll = (rows, fields) => Array.isArray(rows) ? rows.map(row => pick(row, fields)) : null;
@@ -60,10 +82,8 @@ const routes = [
     path: ([couponNo]) => `/coupons/${couponNo}/issues`, key: "issues", project: body => pickAll(body.issues, issueFields) },
   { pattern: /^orders\/coupons$/, query: { ...paging, order_id: value => orderIdPattern.test(value) }, required: ["order_id"],
     path: () => "/orders/coupons", key: "coupons", project: body => pickAll(body.coupons, orderCouponFields) },
-  { pattern: /^orders\/(\d{8}-\d{7})$/, query: { shop_no: paging.shop_no, embed: value => value === "items" },
-    path: ([orderId]) => `/orders/${orderId}`, key: "order",
-    project: body => body.order && typeof body.order === "object" ?
-      { ...pick(body.order, orderFields), ...(Array.isArray(body.order.items) ? { items: pickAll(body.order.items, itemFields) } : {}) } : null }
+  { pattern: /^orders\/(\d{8}-\d{7})$/, query: { shop_no: paging.shop_no, embed: value => value === "items" || value === CLAIM_EMBED },
+    path: ([orderId]) => `/orders/${orderId}`, key: "order", project: body => projectOrder(body.order) }
 ];
 
 const digest = value => createHash("sha256").update(String(value)).digest();

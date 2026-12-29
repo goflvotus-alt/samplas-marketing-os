@@ -164,3 +164,29 @@ test("coupon route passes the raw issuance-status fields and keeps the response 
   const bare = await call("/api/coupon-director/coupons", { cafe24Get: async () => ({ coupons: [{ coupon_no: couponNo }] }) });
   assert.deepEqual(bare.body.coupons[0], { coupon_no: couponNo });
 });
+
+test("STEP 07-K-5 claim embed: only the fixed list is allowed; claim and refund money projected, bank and reason data dropped", async () => {
+  for (const embed of ["items,cancellation", "items,refunds,return,cancellation", "items,cancellation,return,refunds,buyer"]) {
+    assert.equal((await call(`/api/coupon-director/orders/20270110-0000001?embed=${encodeURIComponent(embed)}`)).status, 400, embed);
+  }
+  const body = { order: { order_id: "20270110-0000001", member_id: "alice", paid: "T", canceled: "M", billing_name: "Kim",
+    items: [{ order_item_code: "20270110-0000001-01", order_status: "C40" }],
+    shipping_fee_detail: [{ shipping_fee: "3000.00", cancel_shipping_fee: "0.00", receiver_name: "Lee" }],
+    cancellation: [{ claim_code: "C1", status: "complete", undone: "F", coupon_discount_amount: "4000.00", refund_bank_account_no: "123", claim_reason: "size",
+      refund_amounts: [{ payment_method: "card", amount: "36000.00", bank_account_no: "999" }], items: [{ order_item_code: "20270110-0000001-01", status_code: "C40", product_name: "Shirt" }] }],
+    return: [], refunds: [{ refund_code: "R1", status: "T", refund_amount: "36000.00", refund_bank_name: "Bank", account_holder: "Kim" }] } };
+  const r = await call("/api/coupon-director/orders/20270110-0000001?embed=items,cancellation,return,refunds", { cafe24Get: async (p, params) => {
+    assert.deepEqual([p, params.embed], ["/orders/20270110-0000001", "items,cancellation,return,refunds"]);
+    return body;
+  } });
+  assert.equal(r.status, 200);
+  const o = r.body.order;
+  assert.deepEqual(o.cancellation, [{ claim_code: "C1", status: "complete", undone: "F", coupon_discount_amount: "4000.00",
+    refund_amounts: [{ payment_method: "card", amount: "36000.00" }], items: [{ order_item_code: "20270110-0000001-01", status_code: "C40" }] }]);
+  assert.deepEqual(o.refunds, [{ refund_code: "R1", status: "T", refund_amount: "36000.00" }]);
+  assert.deepEqual([o.return, o.shipping_fee_detail], [[], [{ shipping_fee: "3000.00", cancel_shipping_fee: "0.00" }]]);
+  const text = JSON.stringify(o);
+  for (const leaked of ["Kim", "Lee", "Shirt", "\"123\"", "Bank", "size", "999"]) assert.ok(!text.includes(leaked), leaked);
+  const plain = await call("/api/coupon-director/orders/20270110-0000001?embed=items");
+  assert.equal(plain.body.order.refunds, undefined, "embed=items answers as before");
+});

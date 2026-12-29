@@ -19,7 +19,7 @@ import { CALC_VERSION as BASELINE_CALC_VERSION } from "./promotion-analytics-ops
 import { PERFORMANCE_FIELDS, collectCouponPerformance, performancePayload } from "./promotion-performance.mjs";
 import { CRM_FIELDS, DEFAULT_FOLLOW_UP_DAYS, collectCrmConversion, crmPayload, initialBaselineStatus } from "./promotion-crm-performance.mjs";
 import { ToolError, createUpstream } from "./mcp/upstream.mjs";
-import { CALC_VERSION as WELCOME_CALC_VERSION, WELCOME, WINDOWS as WELCOME_WINDOWS, MILESTONES as WELCOME_MILESTONES, kstDay } from "./welcome-performance.mjs";
+import { CALC_VERSION as WELCOME_CALC_VERSION, CALC_VERSIONS as WELCOME_CALC_VERSIONS, LIVE_VERIFICATION as WELCOME_LIVE_VERIFICATION, WELCOME, WINDOWS as WELCOME_WINDOWS, MILESTONES as WELCOME_MILESTONES, kstDay } from "./welcome-performance.mjs";
 import { RUN_AFTER_KST, parseWelcomeConfig } from "./welcome-daily-scheduler.mjs";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -141,7 +141,7 @@ function history(db, id, now) {
   const keys = db.prepare("SELECT DISTINCT point, calc_version FROM snapshots WHERE campaign_id = ? ORDER BY point, calc_version").all(id);
   const snapshots = keys.flatMap(k => snapshotHistory(db, id, k.point, k.calc_version).map(s => ({ point: k.point, calcVersion: k.calc_version, revision: s.revision,
     asOf: s.asOf, collectedAt: s.collectedAt, source: s.source, readCompleteness: s.readCompleteness, completeness: s.completeness, unverified: s.unverified,
-    payload: pick(s.payload, k.calc_version === WELCOME_CALC_VERSION ? WELCOME_PAYLOAD_FIELDS : SNAPSHOT_PAYLOAD_FIELDS) })));
+    payload: pick(s.payload, WELCOME_CALC_VERSIONS.includes(k.calc_version) ? WELCOME_PAYLOAD_FIELDS : SNAPSHOT_PAYLOAD_FIELDS) })));
   const storedPoints = new Set(snapshots.map(s => s.point));
   const points = reportingPoints(c.campaignStartAt, c.reportingWindows).map(x => ({ ...x, reached: Date.parse(x.asOf) <= now, stored: storedPoints.has(x.point) }));
   return { data: { campaignId: id, snapshots, reportingPoints: points }, meta: meta({ collectedAt: at }) };
@@ -380,12 +380,14 @@ function welcomeConversion(cohort) {
 function welcomeDaily(db, dir, day, today, now) {
   const at = iso(now);
   const scheduler = welcomeScheduler(dir, day, now);
-  const revisions = snapshotHistory(db, WELCOME.campaignId, `DAILY:${day}`, WELCOME_CALC_VERSION)
+  // v2 (financial figures) first; a day stored only as v1 stays readable (its financial fields read null).
+  const version = WELCOME_CALC_VERSIONS.toReversed().find(v => snapshotHistory(db, WELCOME.campaignId, `DAILY:${day}`, v).length) ?? WELCOME_CALC_VERSION;
+  const revisions = snapshotHistory(db, WELCOME.campaignId, `DAILY:${day}`, version)
     .map(s => ({ ...s, origin: scheduler.collectionAsOf && s.asOf === scheduler.collectionAsOf ? "SCHEDULED" : "MANUAL" }));
   const chosen = revisions.find(s => s.origin === "SCHEDULED") ?? revisions.at(-1) ?? null;
-  const latest = db.prepare("SELECT point FROM snapshots WHERE campaign_id = ? AND calc_version = ? AND point LIKE 'DAILY:%' ORDER BY point DESC LIMIT 1")
-    .get(WELCOME.campaignId, WELCOME_CALC_VERSION);
-  const latestRev = latest ? snapshotHistory(db, WELCOME.campaignId, latest.point, WELCOME_CALC_VERSION).at(-1) : null;
+  const latest = db.prepare(`SELECT point, calc_version FROM snapshots WHERE campaign_id = ? AND calc_version IN (${WELCOME_CALC_VERSIONS.map(() => "?").join(", ")})
+    AND point LIKE 'DAILY:%' ORDER BY point DESC, calc_version DESC LIMIT 1`).get(WELCOME.campaignId, ...WELCOME_CALC_VERSIONS);
+  const latestRev = latest ? snapshotHistory(db, WELCOME.campaignId, latest.point, latest.calc_version).at(-1) : null;
   const p = chosen?.payload ?? null;
   const c = p?.cohort ?? null;
   const reportable = scheduler.status === "SUCCEEDED" && chosen?.origin === "SCHEDULED" && chosen.completeness === "COMPLETE";
@@ -412,7 +414,12 @@ function welcomeDaily(db, dir, day, today, now) {
       transactionCouponOrders: p?.transaction?.couponOrders ?? null,
       couponOrderPaid: c?.couponOrderPaid ?? null,
       financial: { discountConfirmedSubtotal: c?.discountConfirmedSubtotal ?? null, discountUnconfirmedUses: c?.discountUnconfirmedUses ?? null,
-        discountBurdenAfterClaims: null, couponOrderNetSales: null, financialStatus: p?.financialStatus ?? "UNVERIFIED" }
+        // STEP 07-K-5 (welcome-cohort-v2). A sum is final only when financialStatus is COMPLETE; PARTIAL shows the
+        // confirmed subtotal with the unconfirmed count. A v1 snapshot has none of these (null, UNVERIFIED).
+        discountBurdenAfterClaims: c?.financial?.status === "COMPLETE" ? c.financial.discountBurdenConfirmedSubtotal : null,
+        couponOrderNetSales: c?.financial?.status === "COMPLETE" ? c.financial.paidAfterClaimsConfirmedSubtotal : null,
+        financialStatus: p?.financialStatus ?? "UNVERIFIED", calcVersion: chosen ? version : null, coupon: c?.financial ?? null,
+        liveVerification: WELCOME_LIVE_VERIFICATION }
     }
   };
   return { data, meta: meta({ asOf: chosen?.asOf ?? null, collectedAt: at, readCompleteness: chosen ? chosen.readCompleteness : "UNAVAILABLE",
