@@ -3138,6 +3138,13 @@ async function markCafe24ReauthRequired(error, failedRefreshToken) {
 // 하고, refreshCafe24Token 내부 로직(토큰 저장/갱신)은 일절 건드리지 않는다.
 let cafe24RefreshInFlightPromise = null;
 async function refreshCafe24TokenSingleFlight() {
+  // Every refresh path (near expiry and the 401 retries) comes through here. The weekly package CLI sets
+  // CAFE24_TOKEN_REFRESH=off in its own process only: no refresh-token exchange, no token store write, no reauth mark;
+  // the caller sees a failure and the package run is failed. The running server never has this value.
+  if (env.CAFE24_TOKEN_REFRESH === "off") {
+    env.CAFE24_TOKEN_REFRESH_BLOCKED = String(Number(env.CAFE24_TOKEN_REFRESH_BLOCKED || 0) + 1);
+    throw Object.assign(new Error("CAFE24_TOKEN_REFRESH_DISABLED"), { code: "CAFE24_TOKEN_REFRESH_DISABLED" });
+  }
   if (!cafe24RefreshInFlightPromise) {
     cafe24RefreshInFlightPromise = (async () => {
       try {
@@ -11421,7 +11428,8 @@ const instagramWeeklyReportScheduler = {
 };
 
 // Thin adapter over the existing buildInstagramRangeData (backing /api/instagram/range).
-export async function buildInstagramRangeDataForWeeklyReport(since, until) {
+// followersFile: the weekly package test run passes its own copy so the production snapshot store is never written.
+export async function buildInstagramRangeDataForWeeklyReport(since, until, { followersFile = join(workDir, 'instagram-weekly-followers.json') } = {}) {
   try {
     const data = await buildInstagramRangeData(since, until);
     const stories = await readCachedStories().catch(() => null);
@@ -11438,7 +11446,7 @@ export async function buildInstagramRangeDataForWeeklyReport(since, until) {
     try {
       const identity = await graphGet(igId, { fields: 'id,followers_count' });
       followerSnapshot = { followers: identity.followers_count ?? null, delta: null, reason: '주간 Snapshot 저장 실패' };
-      followerSnapshot = await captureWeeklyFollowers(join(workDir, 'instagram-weekly-followers.json'), { accountId: igId, followers: identity.followers_count });
+      followerSnapshot = await captureWeeklyFollowers(followersFile, { accountId: igId, followers: identity.followers_count });
     } catch {
       // Missing identity/storage stays unavailable, never monthly fallback.
     }
@@ -11970,3 +11978,16 @@ function todayKey() {
     day: "2-digit"
   }).format(new Date());
 }
+
+// Weekly package CLI (scripts/weekly-report-package-cli.mjs, separate process). Kept at the end of the file: tests slice
+// server.mjs by text and an export keyword inside a slice is a syntax error there.
+// Refuses to start when a Cafe24 token refresh could fall inside the run: the refresh single-flight guard is per
+// process, and a second process must never rotate the shared refresh token.
+async function cafe24TokenRemainingMs() {
+  const expiresAt = Date.parse(normalizeCafe24ExpiresAt((await readCafe24TokenRecord())?.expiresAt) || "");
+  return Number.isFinite(expiresAt) ? expiresAt - Date.now() : null;
+}
+const cafe24TokenRefreshBlockedCount = () => Number(env.CAFE24_TOKEN_REFRESH_BLOCKED || 0);
+const cafe24TokenRefreshMode = () => (env.CAFE24_TOKEN_REFRESH === "off" ? "off" : "on");
+const serverPaths = () => ({ workDir, cafe24TokenStoreDir }); // the weekly package CLI checks its isolated WORK_DIR took effect
+export { fetchNaverAdsPerformanceForWeeklyReport, fetchMetaOrderCustomerTypes, cafe24TokenRemainingMs, cafe24TokenRefreshBlockedCount, cafe24TokenRefreshMode, serverPaths };

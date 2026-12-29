@@ -123,3 +123,14 @@ test("output path — INSTAGRAM_WEEKLY_REPORT_DIR overrides the default, and the
   const fallback = resolveInstagramWeeklyReportOutputDir({ WORK_DIR: "/tmp/samplas-work" });
   assert.equal(fallback, "/tmp/samplas-work/reports/instagram-weekly");
 });
+
+test("package period: an explicit Monday-Sunday week replaces the default Tuesday-Monday week", async () => {
+  const calls = [];
+  const fetchRange = async (since, until) => { calls.push(since + ".." + until); return since === "2026-09-21" ? currentPayload : previousPayload; };
+  const result = await generateWeeklyInstagramReport({ referenceDateKey: "2026-09-29", period: { since: "2026-09-21", until: "2026-09-27" }, fetchRange, outputDir: join(tempDir, "package-period") });
+  assert.equal(result.ok, true);
+  assert.equal(result.since, "2026-09-21");
+  assert.deepEqual(calls.sort(), ["2026-09-14..2026-09-20", "2026-09-21..2026-09-27"]);
+  await assert.rejects(generateWeeklyInstagramReport({ period: { since: "2026-09-22", until: "2026-09-28" }, fetchRange }), /Monday-Sunday/);
+  await assert.rejects(generateWeeklyInstagramReport({ period: { since: "2026-09-21", until: "2026-09-28" }, fetchRange }), /Monday-Sunday/);
+});

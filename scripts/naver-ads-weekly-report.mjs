@@ -70,6 +70,15 @@ export function previousTuesdayToMondayRange(referenceDateKey = seoulDateKey()) 
   return { since, until };
 }
 
+// Package reports pass one explicit Monday-Sunday KST week. Without it the generators keep their own default
+// (Tuesday-Monday for the Tuesday reports), so the existing schedules are unchanged.
+export function explicitMondaySundayPeriod(period) {
+  const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(d || '') && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
+  if (!ok(period?.since) || !ok(period?.until) || new Date(period.since + 'T00:00:00Z').getUTCDay() !== 1 ||
+      addDaysToDateKey(period.since, 6) !== period.until) throw new Error('Explicit report period must be one Monday-Sunday week.');
+  return { since: period.since, until: period.until };
+}
+
 export function previousMondayToSundayRange(referenceDateKey = seoulDateKey()) {
   const yesterday = addDaysToDateKey(referenceDateKey, -1);
   const daysBackToSunday = isoWeekdayOfDateKey(yesterday) % 7;
@@ -405,9 +414,9 @@ export async function writeWeeklyReportFile(workbook, { since, until, outputDir 
 // share this exact same fetch/model/workbook pipeline instead of each having their own
 // copy of the report-building logic. Omitting it preserves the original local-filesystem
 // behavior unchanged (this is what the CLI and all existing tests still do).
-export async function generateWeeklyNaverAdsReport({ referenceDateKey, month, previewUntil, requireCompleteData = false, fetchPerformance, fetchAttribution, outputDir, env = process.env, saveReport } = {}) {
+export async function generateWeeklyNaverAdsReport({ referenceDateKey, period, month, previewUntil, requireCompleteData = false, fetchPerformance, fetchAttribution, outputDir, env = process.env, saveReport } = {}) {
   if (typeof fetchPerformance !== "function") throw new Error("generateWeeklyNaverAdsReport requires fetchPerformance(since, until)");
-  const { since, until: periodEnd } = month ? calendarMonthPeriod(month) : previousTuesdayToMondayRange(referenceDateKey);
+  const { since, until: periodEnd } = month ? calendarMonthPeriod(month) : period ? explicitMondaySundayPeriod(period) : previousTuesdayToMondayRange(referenceDateKey);
   const until = month && previewUntil ? previewUntil : periodEnd;
   const { since: previousSince, until: previousUntil } = month ? calendarMonthPeriod(month, -1) : previousWeekRange({ since, until });
 

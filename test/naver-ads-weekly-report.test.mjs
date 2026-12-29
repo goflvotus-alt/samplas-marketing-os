@@ -264,3 +264,14 @@ test("12. no Naver write operations — module never issues a mutating request, 
 // 13. existing Naver Phase 1 regression is re-run separately by the operator/report step
 // (test/naver-ads-read-only.test.mjs) — not duplicated here since this module never
 // touches that file.
+
+test("package period: an explicit Monday-Sunday week replaces the default Tuesday-Monday week", async () => {
+  const calls = [];
+  const fetchPerformance = async (since, until) => { calls.push(since + ".." + until); return since === "2026-09-21" ? currentPayload : previousPayload; };
+  const result = await generateWeeklyNaverAdsReport({ referenceDateKey: "2026-09-29", period: { since: "2026-09-21", until: "2026-09-27" }, fetchPerformance, outputDir: join(tempDir, "package-period") });
+  assert.equal(result.ok, true);
+  assert.equal(result.since, "2026-09-21");
+  assert.deepEqual(calls.sort(), ["2026-09-14..2026-09-20", "2026-09-21..2026-09-27"]);
+  await assert.rejects(generateWeeklyNaverAdsReport({ period: { since: "2026-09-22", until: "2026-09-28" }, fetchPerformance }), /Monday-Sunday/);
+  await assert.rejects(generateWeeklyNaverAdsReport({ period: { since: "2026-09-21", until: "2026-09-28" }, fetchPerformance }), /Monday-Sunday/);
+});
