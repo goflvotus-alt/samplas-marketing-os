@@ -3,6 +3,7 @@
 //   GET  /api/promotion-registry/promotions/:id         one promotion: categories, membership history, banners, runs, results
 //   POST /api/promotion-registry/promotions             register (STEP 03-D-E, DIRECTOR)
 //   POST /api/promotion-registry/promotions/:id/period  change the period (revision-checked)
+//   POST /api/promotion-registry/promotions/:id/relation set the category relation with another promotion (STEP 02-F-R-4)
 // Reads open the store read-only. Writes need an operator action (same-origin browser with an operator session, local
 // or internal; checked by the server), a JSON body, and run through registerPromotion / updatePromotionPeriod inside one
 // transaction: without "confirm": true the transaction is rolled back and the result comes back as a preview.
@@ -11,8 +12,8 @@
 // the server recomputes it inside the write transaction and answers 409 PREVIEW_REQUIRED / PREVIEW_MISMATCH with a
 // fresh preview when it is missing or differs (new warning, changed input, other revision, other kind, server restart).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { RegistryError, getPromotion, listPromotions, openRegistryStore, openRegistryStoreReadOnly, promotionDetail, promotionList, registerPromotion,
-  registryStorePath, updatePromotionPeriod } from "./promotion-registry.mjs";
+import { RegistryError, getPromotion, listPromotions, listRelations, openRegistryStore, openRegistryStoreReadOnly, promotionDetail, promotionList, registerPromotion,
+  registryStorePath, setPromotionRelation, updatePromotionPeriod } from "./promotion-registry.mjs";
 
 export const PROMOTION_REGISTRY_PREFIX = "/api/promotion-registry/";
 const ID = /^[a-z0-9][a-z0-9-]{2,63}$/;
@@ -44,6 +45,20 @@ async function readBody(req) {
 }
 
 const day = (v) => (v === undefined || v === null || v === "" ? null : String(v));
+// STEP 02-F-R-4: the page sends a KST date and, only when it is known, a time (HH:MM). No time = precision DAY; a date
+// is never given a time here. The instant is stored with its offset turned to UTC by the registry.
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+const instantOf = (date, time, field) => {
+  if (time === undefined || time === null || time === "") return null;
+  if (typeof time !== "string" || !TIME.test(time)) throw new RegistryError("INVALID_PERIOD", `${field} must be HH:MM (KST) or empty`);
+  if (!date) throw new RegistryError("INVALID_PERIOD", `${field} needs its date`);
+  return `${date}T${time}:00+09:00`;
+};
+const periodInput = (body) => {
+  const startDate = day(body.startDate), endDate = day(body.endDate);
+  return { startDate, endDate, startAt: instantOf(startDate, body.startTime, "startTime"), endAt: instantOf(endDate, body.endTime, "endTime"),
+    endState: body.endState === undefined || body.endState === null || body.endState === "" ? "OPEN" : body.endState };
+};
 const text = (v, max) => {
   if (v === undefined || v === null || v === "") return null;
   if (typeof v !== "string" || v.length > max) throw new RegistryError("INVALID_TEXT", `text longer than ${max}`);
@@ -55,16 +70,18 @@ export function promotionIdFor(name, rootCategoryNo) {
 }
 
 // Another promotion on the same root category whose period may overlap (an unconfirmed period may overlap anything).
-export function periodWarnings(promotions, { promotionId = null, rootCategoryNo, startDate, endDate }) {
+// relation: the confirmed category relation with it (UNVERIFIED when none), so the page can say what the overlap does.
+export function periodWarnings(promotions, { promotionId = null, rootCategoryNo, startDate, endDate }, relations = []) {
   const end = (v) => v || "9999-12-31";
   return promotions.filter((p) => p.promotionId !== promotionId && p.rootCategoryNo === rootCategoryNo).map((p) => ({
     code: !startDate || !p.startDate ? "SAME_CATEGORY_PERIOD_UNCONFIRMED" : startDate <= end(p.endDate) && p.startDate <= end(endDate) ? "SAME_CATEGORY_PERIOD_OVERLAP" : "SAME_CATEGORY",
-    promotionId: p.promotionId, name: p.name, startDate: p.startDate, endDate: p.endDate
+    promotionId: p.promotionId, name: p.name, startDate: p.startDate, endDate: p.endDate, startAt: p.startAt ?? null, endAt: p.endAt ?? null, endState: p.endState ?? "OPEN",
+    relation: relations.find((r) => r.promotionIds.includes(p.promotionId) && r.promotionIds.includes(promotionId))?.relation ?? "UNVERIFIED"
   }));
 }
 
-// The period is the only thing a write can change on another promotion, so the warned periods cover its revisions.
-const warningView = (warnings) => warnings.map((w) => [w.code, w.promotionId, w.startDate, w.endDate]);
+// What a write can change on another promotion (its period, its relation) is covered by the warned fields.
+const warningView = (warnings) => warnings.map((w) => [w.code, w.promotionId, w.startDate, w.endDate, w.startAt, w.endAt, w.endState, w.relation]);
 
 export function createPromotionRegistryApi({ authorized, authorizedWrite = () => false, actorOf = () => "operator", readCategoryTree = null,
   storePath, now = Date.now, log = () => {} }) {
@@ -121,17 +138,18 @@ export function createPromotionRegistryApi({ authorized, authorizedWrite = () =>
       return { rootCategoryNo, extra: { cafe24Category: { root: tree[0], children: tree.slice(1) } } };
     },
     state(db, body, { rootCategoryNo }) {
-      const warnings = periodWarnings(listPromotions(db), { rootCategoryNo, startDate: day(body.startDate), endDate: day(body.endDate) });
-      const input = { name: typeof body.name === "string" ? body.name.trim() : body.name, rootCategoryNo, startDate: day(body.startDate), endDate: day(body.endDate),
+      const period = periodInput(body);
+      const warnings = periodWarnings(listPromotions(db), { rootCategoryNo, startDate: period.startDate, endDate: period.endDate }, listRelations(db));
+      const input = { name: typeof body.name === "string" ? body.name.trim() : body.name, rootCategoryNo, ...period,
         note: typeof body.note === "string" ? body.note.trim() || null : body.note ?? null, operationType: body.operationType ?? "FIXED_PERIOD" };
       return { extra: { warnings }, view: { input, revision: null, warnings: warningView(warnings) } };
     },
     apply(db, body, who, { rootCategoryNo }) {
       const name = text(body.name, 100);
       if (!name) throw new RegistryError("INVALID_NAME", "name is required");
-      const startDate = day(body.startDate), endDate = day(body.endDate);
-      return registerPromotion(db, { promotionId: promotionIdFor(name, rootCategoryNo), name, rootCategoryNo, startDate, endDate,
-        periodSource: startDate || endDate ? PERIOD_SOURCE : null, note: text(body.note, 500), operationType: body.operationType ?? "FIXED_PERIOD" }, who).promotionId;
+      const period = periodInput(body);
+      return registerPromotion(db, { promotionId: promotionIdFor(name, rootCategoryNo), name, rootCategoryNo, ...period,
+        periodSource: period.startDate || period.endDate ? PERIOD_SOURCE : null, note: text(body.note, 500), operationType: body.operationType ?? "FIXED_PERIOD" }, who).promotionId;
     }
   };
   const period = (id) => ({
@@ -140,15 +158,36 @@ export function createPromotionRegistryApi({ authorized, authorizedWrite = () =>
     state(db, body) {
       const promotion = getPromotion(db, id);
       if (!promotion) throw new RegistryError("NOT_FOUND", "promotion not registered");
-      const warnings = periodWarnings(listPromotions(db), { promotionId: id, rootCategoryNo: promotion.rootCategoryNo, startDate: day(body.startDate), endDate: day(body.endDate) });
+      const input = periodInput(body);
+      const warnings = periodWarnings(listPromotions(db), { promotionId: id, rootCategoryNo: promotion.rootCategoryNo, startDate: input.startDate, endDate: input.endDate }, listRelations(db));
       return { extra: { before: promotion, warnings },
-        view: { input: { startDate: day(body.startDate), endDate: day(body.endDate) }, revision: promotion.revision, warnings: warningView(warnings) } };
+        view: { input, revision: promotion.revision, warnings: warningView(warnings) } };
     },
     apply(db, body, who) {
       if (!getPromotion(db, id)) throw new RegistryError("NOT_FOUND", "promotion not registered");
       if (!Number.isInteger(body.expectedRevision)) throw new RegistryError("REVISION_REQUIRED", "expectedRevision is required");
-      const startDate = day(body.startDate), endDate = day(body.endDate);
-      return updatePromotionPeriod(db, id, { startDate, endDate, periodSource: startDate || endDate ? PERIOD_SOURCE : null }, { ...who, expectedRevision: body.expectedRevision }).promotionId;
+      const input = periodInput(body);
+      return updatePromotionPeriod(db, id, { ...input, periodSource: input.startDate || input.endDate ? PERIOD_SOURCE : null }, { ...who, expectedRevision: body.expectedRevision }).promotionId;
+    }
+  });
+  // STEP 02-F-R-4: REUSED / INDEPENDENT / UNVERIFIED between two promotions on the same category. Both revisions are
+  // checked and signed, so a preview of one state never confirms another.
+  const relation = (id) => ({
+    kind: "SET_RELATION",
+    prepare() { return { extra: {} }; },
+    state(db, body) {
+      const promotion = getPromotion(db, id), related = getPromotion(db, String(body.relatedId ?? ""));
+      if (!promotion || !related) throw new RegistryError("NOT_FOUND", "promotion not registered");
+      const before = listRelations(db).find((r) => r.promotionIds.includes(id) && r.promotionIds.includes(related.promotionId)) ?? null;
+      const input = { relatedId: related.promotionId, relation: body.relation, successorId: body.successorId ?? null, source: typeof body.source === "string" ? body.source.trim() : body.source };
+      return { extra: { relationBefore: before ? before.relation : "UNVERIFIED", related: { promotionId: related.promotionId, name: related.name }, warnings: [] },
+        view: { input, revision: promotion.revision, relatedRevision: related.revision, warnings: [] } };
+    },
+    apply(db, body, who) {
+      if (!Number.isInteger(body.expectedRevision) || !Number.isInteger(body.relatedExpectedRevision)) throw new RegistryError("REVISION_REQUIRED", "both revisions are required");
+      setPromotionRelation(db, id, { relatedId: String(body.relatedId), relation: body.relation, successorId: body.successorId ?? null, source: text(body.source, 200) ?? "" },
+        { ...who, expectedRevision: body.expectedRevision, relatedExpectedRevision: body.relatedExpectedRevision });
+      return id;
     }
   });
 
@@ -157,10 +196,10 @@ export function createPromotionRegistryApi({ authorized, authorizedWrite = () =>
       if (typeof authorized !== "function" || authorized(req) !== true) return failure(res, 401, "UNAUTHORIZED");
       if ([...url.searchParams.keys()].length) return failure(res, 400, "QUERY_NOT_ACCEPTED");
       const parts = url.pathname.slice(PROMOTION_REGISTRY_PREFIX.length).split("/");
-      if (parts[0] !== "promotions" || parts.length > 3 || (parts.length === 3 && parts[2] !== "period")) return failure(res, 404, "NOT_FOUND");
+      if (parts[0] !== "promotions" || parts.length > 3 || (parts.length === 3 && !["period", "relation"].includes(parts[2]))) return failure(res, 404, "NOT_FOUND");
       if (parts.length >= 2 && !ID.test(parts[1])) return failure(res, 400, "INVALID_PROMOTION_ID");
       if (req.method === "POST" && parts.length === 1) return await write(req, res, register);
-      if (req.method === "POST" && parts.length === 3) return await write(req, res, period(parts[1]));
+      if (req.method === "POST" && parts.length === 3) return await write(req, res, parts[2] === "period" ? period(parts[1]) : relation(parts[1]));
       if (req.method !== "GET" || parts.length === 3) { res.setHeader("Allow", parts.length === 2 ? "GET" : parts.length === 1 ? "GET, POST" : "POST"); return failure(res, 405, "METHOD_NOT_ALLOWED"); }
       let db;
       try { db = openRegistryStoreReadOnly(storePath); }

@@ -16,9 +16,10 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export const SCHEMA_VERSION = 2; // 2: membership_evidence (STEP 02-B)
+// 2: membership_evidence (STEP 02-B). 3: exact start/end instants, end state, category relations (STEP 02-F-R-4).
+export const SCHEMA_VERSION = 3;
 export const STORE_TABLES = ["promotions", "promotion_events", "promotion_categories", "membership_sets", "membership_observations", "product_facts",
-  "banners", "results", "collection_runs", "membership_evidence"];
+  "banners", "results", "collection_runs", "membership_evidence", "promotion_relations"];
 // Observation policy (STEP 03-D-B): ACTIVE every 3 hours, UPCOMING and an unconfirmed period once a day, ENDED never.
 export const OBSERVE_EVERY_MS = { ACTIVE: 3 * 3_600_000, UPCOMING: 86_400_000, PERIOD_UNCONFIRMED: 86_400_000, ENDED: null };
 export const RESULT_POINTS = [["CLOSE", 1], ["D+7", 7], ["D+14", 14]];
@@ -50,14 +51,31 @@ export function openRegistryStore(path, { create = false } = {}) {
   const db = new DatabaseSync(path);
   const version = db.prepare("PRAGMA user_version").get().user_version;
   if (version > SCHEMA_VERSION) { db.close(); fail("CONFLICT", `store schema ${version} is newer than this code (${SCHEMA_VERSION})`); }
+  db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+  // Schema changes run in one transaction: a failed migration leaves tables, columns and user_version as they were.
+  if (version < SCHEMA_VERSION) {
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      migrateSchema(db);
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* BEGIN itself failed */ }
+      db.close();
+      throw error;
+    }
+  }
+  return db;
+}
+
+function migrateSchema(db) {
   db.exec(`
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS promotions (
       promotion_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_category_no INTEGER NOT NULL,
       start_date TEXT, end_date TEXT, period_source TEXT, note TEXT,
       operation_type TEXT NOT NULL DEFAULT 'FIXED_PERIOD',
-      revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL
+      revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL,
+      start_at TEXT, end_at TEXT, end_state TEXT NOT NULL DEFAULT 'OPEN'
     );
     CREATE TABLE IF NOT EXISTS promotion_events (
       promotion_id TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, before TEXT, after TEXT NOT NULL
@@ -93,13 +111,18 @@ export function openRegistryStore(path, { create = false } = {}) {
       note TEXT, member_count INTEGER NOT NULL, members TEXT NOT NULL, PRIMARY KEY (promotion_id, imported_at)
     );
   `);
-  // Schema 1 -> 2 adds membership_evidence (created above) and promotions.operation_type. Existing rows become
-  // FIXED_PERIOD (membership by history, no current-category fallback); EVERGREEN is only ever set explicitly.
-  if (!db.prepare("PRAGMA table_info(promotions)").all().some((c) => c.name === "operation_type")) {
-    db.exec("ALTER TABLE promotions ADD COLUMN operation_type TEXT NOT NULL DEFAULT 'FIXED_PERIOD'");
+  // Schema 1 -> 2: promotions.operation_type. Existing rows become FIXED_PERIOD (membership by history, no
+  // current-category fallback); EVERGREEN is only ever set explicitly.
+  // Schema 2 -> 3: start_at / end_at (exact instants, null = day only: a date is never turned into a time),
+  // end_state (OPEN unless set), and promotion_relations (no row = UNVERIFIED: no relation is ever assumed).
+  const columns = new Set(db.prepare("PRAGMA table_info(promotions)").all().map((c) => c.name));
+  for (const [name, type] of [["operation_type", "TEXT NOT NULL DEFAULT 'FIXED_PERIOD'"], ["start_at", "TEXT"], ["end_at", "TEXT"], ["end_state", "TEXT NOT NULL DEFAULT 'OPEN'"]]) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE promotions ADD COLUMN ${name} ${type}`);
   }
-  if (version < SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  return db;
+  db.exec(`CREATE TABLE IF NOT EXISTS promotion_relations (
+    first_id TEXT NOT NULL, second_id TEXT NOT NULL, relation TEXT NOT NULL, successor_id TEXT, source TEXT NOT NULL,
+    confirmed_by TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY (first_id, second_id), CHECK (first_id < second_id)
+  )`);
 }
 export const initRegistryStore = (path) => openRegistryStore(path, { create: true });
 
@@ -115,32 +138,61 @@ export function openRegistryStoreReadOnly(path) {
 
 // ---- period and status --------------------------------------------------------------------------------------------
 
-function checkPeriod(startDate, endDate) {
+// STEP 02-F-R-4: a start or end is a date (precision DAY) or a date plus an exact time (TIME, start_at / end_at, the
+// instant itself; end_at is exclusive). A date is never turned into 00:00 or 23:59:59. end_state ENDED_TIME_UNCONFIRMED
+// says the promotion has ended although its end is not known; an end date makes it end by that date instead.
+export const END_STATES = ["OPEN", "ENDED_TIME_UNCONFIRMED"];
+const EXACT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const instant = (value, field) => {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string" || !EXACT_TIME.test(value) || !Number.isFinite(Date.parse(value))) fail("INVALID_PERIOD", `${field} must be an exact time with its offset, or null`);
+  return new Date(Date.parse(value)).toISOString();
+};
+
+// Checks one period as a whole and returns it normalized (instants in UTC ISO). Contradictions are refused.
+function normalizePeriod({ startDate = null, endDate = null, startAt = null, endAt = null, endState = "OPEN" }, nowMs) {
   if (startDate !== null && !realDay(startDate)) fail("INVALID_PERIOD", "startDate must be YYYY-MM-DD or null");
   if (endDate !== null && !realDay(endDate)) fail("INVALID_PERIOD", "endDate must be YYYY-MM-DD or null");
   if (endDate !== null && startDate === null) fail("INVALID_PERIOD", "an end date needs a start date");
   if (startDate && endDate && startDate > endDate) fail("INVALID_PERIOD", "startDate is after endDate");
+  const start = instant(startAt, "startAt"), end = instant(endAt, "endAt");
+  if (start && kstDay(Date.parse(start)) !== startDate) fail("INVALID_PERIOD", "startAt must fall on startDate (KST)");
+  if (end && kstDay(Date.parse(end)) !== endDate) fail("INVALID_PERIOD", "endAt must fall on endDate (KST)");
+  if (start && end && Date.parse(end) <= Date.parse(start)) fail("INVALID_PERIOD", "endAt must be after startAt");
+  if (!END_STATES.includes(endState)) fail("INVALID_END_STATE", "endState must be OPEN or ENDED_TIME_UNCONFIRMED");
+  if (endState === "ENDED_TIME_UNCONFIRMED") {
+    if (!startDate) fail("INVALID_END_STATE", "an ended promotion needs its start");
+    if (endDate) fail("INVALID_END_STATE", "with an end date the promotion ends by that date; ENDED_TIME_UNCONFIRMED is for an unknown end");
+    if ((start ? Date.parse(start) : kstStartMs(startDate)) > nowMs) fail("INVALID_END_STATE", "a promotion cannot have ended before it starts");
+  }
+  return { startDate, endDate, startAt: start, endAt: end, endState };
 }
 
-// UPCOMING / ACTIVE / ENDED from the entered dates (KST); no start date = PERIOD_UNCONFIRMED. Never stored.
-export function promotionStatus(promotion, today) {
-  const { startDate, endDate } = promotion;
+// UPCOMING / ACTIVE / ENDED from the entered period (KST days; exact instants when known and nowMs is given); no start
+// date = PERIOD_UNCONFIRMED. ENDED_TIME_UNCONFIRMED is ENDED even without an end date. Never stored.
+export function promotionStatus(promotion, today, nowMs = null) {
+  const { startDate, endDate, startAt = null, endAt = null, endState = "OPEN" } = promotion;
   if (!startDate) return { status: "PERIOD_UNCONFIRMED", endOpen: !endDate };
-  if (today < startDate) return { status: "UPCOMING", endOpen: !endDate };
-  if (endDate && today > endDate) return { status: "ENDED", endOpen: false };
+  const started = startAt && nowMs !== null ? nowMs >= Date.parse(startAt) : today >= startDate;
+  if (!started) return { status: "UPCOMING", endOpen: !endDate };
+  if (endState === "ENDED_TIME_UNCONFIRMED") return { status: "ENDED", endOpen: true };
+  if (endDate && (endAt && nowMs !== null ? nowMs >= Date.parse(endAt) : today > endDate)) return { status: "ENDED", endOpen: false };
   return { status: "ACTIVE", endOpen: !endDate };
 }
+// OPEN / ENDED / ENDED_TIME_UNCONFIRMED for the page: the operating state, apart from how precisely the end is known.
+export const promotionEndState = (promotion, status) => (status !== "ENDED" ? "OPEN" : promotion.endState === "ENDED_TIME_UNCONFIRMED" ? "ENDED_TIME_UNCONFIRMED" : "ENDED");
+const precisionOf = (day, at) => (at ? "TIME" : day ? "DAY" : null);
 
 // Default query period: the promotion's own dates, capped at today. No start date: the current month, marked as such.
-export function defaultPeriod(promotion, today) {
-  const { status } = promotionStatus(promotion, today);
+export function defaultPeriod(promotion, today, nowMs = null) {
+  const { status } = promotionStatus(promotion, today, nowMs);
   if (status === "PERIOD_UNCONFIRMED") return { since: `${today.slice(0, 8)}01`, until: today, basis: "CURRENT_MONTH_PERIOD_UNCONFIRMED" };
   if (status === "UPCOMING") return { since: null, until: null, basis: "NOT_STARTED" };
   return { since: promotion.startDate, until: promotion.endDate && promotion.endDate < today ? promotion.endDate : today, basis: "PROMOTION_PERIOD" };
 }
 
 export function observationPolicy(promotion, nowMs, lastObservedAt = null) {
-  const { status } = promotionStatus(promotion, kstDay(nowMs));
+  const { status } = promotionStatus(promotion, kstDay(nowMs), nowMs);
   const every = OBSERVE_EVERY_MS[status];
   if (every === null) return { status, everyMs: null, due: false, reason: "ENDED_NO_SCHEDULED_OBSERVATION" };
   const last = lastObservedAt ? Date.parse(lastObservedAt) : null;
@@ -153,7 +205,8 @@ export const resultSchedule = (promotion) => promotion.endDate ? RESULT_POINTS.m
 // ---- registration (for the coming DIRECTOR UI; no route writes yet) ------------------------------------------------
 
 const promotionRow = (r) => r && ({ promotionId: r.promotion_id, name: r.name, rootCategoryNo: r.root_category_no, startDate: r.start_date,
-  endDate: r.end_date, periodSource: r.period_source, note: r.note, operationType: r.operation_type, revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, updatedBy: r.updated_by });
+  endDate: r.end_date, periodSource: r.period_source, note: r.note, operationType: r.operation_type, revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, updatedBy: r.updated_by,
+  startAt: r.start_at ?? null, endAt: r.end_at ?? null, endState: r.end_state ?? "OPEN", startPrecision: precisionOf(r.start_date, r.start_at), endPrecision: precisionOf(r.end_date, r.end_at) });
 
 function audit(db, promotionId, at, actor, action, before, after) {
   db.prepare("INSERT INTO promotion_events (promotion_id, at, actor, action, before, after) VALUES (?, ?, ?, ?, ?, ?)")
@@ -165,34 +218,43 @@ function audit(db, promotionId, at, actor, action, before, after) {
 // it has to be chosen explicitly and its past membership is not preserved.
 export const OPERATION_TYPES = ["FIXED_PERIOD", "EVERGREEN"];
 
-export function registerPromotion(db, { promotionId, name, rootCategoryNo, startDate = null, endDate = null, periodSource = null, note = null, operationType = "FIXED_PERIOD" }, { actor, now = Date.now }) {
+export function registerPromotion(db, { promotionId, name, rootCategoryNo, startDate = null, endDate = null, startAt = null, endAt = null, endState = "OPEN",
+  periodSource = null, note = null, operationType = "FIXED_PERIOD" }, { actor, now = Date.now }) {
   if (!OPERATION_TYPES.includes(operationType)) fail("INVALID_OPERATION_TYPE", "operationType must be FIXED_PERIOD or EVERGREEN");
   if (!ID.test(String(promotionId))) fail("INVALID_ID", "promotionId: lowercase letters, digits and hyphens, 3-64");
   if (typeof name !== "string" || !name.trim()) fail("INVALID_NAME", "name is required");
   if (!Number.isInteger(rootCategoryNo) || rootCategoryNo <= 0) fail("INVALID_CATEGORY", "rootCategoryNo must be a positive integer");
   if (!actor) fail("ACTOR_REQUIRED", "actor is required");
-  checkPeriod(startDate, endDate);
+  const period = normalizePeriod({ startDate, endDate, startAt, endAt, endState }, now());
   if ((startDate || endDate) && !periodSource) fail("PERIOD_SOURCE_REQUIRED", "a period needs its source");
   const at = new Date(now()).toISOString();
   if (getPromotion(db, promotionId)) fail("CONFLICT", "promotion already registered");
-  db.prepare(`INSERT INTO promotions (promotion_id, name, root_category_no, start_date, end_date, period_source, note, operation_type, revision, created_at, updated_at, updated_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(promotionId, name.trim(), rootCategoryNo, startDate, endDate, periodSource, note, operationType, at, at, actor);
+  db.prepare(`INSERT INTO promotions (promotion_id, name, root_category_no, start_date, end_date, period_source, note, operation_type, revision, created_at, updated_at, updated_by,
+    start_at, end_at, end_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`).run(promotionId, name.trim(), rootCategoryNo, period.startDate, period.endDate, periodSource, note,
+    operationType, at, at, actor, period.startAt, period.endAt, period.endState);
   const after = getPromotion(db, promotionId);
   audit(db, promotionId, at, actor, "REGISTER", null, after);
   return after;
 }
 
 // Period edits carry the revision the editor saw, so two editors cannot overwrite each other silently.
-export function updatePromotionPeriod(db, promotionId, { startDate = null, endDate = null, periodSource = null }, { actor, expectedRevision, now = Date.now }) {
+export function updatePromotionPeriod(db, promotionId, { startDate = null, endDate = null, startAt = null, endAt = null, endState = "OPEN", periodSource = null },
+  { actor, expectedRevision, now = Date.now }) {
   const before = getPromotion(db, promotionId);
   if (!before) fail("NOT_FOUND", "promotion not registered");
   if (!actor) fail("ACTOR_REQUIRED", "actor is required");
   if (before.revision !== expectedRevision) fail("REVISION_CONFLICT", "the promotion changed since it was read");
-  checkPeriod(startDate, endDate);
+  const period = normalizePeriod({ startDate, endDate, startAt, endAt, endState }, now());
   if ((startDate || endDate) && !periodSource) fail("PERIOD_SOURCE_REQUIRED", "a period needs its source");
+  // A confirmed category reuse must stay consistent with the new period (start order, end before the handover).
+  for (const r of listRelations(db).filter((x) => x.relation === "REUSED" && x.promotionIds.includes(promotionId))) {
+    const other = getPromotion(db, r.promotionIds.find((id) => id !== promotionId));
+    const next = { ...before, ...period };
+    if (r.successorId === promotionId) checkReuse(other, next); else checkReuse(next, other);
+  }
   const at = new Date(now()).toISOString();
-  db.prepare("UPDATE promotions SET start_date = ?, end_date = ?, period_source = ?, revision = revision + 1, updated_at = ?, updated_by = ? WHERE promotion_id = ? AND revision = ?")
-    .run(startDate, endDate, periodSource, at, actor, promotionId, expectedRevision);
+  db.prepare("UPDATE promotions SET start_date = ?, end_date = ?, start_at = ?, end_at = ?, end_state = ?, period_source = ?, revision = revision + 1, updated_at = ?, updated_by = ? WHERE promotion_id = ? AND revision = ?")
+    .run(period.startDate, period.endDate, period.startAt, period.endAt, period.endState, periodSource, at, actor, promotionId, expectedRevision);
   const after = getPromotion(db, promotionId);
   audit(db, promotionId, at, actor, "UPDATE_PERIOD", before, after);
   return after;
@@ -323,17 +385,106 @@ export function latestMembershipEvidence(db, promotionId) {
 // ---- membership over time (STEP 02-B) ------------------------------------------------------------------------------
 
 const kstStartMs = (day) => Date.parse(`${day}T00:00:00+09:00`);
+// A boundary as the span it may lie in: an exact time is the instant itself; a date only is that whole KST day.
+const startBand = (p) => (p.startAt ? [Date.parse(p.startAt), Date.parse(p.startAt)] : [kstStartMs(p.startDate), kstStartMs(addDays(p.startDate, 1))]);
+const endBand = (p) => (!p.endDate ? null : p.endAt ? [Date.parse(p.endAt), Date.parse(p.endAt)] : [kstStartMs(p.endDate), kstStartMs(addDays(p.endDate, 1))]);
+const isoOrNull = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
 
-// The next registered promotion on the same root category with a later start: from its start the category holds its
-// products, so this promotion's category is no longer its own (category reuse).
-export function successorPromotion(promotions, promotion) {
-  if (!promotion?.startDate) return null;
-  return promotions.filter((p) => p.promotionId !== promotion.promotionId && p.rootCategoryNo === promotion.rootCategoryNo && p.startDate && p.startDate > promotion.startDate)
-    .sort((a, b) => a.startDate.localeCompare(b.startDate))[0] || null;
+// ---- category relations (STEP 02-F-R-4) ----------------------------------------------------------------------------
+
+// Two fixed-period promotions on the same root category are REUSED (the later one took the category over at its start),
+// INDEPENDENT (both may hold a product at once) or UNVERIFIED. UNVERIFIED is the default and is never stored: no
+// relation is assumed. REUSED and INDEPENDENT are set only by a person, with the source they checked.
+export const RELATIONS = ["REUSED", "INDEPENDENT", "UNVERIFIED"];
+const pair = (a, b) => (a < b ? [a, b] : [b, a]);
+export const listRelations = (db) => db.prepare("SELECT * FROM promotion_relations ORDER BY confirmed_at").all().map((r) => ({
+  promotionIds: [r.first_id, r.second_id], relation: r.relation, successorId: r.successor_id ?? null,
+  predecessorId: r.successor_id ? (r.successor_id === r.first_id ? r.second_id : r.first_id) : null,
+  source: r.source, confirmedBy: r.confirmed_by, confirmedAt: r.confirmed_at }));
+const relationOf = (relations, a, b) => relations.find((r) => r.promotionIds[0] === pair(a, b)[0] && r.promotionIds[1] === pair(a, b)[1]) || null;
+const sharesRoot = (p, q) => q.promotionId !== p.promotionId && q.rootCategoryNo === p.rootCategoryNo && q.operationType !== "EVERGREEN" && q.startDate;
+
+// A reuse hands the category from pred to succ at succ's start: succ must start strictly after pred (a same-day
+// start known only by date cannot be ordered) and pred may not be known to end after succ has surely started.
+function checkReuse(pred, succ) {
+  if (!pred.startDate || !succ.startDate) fail("INVALID_RELATION", "both promotions need a confirmed start");
+  const [predFrom, predTo] = startBand(pred), [succFrom, succTo] = startBand(succ);
+  if (!(succFrom >= predTo && succFrom > predFrom)) fail("INVALID_RELATION", "the successor must start after the predecessor's start");
+  const eb = endBand(pred);
+  if (eb && eb[0] > succTo) fail("INVALID_RELATION", "the predecessor's end is after the successor's start");
 }
-export const categoryReusedBy = (promotions, promotion, today) => {
-  const next = successorPromotion(promotions, promotion);
-  return next && today >= next.startDate ? next : null;
+
+export function setPromotionRelation(db, promotionId, { relatedId, relation, successorId = null, source }, { actor, expectedRevision, relatedExpectedRevision, now = Date.now }) {
+  if (!actor) fail("ACTOR_REQUIRED", "actor is required");
+  if (!RELATIONS.includes(relation)) fail("INVALID_RELATION", "relation must be REUSED, INDEPENDENT or UNVERIFIED");
+  if (typeof source !== "string" || !source.trim()) fail("RELATION_SOURCE_REQUIRED", "a relation needs the source it was checked against");
+  if (relatedId === promotionId) fail("INVALID_RELATION", "a promotion has no relation with itself");
+  const p = getPromotion(db, promotionId), q = getPromotion(db, relatedId);
+  if (!p || !q) fail("NOT_FOUND", "promotion not registered");
+  if (p.revision !== expectedRevision || q.revision !== relatedExpectedRevision) fail("REVISION_CONFLICT", "a promotion changed since it was read");
+  if (p.rootCategoryNo !== q.rootCategoryNo) fail("INVALID_RELATION", "a relation is only between promotions on the same category");
+  if (p.operationType === "EVERGREEN" || q.operationType === "EVERGREEN") fail("INVALID_RELATION", "an EVERGREEN promotion has no period relation");
+  const others = listRelations(db).filter((r) => !(r.promotionIds.includes(promotionId) && r.promotionIds.includes(relatedId)));
+  if (relation === "REUSED") {
+    if (![promotionId, relatedId].includes(successorId)) fail("INVALID_RELATION", "REUSED needs the successor: one of the two promotions");
+    const succ = successorId === promotionId ? p : q, pred = successorId === promotionId ? q : p;
+    checkReuse(pred, succ);
+    const reused = others.filter((r) => r.relation === "REUSED");
+    if (reused.some((r) => r.predecessorId === pred.promotionId)) fail("INVALID_RELATION", "the predecessor already handed its category to another promotion");
+    if (reused.some((r) => r.successorId === succ.promotionId)) fail("INVALID_RELATION", "the successor already took its category from another promotion");
+    // A chain of reuses only runs forward in time; walking it from succ must never come back to pred.
+    for (let id = succ.promotionId, n = 0; id && n <= reused.length; n += 1) {
+      id = reused.find((r) => r.predecessorId === id)?.successorId ?? null;
+      if (id === pred.promotionId) fail("INVALID_RELATION", "the relation would make a cycle");
+    }
+  } else if (successorId !== null) fail("INVALID_RELATION", "only REUSED has a successor");
+  const before = relationOf(listRelations(db), promotionId, relatedId);
+  const at = new Date(now()).toISOString();
+  const [first, second] = pair(promotionId, relatedId);
+  db.prepare("DELETE FROM promotion_relations WHERE first_id = ? AND second_id = ?").run(first, second);
+  if (relation !== "UNVERIFIED") {
+    db.prepare("INSERT INTO promotion_relations (first_id, second_id, relation, successor_id, source, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(first, second, relation, successorId, source.trim(), actor, at);
+  }
+  for (const [id, rev] of [[promotionId, expectedRevision], [relatedId, relatedExpectedRevision]]) {
+    const changed = db.prepare("UPDATE promotions SET revision = revision + 1, updated_at = ?, updated_by = ? WHERE promotion_id = ? AND revision = ?").run(at, actor, id, rev).changes;
+    if (changed !== 1) fail("REVISION_CONFLICT", "a promotion changed since it was read");
+    audit(db, id, at, actor, "SET_RELATION", before ?? { relation: "UNVERIFIED" }, { promotionIds: [first, second], relation, successorId, source: source.trim() });
+  }
+  return relationOf(listRelations(db), promotionId, relatedId) ?? { promotionIds: [first, second], relation: "UNVERIFIED", successorId: null, predecessorId: null, source: source.trim(), confirmedBy: actor, confirmedAt: at };
+}
+
+// Every same-category promotion with its relation to this one (UNVERIFIED when none was confirmed).
+export function promotionRelations(promotions, relations, promotion) {
+  return promotions.filter((q) => sharesRoot(promotion, q)).map((q) => {
+    const r = relationOf(relations, promotion.promotionId, q.promotionId);
+    return { promotionId: q.promotionId, name: q.name, startDate: q.startDate, startAt: q.startAt, revision: q.revision, relation: r?.relation ?? "UNVERIFIED",
+      role: r?.relation === "REUSED" ? (r.successorId === q.promotionId ? "SUCCESSOR" : "PREDECESSOR") : null,
+      source: r?.source ?? null, confirmedBy: r?.confirmedBy ?? null, confirmedAt: r?.confirmedAt ?? null };
+  });
+}
+
+// The first later promotion on the same category that may hold the category from its start: REUSED with this one as
+// predecessor, or UNVERIFIED. INDEPENDENT promotions never take it over.
+export function successorPromotion(promotions, promotion, relations = []) {
+  if (!promotion?.startDate) return null;
+  const [, pTo] = startBand(promotion);
+  const later = promotions.filter((q) => sharesRoot(promotion, q) && startBand(q)[0] >= pTo)
+    .map((q) => ({ q, r: relationOf(relations, promotion.promotionId, q.promotionId) }))
+    .filter(({ q, r }) => !r || (r.relation === "REUSED" && r.successorId === q.promotionId))
+    .sort((a, b) => startBand(a.q)[0] - startBand(b.q)[0]);
+  return later[0] ? { ...later[0].q, relation: later[0].r ? "REUSED" : "UNVERIFIED" } : null;
+}
+// STEP 02-F-R-5-R: the promotion this one handed its category to by a confirmed REUSED relation (at most one). The
+// attribution cap comes from it alone: an UNVERIFIED or INDEPENDENT promotion starting in between never removes it.
+const reuseSuccessor = (promotions, promotion, relations) => {
+  const r = relations.find((x) => x.relation === "REUSED" && x.predecessorId === promotion.promotionId);
+  return r ? promotions.find((q) => q.promotionId === r.successorId) ?? null : null;
+};
+// From the successor's start the category may show its products: this promotion is not observed any more.
+export const categoryReusedBy = (promotions, promotion, nowMs, relations = []) => {
+  const next = successorPromotion(promotions, promotion, relations);
+  return next && nowMs >= startBand(next)[0] ? next : null;
 };
 
 // Pure. Splits time at complete observations into segments whose membership is constant:
@@ -371,22 +522,86 @@ export function membershipSegments({ observations = [], evidence = null, fromMs,
   return { segments, ignored };
 }
 
-// Membership segments of a registered promotion over its own period ([start 00:00 KST, day after end 00:00 KST)).
+// STEP 02-F-R-4: each unverified product of a segment has exactly one reason, so no sale is counted under two.
+// Priority: a boundary known only by date > an end not known > an unconfirmed category relation > membership.
+export const UNVERIFIED_REASONS = ["BOUNDARY_UNCONFIRMED", "END_TIME_UNCONFIRMED", "RELATION_UNVERIFIED", "MEMBERSHIP_UNVERIFIED"];
+const cut = (segments, at) => segments.flatMap((s) => (at > s.from && at < s.to ? [{ ...s, to: at }, { ...s, from: at }] : [s]));
+const withReasons = (s) => ({ ...s, unverifiedBy: s.unverifiedBy ?? { MEMBERSHIP_UNVERIFIED: s.unverified } });
+function demote(s, reason, products = null) {
+  const all = [...s.observed, ...s.restored, ...Object.values(s.unverifiedBy).flatMap((set) => [...set])];
+  const moved = new Set(all.filter((p) => !products || products.has(p)));
+  if (!moved.size) return s;
+  const keep = (set) => new Set([...set].filter((p) => !moved.has(p)));
+  const rank = (r) => UNVERIFIED_REASONS.indexOf(r);
+  const by = {};
+  for (const [r, set] of Object.entries(s.unverifiedBy)) {
+    const stay = rank(r) < rank(reason) ? set : keep(set);
+    if (stay.size) by[r] = stay;
+  }
+  // A product already held by a stronger reason keeps it.
+  const stronger = new Set(Object.entries(by).filter(([r]) => rank(r) < rank(reason)).flatMap(([, set]) => [...set]));
+  by[reason] = new Set([...(by[reason] || []), ...[...moved].filter((p) => !stronger.has(p))]);
+  const unverified = new Set(Object.values(by).flatMap((set) => [...set]));
+  return { ...s, observed: keep(s.observed), restored: keep(s.restored), unverified, unverifiedBy: by };
+}
+
+// Membership segments of a registered promotion, with its attribution window:
+//   start   exact time: from that instant. Date only: that whole KST day is BOUNDARY_UNCONFIRMED.
+//   end     exact time: up to it (exclusive). Date only: that whole day is BOUNDARY_UNCONFIRMED.
+//   cap     REUSED: the successor's start ends attribution the same way (the end itself is not changed).
+//   ended   ENDED_TIME_UNCONFIRMED without an end or cap: confirmed up to the last complete observation only;
+//           after it END_TIME_UNCONFIRMED.
+//   shared  an UNVERIFIED same-category promotion: while both may run, products listed in both are RELATION_UNVERIFIED.
 export function promotionMembershipTimeline(db, promotionId) {
   const promotion = getPromotion(db, promotionId);
   if (!promotion) return null;
-  const next = successorPromotion(listPromotions(db), promotion);
-  const observations = db.prepare("SELECT observed_at, set_hash FROM membership_observations WHERE promotion_id = ? AND completeness = 'COMPLETE' ORDER BY observed_at")
-    .all(promotionId).map((o) => ({ observedAt: o.observed_at, members: new Set(setMembers(db, o.set_hash).keys()) }));
+  const promotions = listPromotions(db), relations = listRelations(db);
+  const membersOf = (id) => db.prepare("SELECT observed_at, set_hash FROM membership_observations WHERE promotion_id = ? AND completeness = 'COMPLETE' ORDER BY observed_at")
+    .all(id).map((o) => ({ observedAt: o.observed_at, members: new Set(setMembers(db, o.set_hash).keys()) }));
+  const observations = membersOf(promotionId);
   const evidence = latestMembershipEvidence(db, promotionId);
-  const fromMs = promotion.startDate ? kstStartMs(promotion.startDate) : null;
-  const toMs = promotion.endDate ? kstStartMs(addDays(promotion.endDate, 1)) : Infinity;
-  const cutoffMs = next ? kstStartMs(next.startDate) : Infinity;
-  const { segments, ignored } = fromMs === null ? { segments: null, ignored: 0 } : membershipSegments({ observations, evidence, fromMs, toMs, cutoffMs });
-  return { promotion, successor: next ? { promotionId: next.promotionId, name: next.name, startDate: next.startDate } : null, fromMs, toMs, cutoffMs,
-    segments, ignoredObservations: ignored, observationCount: observations.length,
+  const related = promotionRelations(promotions, relations, promotion);
+  const view = { promotion, relations: related, observationCount: observations.length,
     evidence: evidence && { importedAt: evidence.importedAt, sourceName: evidence.sourceName, sourceSha256: evidence.sourceSha256, memberCount: evidence.memberCount,
       byConfidence: evidence.byConfidence, byEvidence: evidence.byEvidence } };
+  if (!promotion.startDate) return { ...view, successor: null, fromMs: null, toMs: null, cutoffMs: null, confirmedFromMs: null, confirmedToMs: null, attributionCap: null,
+    lastCompleteAt: null, segments: null, ignoredObservations: 0 };
+  // Two separate limits: the observation cutoff (the first later promotion that may show its products in the category,
+  // REUSED or UNVERIFIED) and the attribution cap (the confirmed reuse successor's start only).
+  const next = successorPromotion(promotions, promotion, relations);
+  const reuse = reuseSuccessor(promotions, promotion, relations);
+  const [fromMs, confirmedFromMs] = startBand(promotion);
+  const cap = reuse ? startBand(reuse) : null;
+  const cutoffMs = Math.min(next ? startBand(next)[0] : Infinity, cap ? cap[0] : Infinity);
+  const kept = observations.filter((o) => Date.parse(o.observedAt) < cutoffMs);
+  const lastCompleteMs = kept.length ? Date.parse(kept.at(-1).observedAt) : null;
+  const eb = endBand(promotion);
+  let confirmedToMs = Infinity, toMs = Infinity, afterReason = "BOUNDARY_UNCONFIRMED";
+  if (eb) [confirmedToMs, toMs] = eb;
+  if (cap) { confirmedToMs = Math.min(confirmedToMs, cap[0]); toMs = Math.min(toMs, cap[1]); }
+  if (!eb && !cap && promotion.endState === "ENDED_TIME_UNCONFIRMED") {
+    confirmedToMs = Math.max(confirmedFromMs, lastCompleteMs ?? -Infinity);
+    afterReason = "END_TIME_UNCONFIRMED";
+  }
+  confirmedToMs = Math.max(confirmedToMs, confirmedFromMs);
+  const { segments: raw, ignored } = membershipSegments({ observations, evidence, fromMs, toMs, cutoffMs });
+  let segments = null;
+  if (raw) {
+    segments = cut(cut(raw, confirmedFromMs), confirmedToMs).map(withReasons)
+      .map((s) => (s.to <= confirmedFromMs ? demote(s, "BOUNDARY_UNCONFIRMED") : s.from >= confirmedToMs ? demote(s, afterReason) : s));
+    for (const q of promotions.filter((x) => sharesRoot(promotion, x) && !relationOf(relations, promotionId, x.promotionId))) {
+      // q may run from its start to its end, or to its own confirmed reuse successor's start (it cannot run past it).
+      const qReuse = reuseSuccessor(promotions, q, relations);
+      const qFrom = startBand(q)[0], qTo = Math.min(endBand(q)?.[1] ?? Infinity, qReuse ? startBand(qReuse)[1] : Infinity);
+      const qProducts = new Set([...membersOf(q.promotionId).flatMap((o) => [...o.members]),
+        ...(latestMembershipEvidence(db, q.promotionId)?.members || []).map((m) => String(m.productNo))]);
+      segments = cut(cut(segments, qFrom), qTo).map((s) => (s.from >= qFrom && s.to <= qTo ? demote(s, "RELATION_UNVERIFIED", qProducts) : s));
+    }
+  }
+  return { ...view, successor: next ? { promotionId: next.promotionId, name: next.name, startDate: next.startDate, startAt: next.startAt, relation: next.relation } : null,
+    fromMs, toMs, cutoffMs, confirmedFromMs, confirmedToMs,
+    attributionCap: cap ? { at: isoOrNull(cap[0]), precision: reuse.startAt ? "TIME" : "DAY", basis: "REUSED_SUCCESSOR_START", successorId: reuse.promotionId } : null,
+    lastCompleteAt: isoOrNull(lastCompleteMs), segments, ignoredObservations: ignored };
 }
 
 // ---- banners and results -----------------------------------------------------------------------------------------
@@ -421,7 +636,7 @@ export function promotionDetail(db, promotionId, nowMs) {
   const promotion = getPromotion(db, promotionId);
   if (!promotion) return null;
   const today = kstDay(nowMs);
-  const { status, endOpen } = promotionStatus(promotion, today);
+  const { status, endOpen } = promotionStatus(promotion, today, nowMs);
   const history = membershipHistory(db, promotionId);
   const categories = db.prepare("SELECT category_no, parent_no, name, depth, first_seen_at, last_seen_at FROM promotion_categories WHERE promotion_id = ? ORDER BY depth, category_no")
     .all(promotionId).map((c) => ({ categoryNo: c.category_no, parentNo: c.parent_no, name: c.name, depth: c.depth, firstSeenAt: c.first_seen_at, lastSeenAt: c.last_seen_at }));
@@ -432,7 +647,8 @@ export function promotionDetail(db, promotionId, nowMs) {
     .map((r) => ({ point: r.point, metricBasis: r.metric_basis, calcVersion: r.calc_version, revision: r.revision, asOf: r.as_of, periodSince: r.period_since,
       periodUntil: r.period_until, completeness: r.completeness, unverified: JSON.parse(r.unverified), payload: JSON.parse(r.payload) }));
   const policy = observationPolicy(promotion, nowMs, history.lastObservation?.at ?? null);
-  const reusedBy = categoryReusedBy(listPromotions(db), promotion, today);
+  const promotions = listPromotions(db), relations = listRelations(db);
+  const reusedBy = categoryReusedBy(promotions, promotion, nowMs, relations);
   const evidence = latestMembershipEvidence(db, promotionId);
   const membershipState = !history.firstCompleteAt ? "NOT_OBSERVED"
     : promotion.startDate && kstDay(Date.parse(history.firstCompleteAt)) > promotion.startDate ? "HISTORY_MISSING_BEFORE_FIRST_OBSERVATION" : "OBSERVED";
@@ -440,15 +656,18 @@ export function promotionDetail(db, promotionId, nowMs) {
     : history.lastObservation.completeness !== "COMPLETE" ? "INCOMPLETE"
       : policy.everyMs !== null && nowMs - Date.parse(history.lastCompleteAt) > 2 * policy.everyMs ? "STALE" : "COMPLETE";
   return {
-    promotion: { ...promotion, status, endOpen },
-    defaultPeriod: defaultPeriod(promotion, today),
+    promotion: { ...promotion, status, endOpen, operationState: promotionEndState(promotion, status) },
+    defaultPeriod: defaultPeriod(promotion, today, nowMs),
+    relations: promotionRelations(promotions, relations, promotion),
     states: {
       period: promotion.startDate ? (promotion.endDate ? "CONFIRMED" : "END_UNCONFIRMED") : "UNCONFIRMED",
+      startPrecision: promotion.startPrecision, endPrecision: promotion.endPrecision,
       membership: membershipState,
       membershipHistoryFrom: history.firstCompleteAt,
       collection: collectionState,
       // STEP 02-B: a later promotion on the same root has started, so this one is no longer observed.
-      categoryReusedBy: reusedBy ? { promotionId: reusedBy.promotionId, name: reusedBy.name, startDate: reusedBy.startDate } : null
+      // STEP 02-F-R-4: relation REUSED, or UNVERIFIED (the category may already show the later promotion's products).
+      categoryReusedBy: reusedBy ? { promotionId: reusedBy.promotionId, name: reusedBy.name, startDate: reusedBy.startDate, relation: reusedBy.relation } : null
     },
     evidence: evidence && { importedAt: evidence.importedAt, sourceName: evidence.sourceName, sourceSha256: evidence.sourceSha256, note: evidence.note,
       memberCount: evidence.memberCount, byConfidence: evidence.byConfidence, byEvidence: evidence.byEvidence },
@@ -465,6 +684,7 @@ export function promotionList(db, nowMs) {
   return listPromotions(db).map((p) => {
     const d = promotionDetail(db, p.promotionId, nowMs);
     return { promotionId: p.promotionId, name: p.name, rootCategoryNo: p.rootCategoryNo, startDate: p.startDate, endDate: p.endDate, operationType: p.operationType,
+      startAt: p.startAt, endAt: p.endAt, endState: p.endState, operationState: d.promotion.operationState,
       status: d.promotion.status, endOpen: d.promotion.endOpen, defaultPeriod: d.defaultPeriod, states: d.states };
   }).sort((a, b) => order[a.status] - order[b.status] || String(b.startDate ?? "").localeCompare(String(a.startDate ?? "")));
 }

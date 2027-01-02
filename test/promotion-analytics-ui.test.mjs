@@ -50,7 +50,9 @@ const PI_IDS = ["promotionSummaryName", "promotionSummaryStatusBadge", "promotio
   "promotionSummaryTopBrandsList", "promotionSummaryProductsBlock", "promotionSummaryTopProductsList", "promotionSelectorTriggerLabel", "promotionSelectorList",
   "promotionSelectorDropdown", "promotionSelectorTrigger", "promotionSinceInput", "promotionUntilInput", "promotionSummaryBasisNote",
   "promotionRegistryMeta", "promotionRegistryNotice", "promotionRegistryAdminBody",
-  "prRegName", "prRegCategory", "prRegStart", "prRegEnd", "prRegNote", "prRegType", "prPerStart", "prPerEnd", "prAcknowledge"];
+  "prRegName", "prRegCategory", "prRegStart", "prRegEnd", "prRegNote", "prRegType", "prPerStart", "prPerEnd", "prAcknowledge",
+  // STEP 02-F-R-4
+  "prRegStartTime", "prRegEndTime", "prRegEndState", "prPerStartTime", "prPerEndTime", "prPerEndState", "prRelOther", "prRelType", "prRelSuccessor", "prRelSource"];
 // STEP 03-D-E: registry reads go to `registry` (default: no store yet, as in production today), writes to `post`.
 const NO_STORE = () => ({ ok: false, error: "STORE_UNAVAILABLE", data: null });
 function loadPromotion(search, respond, { registry = NO_STORE, post = async () => ({ error: "no post" }) } = {}) {
@@ -362,7 +364,7 @@ test("registry: selector in registry order with status labels; a registered star
   assert.equal(ui.url.search, "?promotion=merry-samplas-471");
   assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "진행 중");
   const meta = ui.nodes["#promotionRegistryMeta"].innerHTML;
-  for (const text of ["기획전 기간 2026-12-17 ~ 종료일 미정", "기간 출처 DIRECTOR (Marketing OS)", "소속 기준 기획전 소속 이력(주문 시점)", "마지막 수집 2026-12-28 03:00 UTC", "최근 수집 완료"]) assert.ok(meta.includes(text), text);
+  for (const text of ["기획전 기간 2026-12-17(시각 미확인) ~ 종료일 미정", "기간 출처 DIRECTOR (Marketing OS)", "소속 기준 기획전 소속 이력(주문 시점)", "마지막 수집 2026-12-28 03:00 UTC", "최근 수집 완료"]) assert.ok(meta.includes(text), text);
   const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
   for (const text of ["PC 배너", "pc:471:MS1216W.png", "MOBILE 배너", "mobile:471:MS1216M.jpg", "15001", "확인 대기", "COUNT_MISMATCH", "저장된 확정 성과 없음", "THE DINNER PARTY(472)", "신규 기획전 등록", "기간 수정 · MERRY SAMPLAS", "현재 상품 120개 (연속 확인 전)"]) assert.ok(panel.includes(text), text);
   assert.match(html, /<details id="promotionRegistryAdmin" class="section-block director-more">/, "collapsed by default (no open attribute)");
@@ -449,13 +451,14 @@ test("DIRECTOR writes: preview first, then an explicit confirm of the previewed 
   await ui.promotionRegistryAction("confirm-register");
   assert.equal(ui.posts.length, 0, "no confirm without a preview");
   await ui.promotionRegistryAction("preview-register");
-  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions", { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD" }]);
+  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions", { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD",
+    startTime: "", endTime: "", endState: "OPEN" }]); // STEP 02-F-R-4: no time entered = date only (sent empty, never a made-up time)
   const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
   assert.match(panel, /미리보기 · 아직 저장되지 않았습니다[\s\S]*merry-two-471[\s\S]*같은 카테고리·기간 중첩[\s\S]*id="prAcknowledge"[\s\S]*위 내용으로 등록/);
   // Confirm without the checkbox: the server refuses; the preview stays for a second try.
   answers.push(() => ({ ok: false, error: "WARNINGS_NOT_ACKNOWLEDGED", preview: true, data: previewData }));
   await ui.promotionRegistryAction("confirm-register");
-  assert.deepEqual(ui.posts[1][1], { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD", previewToken: "t1", confirm: true });
+  assert.deepEqual(ui.posts[1][1], { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD", startTime: "", endTime: "", endState: "OPEN", previewToken: "t1", confirm: true });
   assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /경고 확인란을 선택한 뒤 다시 확정하세요/);
   ui.nodes["#prAcknowledge"].checked = true;
   let release;
@@ -479,11 +482,11 @@ test("DIRECTOR period edit sends the revision it showed; a revision conflict rel
   ui.nodes["#prPerEnd"].value = "2026-12-31";
   answers.push(() => ({ ok: true, preview: true, data: { ...detailOf({ ...LIST[0], endDate: "2026-12-31" }), before: { ...LIST[0], revision: 3 }, warnings: [], previewToken: "p1" } }));
   await ui.promotionRegistryAction("preview-period");
-  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions/merry-samplas-471/period", { startDate: "2026-12-17", endDate: "2026-12-31", expectedRevision: 3 }]);
-  assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /변경 전 기간[\s\S]*2026-12-17 ~ 종료일 미정[\s\S]*2026-12-17 ~ 2026-12-31[\s\S]*위 기간으로 수정/);
+  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions/merry-samplas-471/period", { startDate: "2026-12-17", endDate: "2026-12-31", expectedRevision: 3, startTime: "", endTime: "", endState: "OPEN" }]);
+  assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /변경 전 기간[\s\S]*2026-12-17\(시각 미확인\) ~ 종료일 미정[\s\S]*2026-12-17\(시각 미확인\) ~ 2026-12-31\(시각 미확인\)[\s\S]*위 기간으로 수정/);
   answers.push(() => ({ ok: false, error: "REVISION_CONFLICT", message: "changed" }));
   await ui.promotionRegistryAction("confirm-period");
-  assert.deepEqual(ui.posts[1][1], { startDate: "2026-12-17", endDate: "2026-12-31", expectedRevision: 3, previewToken: "p1", confirm: true });
+  assert.deepEqual(ui.posts[1][1], { startDate: "2026-12-17", endDate: "2026-12-31", expectedRevision: 3, startTime: "", endTime: "", endState: "OPEN", previewToken: "p1", confirm: true });
   assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /다른 곳에서 먼저 수정했습니다[\s\S]*REVISION_CONFLICT/);
   assert.doesNotMatch(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /위 기간으로 수정/, "the stale preview is gone");
   const code = piBlock.replace(/^\s*\/\/.*$/gm, "");
@@ -598,4 +601,70 @@ test("STEP 02-B-R-2: the registration form offers the operation type (FIXED_PERI
   ui.nodes["#prRegType"].value = "";
   await ui.promotionRegistryAction("preview-register");
   assert.equal(posts[1].operationType, "FIXED_PERIOD", "no choice sends the default");
+});
+
+// ---- STEP 02-F-R-4: exact times, end state, relations, per-reason unverified sales ----
+test("STEP 02-F-R-4: an ended promotion with an unknown end reads 종료 · 종료 시각 미확인 (never active); dates without a time say so; times are KST", async () => {
+  const merry = { ...reg("merry-samplas-471", "MERRY SAMPLAS", 471, "ENDED", "2026-12-17", null), endState: "ENDED_TIME_UNCONFIRMED", operationState: "ENDED_TIME_UNCONFIRMED", operationType: "FIXED_PERIOD" };
+  const ny = { ...reg("new-year-2027-471", "NEW YEAR 2027", 471, "ACTIVE", "2026-12-31", null), startAt: "2026-12-31T04:00:00.000Z", endState: "OPEN", operationState: "OPEN", operationType: "FIXED_PERIOD" };
+  const relations = [{ promotionId: "new-year-2027-471", name: "NEW YEAR 2027", relation: "UNVERIFIED", revision: 5, source: null, confirmedBy: null, confirmedAt: null }];
+  const ui = loadPromotion("?promotion=merry-samplas-471", () => summary, { registry: registryOk([ny, merry], { "merry-samplas-471": { relations } }) });
+  await ui.renderPromotionSummaryView();
+  assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /MERRY SAMPLAS <span class="muted">종료 · 종료 시각 미확인<\/span>/);
+  assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /NEW YEAR 2027 <span class="muted">진행 중<\/span>/);
+  assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "종료 · 종료 시각 미확인");
+  const meta = ui.nodes["#promotionRegistryMeta"].innerHTML;
+  assert.ok(meta.includes("기획전 기간 2026-12-17(시각 미확인) ~ 종료(종료 시각 미확인)"), meta);
+  const notice = ui.nodes["#promotionRegistryNotice"].innerHTML;
+  assert.match(notice, /NEW YEAR 2027과의 관계가 확인되지 않았습니다/);
+  assert.match(notice, /종료 시각이 확인되지 않았습니다/);
+  const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
+  assert.match(panel, /<input type="time" id="prPerStartTime" value="">/, "no time invented for a date-only start");
+  assert.match(panel, /<option value="ENDED_TIME_UNCONFIRMED" selected>종료 · 종료 시각 미확인<\/option>/);
+  assert.match(panel, /같은 카테고리 기획전 관계 · MERRY SAMPLAS[\s\S]*관계 미확인 \(UNVERIFIED\)/);
+  const nyUi = loadPromotion("?promotion=new-year-2027-471&since=2026-12-20&until=2026-12-28", () => summary, { registry: registryOk([ny, merry]) });
+  await nyUi.renderPromotionSummaryView();
+  assert.ok(nyUi.nodes["#promotionRegistryMeta"].innerHTML.includes("2026-12-31 13:00 KST ~ 종료일 미정"));
+  assert.match(nyUi.nodes["#promotionRegistryAdminBody"].innerHTML, /<input type="time" id="prPerStartTime" value="13:00">/);
+});
+
+test("STEP 02-F-R-4: relation preview sends both revisions and the source; the confirm resends only the previewed payload with its token", async () => {
+  const merry = { ...reg("merry-samplas-471", "MERRY SAMPLAS", 471, "ENDED", "2026-12-17", null), endState: "ENDED_TIME_UNCONFIRMED", operationState: "ENDED_TIME_UNCONFIRMED", operationType: "FIXED_PERIOD" };
+  const ny = { ...reg("new-year-2027-471", "NEW YEAR 2027", 471, "ACTIVE", "2026-12-31", null), startAt: "2026-12-31T04:00:00.000Z", operationType: "FIXED_PERIOD" };
+  const relations = [{ promotionId: "new-year-2027-471", name: "NEW YEAR 2027", relation: "UNVERIFIED", revision: 5 }];
+  const answers = [];
+  const ui = loadPromotion("?promotion=merry-samplas-471", () => summary, { registry: registryOk([ny, merry], { "merry-samplas-471": { relations } }), post: async (path, payload) => answers.shift()(path, payload) });
+  await ui.renderPromotionSummaryView();
+  Object.assign(ui.nodes["#prRelOther"], { value: "new-year-2027-471" });
+  Object.assign(ui.nodes["#prRelType"], { value: "REUSED" });
+  Object.assign(ui.nodes["#prRelSuccessor"], { value: "other" });
+  Object.assign(ui.nodes["#prRelSource"], { value: "온라인 MD 확인 (테스트)" });
+  const after = [{ ...relations[0], relation: "REUSED", role: "SUCCESSOR", source: "온라인 MD 확인 (테스트)" }];
+  answers.push(() => ({ ok: true, preview: true, data: { ...detailOf(merry), relations: after, relationBefore: "UNVERIFIED", related: { promotionId: "new-year-2027-471", name: "NEW YEAR 2027" }, warnings: [], previewToken: "r1" } }));
+  await ui.promotionRegistryAction("preview-relation");
+  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions/merry-samplas-471/relation",
+    { relatedId: "new-year-2027-471", relation: "REUSED", successorId: "new-year-2027-471", source: "온라인 MD 확인 (테스트)", expectedRevision: 3, relatedExpectedRevision: 5 }]);
+  const html = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
+  assert.match(html, /변경 전 관계[\s\S]*관계 미확인[\s\S]*변경 후 관계[\s\S]*카테고리 재사용 \(REUSED\)[\s\S]*후속 기획전[\s\S]*NEW YEAR 2027[\s\S]*귀속 상한이 됩니다[\s\S]*위 관계로 확정/);
+  answers.push(() => ({ ok: true, preview: false, data: { ...detailOf(merry), relations: after } }));
+  await ui.promotionRegistryAction("confirm-relation");
+  assert.deepEqual(ui.posts[1][1], { ...ui.posts[0][1], previewToken: "r1", confirm: true });
+});
+
+test("STEP 02-F-R-4: the basis note lists unverified sales by reason, the attribution cap apart from the end, last read and order basis", async () => {
+  const history = { ...summary, categoryNo: 471, promotionId: "merry-samplas-471", ordersBasis: "CACHE", ordersReadAt: null,
+    period: { requested: { since: "2026-12-15", until: "2027-01-02" }, promotion: { startDate: "2026-12-17", endDate: null }, effective: { since: "2026-12-17", until: "2026-12-31" },
+      attributionCap: { at: "2026-12-31T04:00:00.000Z", precision: "TIME", basis: "REUSED_SUCCESSOR_START" }, confirmedFrom: "2026-12-17T15:00:00.000Z", confirmedUntil: "2026-12-31T04:00:00.000Z" },
+    relations: [{ promotionId: "x-471", name: "X", relation: "INDEPENDENT" }],
+    productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 65800, unverified: ["BOUNDARY_UNCONFIRMED", "RELATION_UNVERIFIED"],
+      byBasis: { OBSERVED_HISTORY: { amount: 0, quantity: 0, orderCount: 0 }, RESTORED_EVIDENCE: { amount: 65800, quantity: 2, orderCount: 2 },
+        UNVERIFIED: { amount: 13000, quantity: 2, productNos: ["1"], byReason: { BOUNDARY_UNCONFIRMED: { amount: 3000, quantity: 1, orderCount: 1 }, RELATION_UNVERIFIED: { amount: 10000, quantity: 1, orderCount: 1 }, END_TIME_UNCONFIRMED: { amount: 0, quantity: 0, orderCount: 0 } } } } },
+    membership: { basis: "REGISTERED_HISTORY", lastCompleteAt: null, segments: [] } };
+  const ui = loadPromotion("?promotion=merry-samplas-471&since=2026-12-15&until=2026-12-28", () => history, { registry: registryOk() });
+  await ui.renderPromotionSummaryView();
+  const note = ui.nodes["#promotionSummaryBasisNote"].textContent;
+  for (const text of ["미확정 사유별(각 판매는 한 사유에만): 경계 날짜만 확인 3,000원(1개) · 기획전 관계 미확인 10,000원(1개)", "귀속 상한: 2026-12-31 13:00 KST", "종료일과는 별개",
+    "독립 운영 기획전(X)", "순매출로 합산하지 않습니다", "마지막 완전 소속 관측: 없음", "주문 기준: CACHE(저장 시각 미확인)"]) assert.ok(note.includes(text), text);
+  assert.ok(!note.includes("종료 시각 미확인 0원"), "a reason with no sale is not listed");
+  assert.match(ui.nodes["#promotionSummaryTierOne"].innerHTML, /부분 확인/, "never a total while anything is unverified");
 });
