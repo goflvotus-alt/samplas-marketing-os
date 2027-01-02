@@ -153,9 +153,9 @@ test("PARTIAL or unavailable promotion-product sales are never a total or 0, and
 });
 
 test("period: kept in the URL, sent to the API, and a bad period makes no request", async () => {
-  let ui = loadPromotion("?promotion=merry-samplas&since=2026-12-15&until=2026-12-25", () => ({ ...summary, categoryNo: 471 }));
+  let ui = loadPromotion("?promotion=online-garage&since=2026-12-15&until=2026-12-25", () => summary);
   await ui.renderPromotionSummaryView();
-  assert.deepEqual(ui.calls, ["/api/promotion/471/summary?since=2026-12-15&until=2026-12-25"]);
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-15&until=2026-12-25"]);
   assert.equal(ui.nodes["#promotionSinceInput"].value, "2026-12-15");
   assert.equal(ui.nodes["#promotionUntilInput"].max, "2026-12-28");
   for (const [search, message] of [["since=2026-12-20&until=2026-12-10", /시작일이 종료일보다 늦습니다/], ["since=2026-12-01&until=2026-12-29", /오늘 이후/], ["since=2026-02-30&until=2026-03-01", /YYYY-MM-DD/]]) {
@@ -169,15 +169,29 @@ test("period: kept in the URL, sent to the API, and a bad period makes no reques
   assert.match(html, /<form id="promotionPeriodForm"[\s\S]*type="date" id="promotionSinceInput"[\s\S]*type="date" id="promotionUntilInput"/);
 });
 
-test("437 is no longer offered but kept: an old ?promotion=irun-ssb link still opens it", async () => {
+test("437 is no longer offered but kept: an old ?promotion=irun-ssb link opens it, says the category is gone and requests nothing", async () => {
   const ui = loadPromotion("?promotion=irun-ssb", () => ({ ...summary, categoryNo: 437 }));
-  assert.deepEqual(ui.PROMOTION_SELECTABLE.map((e) => e.categoryNo), ["425", "471"], "ONLINE GARAGE and MERRY SAMPLAS; no NEW YEAR 2027 until its category exists");
+  assert.deepEqual(ui.PROMOTION_SELECTABLE.map((e) => e.categoryNo), ["425", "471"], "ONLINE GARAGE and MERRY SAMPLAS; no NEW YEAR 2027 until it is registered");
   assert.ok(ui.PROMOTION_CATALOG.some((e) => e.categoryNo === "437" && e.ended));
   await ui.renderPromotionSummaryView();
   assert.doesNotMatch(ui.nodes["#promotionSelectorList"].innerHTML, /irun-ssb|이런/);
-  assert.deepEqual(ui.calls, ["/api/promotion/437/summary?since=2026-12-01&until=2026-12-28"]);
+  assert.deepEqual(ui.calls, [], "no request for a deleted category, no other category's figures");
+  assert.equal(ui.nodes["#promotionSummaryName"].textContent, "이런 ㅅㅂ");
+  assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "종료 · 조회 불가");
+  assert.match(ui.nodes["#promotionSummaryStatusBanner"].innerHTML, /판매액은 미집계입니다[\s\S]*카테고리 437이 삭제되어[\s\S]*대신하지 않습니다/);
+  assert.doesNotMatch(ui.nodes["#promotionSummaryTierOne"].innerHTML + ui.nodes["#promotionSummaryTierTwo"].innerHTML, /0원/);
+  assert.equal(ui.url.search, "?promotion=irun-ssb", "not moved to another promotion");
 });
 
+test("STEP 02-F-R-2: MERRY SAMPLAS is kept in the list but its 471 figures are not shown while unregistered (471 is NEW YEAR's now)", async () => {
+  const ui = loadPromotion("?promotion=merry-samplas&since=2026-12-17&until=2026-12-28", () => ({ ...summary, categoryNo: 471 }));
+  await ui.renderPromotionSummaryView();
+  assert.deepEqual(ui.calls, [], "no current-category request for MERRY");
+  assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /class="active" data-promotion-id="merry-samplas"/);
+  assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "미집계");
+  assert.match(ui.nodes["#promotionSummaryStatusBanner"].innerHTML, /MERRY SAMPLAS 판매액은 미집계입니다[\s\S]*NEW YEAR 2027 기획전이 사용[\s\S]*집계하지 않습니다/);
+  assert.doesNotMatch(ui.nodes["#promotionSummaryTierOne"].innerHTML, /원/);
+});
 test("summary error is shown, no figures", async () => {
   const ui = loadPromotion("", () => ({ ok: false, error: "Cafe24 unavailable" }));
   await ui.renderPromotionSummaryView();
@@ -341,7 +355,9 @@ test("registry: selector in registry order with status labels; a registered star
   const order = ["MERRY SAMPLAS", "NEW YEAR TEST", "ONLINE GARAGE SALE", "OLD SALE"].map((n) => list.indexOf(n));
   assert.deepEqual([...order].sort((a, b) => a - b), order, "ACTIVE, UPCOMING, PERIOD_UNCONFIRMED, ENDED");
   assert.match(list, /MERRY SAMPLAS <span class="muted">진행 중[\s\S]*시작 전[\s\S]*기간 미확인[\s\S]*종료/);
-  assert.doesNotMatch(list, /ONLINE GARAGE<\/li>|이런/, "no built-in catalog names");
+  assert.match(list, /OLD SALE[\s\S]*data-promotion-id="online-garage"[^>]*>ONLINE GARAGE<\/li>/, "unregistered built-in ONLINE GARAGE after the registered ones, without a status label");
+  assert.equal((list.match(/MERRY SAMPLAS/g) || []).length, 1, "merry-samplas-471 is registered, so the built-in MERRY is not listed twice");
+  assert.doesNotMatch(list, /이런/, "ended built-in stays out of the selector");
   assert.deepEqual(ui.calls, ["/api/promotion/471/summary?since=2026-12-17&until=2026-12-28&promotionId=merry-samplas-471"], "default: the promotion's own start date");
   assert.equal(ui.url.search, "?promotion=merry-samplas-471");
   assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "진행 중");
@@ -373,7 +389,7 @@ test("registry states: ENDED without stored results is never shown as a confirme
   assert.match(ui.nodes["#promotionRegistryMeta"].innerHTML, /최근 수집 불완전/);
 });
 
-test("registry: only STORE_UNAVAILABLE falls back to the built-in list; an empty registry stays empty; auth, network and server errors show an error", async () => {
+test("registry: STORE_UNAVAILABLE and an empty registry both keep the built-in list; auth, network and server errors show an error", async () => {
   const fallback = loadPromotion("", () => summary);
   await fallback.renderPromotionSummaryView();
   assert.match(fallback.nodes["#promotionSelectorList"].innerHTML, /ONLINE GARAGE[\s\S]*MERRY SAMPLAS/);
@@ -383,11 +399,13 @@ test("registry: only STORE_UNAVAILABLE falls back to the built-in list; an empty
 
   const empty = loadPromotion("", () => summary, { registry: () => ({ ok: true, data: { promotions: [] } }) });
   await empty.renderPromotionSummaryView();
-  assert.deepEqual(empty.calls, [], "no promotion, no summary request");
-  assert.match(empty.nodes["#promotionSummaryStatusBanner"].innerHTML, /등록된 기획전이 없습니다/);
-  assert.match(empty.nodes["#promotionSelectorList"].innerHTML, /등록된 기획전이 없습니다/);
-  assert.doesNotMatch(empty.nodes["#promotionSelectorList"].innerHTML, /ONLINE GARAGE/);
+  assert.deepEqual(empty.calls, ["/api/promotion/425/summary?since=2026-12-01&until=2026-12-28"], "same built-in request as without a store (no promotionId)");
+  assert.match(empty.nodes["#promotionSelectorList"].innerHTML, /ONLINE GARAGE[\s\S]*MERRY SAMPLAS/);
+  assert.doesNotMatch(empty.nodes["#promotionSelectorList"].innerHTML, /<span class="muted">/, "no registry status label on a built-in entry");
+  assert.match(empty.nodes["#promotionRegistryNotice"].innerHTML, /기획전 원장 미등록/);
   assert.match(empty.nodes["#promotionRegistryAdminBody"].innerHTML, /신규 기획전 등록/);
+  assert.doesNotMatch(empty.nodes["#promotionRegistryAdminBody"].innerHTML, /상세를 불러오는 중|기간 수정 ·/, "no registry detail or period edit for a built-in entry");
+  assert.match(empty.nodes["#promotionSummaryTierOne"].innerHTML, /400,000원/, "ONLINE GARAGE figures as before");
 
   for (const answer of [{ ok: false, error: "UNAUTHORIZED", data: null }, { error: "응답 지연" }, { ok: false, error: "INTERNAL_ERROR", data: null }, { ok: false, error: "STORE_SCHEMA_MISMATCH", data: null }, { ok: true, data: {} }]) {
     const ui = loadPromotion("?promotion=online-garage", () => summary, { registry: () => answer });
@@ -398,19 +416,25 @@ test("registry: only STORE_UNAVAILABLE falls back to the built-in list; an empty
     assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /등록·수정을 할 수 없습니다/);
   }
 });
-
-test("registry: old ?promotion= links open the promotion on the same root category and keep the URL and the date filter", async () => {
-  const ui = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk() });
+test("registry: an old ?promotion= link follows its explicit registry id, never the category number, and keeps the URL and the date filter", async () => {
+  // online-garage-sale-425 shares category 425 but is another promotion: the old link keeps the built-in ONLINE GARAGE.
+  const other = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk() });
+  await other.renderPromotionSummaryView();
+  assert.deepEqual(other.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20"], "built-in request, no promotionId");
+  assert.equal(other.nodes["#promotionSummaryName"].textContent, "ONLINE GARAGE");
+  assert.match(other.nodes["#promotionSelectorList"].innerHTML, /class="active" data-promotion-id="online-garage"/);
+  // Registered under the id the registry derives (online-garage-425): the old link opens it, URL unchanged.
+  const garage = { ...reg("online-garage-425", "ONLINE GARAGE", 425, "PERIOD_UNCONFIRMED", null, null), operationType: "EVERGREEN" };
+  const ui = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk([...LIST, garage]) });
   await ui.renderPromotionSummaryView();
-  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20&promotionId=online-garage-sale-425"]);
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20&promotionId=online-garage-425"]);
   assert.equal(ui.url.search, "?promotion=online-garage&since=2026-12-05&until=2026-12-20", "URL unchanged");
-  assert.equal(ui.nodes["#promotionSummaryName"].textContent, "ONLINE GARAGE SALE");
-  assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /class="active" data-promotion-id="online-garage-sale-425"/);
+  assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /class="active" data-promotion-id="online-garage-425"/);
+  assert.equal((ui.nodes["#promotionSelectorList"].innerHTML.match(/>ONLINE GARAGE </g) || []).length, 1, "listed once (registered), not again as a built-in");
   const own = loadPromotion("?promotion=merry-samplas-471&since=2026-12-20&until=2026-12-25", () => summary, { registry: registryOk() });
   await own.renderPromotionSummaryView();
   assert.deepEqual(own.calls, ["/api/promotion/471/summary?since=2026-12-20&until=2026-12-25&promotionId=merry-samplas-471"], "a date filter in the URL wins over the registered period");
 });
-
 test("DIRECTOR writes: preview first, then an explicit confirm of the previewed payload; warnings need the checkbox; one request at a time", async () => {
   const answers = [];
   const post = async (path, payload) => answers.shift()?.(path, payload) ?? { error: "unexpected" };
@@ -502,35 +526,34 @@ test("DIRECTOR writes: a 409 with a fresh preview voids the old approval, shows 
   assert.doesNotMatch(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /위 내용으로 등록/);
 });
 
-test("old links: one promotion on the category opens it; two or more ask the user (name, period, status) and keep the date filter; picking uses the registry id", async () => {
-  const two = [...LIST, reg("garage-winter-425", "GARAGE WINTER", 425, "ACTIVE", "2026-12-10", "2027-01-10")];
-  const ui = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk(two) });
-  await ui.renderPromotionSummaryView();
-  assert.deepEqual(ui.calls, [], "no promotion is guessed, so no summary request");
-  const banner = ui.nodes["#promotionSummaryStatusBanner"].innerHTML;
-  assert.match(banner, /이 주소에 해당하는 기획전이 2개입니다/);
-  assert.match(banner, /href="\/\?promotion=garage-winter-425&amp;since=2026-12-05&amp;until=2026-12-20[^"]*"[^>]*>GARAGE WINTER<\/a> \(2026-12-10 ~ 2027-01-10, 진행 중\)/);
-  assert.match(banner, /href="\/\?promotion=online-garage-sale-425&amp;since=2026-12-05&amp;until=2026-12-20[^"]*"[^>]*>ONLINE GARAGE SALE<\/a> \(기간 미확인, 기간 미확인\)/);
-  assert.equal(ui.nodes["#promotionSummaryName"].textContent, "기획전을 선택하세요");
-  assert.doesNotMatch(ui.nodes["#promotionSelectorList"].innerHTML, /class="active"/, "nothing pre-selected");
-  assert.equal(ui.url.search, "?promotion=online-garage&since=2026-12-05&until=2026-12-20", "URL and dates unchanged");
-  // The registry id picked from the list (or the link) opens that promotion with the same dates.
-  const picked = loadPromotion("?promotion=garage-winter-425&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk(two) });
-  await picked.renderPromotionSummaryView();
-  assert.deepEqual(picked.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20&promotionId=garage-winter-425"]);
-  assert.equal(picked.nodes["#promotionSummaryName"].textContent, "GARAGE WINTER");
-  // Status changes do not make an old link silently switch: still two candidates when one has ended.
-  const ended = two.map((p) => (p.promotionId === "garage-winter-425" ? { ...p, status: "ENDED" } : p));
-  const later = loadPromotion("?promotion=online-garage", () => summary, { registry: registryOk(ended) });
-  await later.renderPromotionSummaryView();
-  assert.deepEqual(later.calls, []);
-  assert.match(later.nodes["#promotionSummaryStatusBanner"].innerHTML, /2개입니다[\s\S]*GARAGE WINTER<\/a> \(2026-12-10 ~ 2027-01-10, 종료\)/);
-  // Store missing: old built-in fallback unchanged.
-  const fallback = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary);
-  await fallback.renderPromotionSummaryView();
-  assert.deepEqual(fallback.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20"]);
+test("STEP 02-F-R-2: MERRY and NEW YEAR share 471 but stay apart; an unknown id is reported, never replaced by the first promotion", async () => {
+  const both = [reg("merry-samplas-471", "MERRY SAMPLAS", 471, "ACTIVE", "2026-12-17", null), reg("new-year-2027-471", "NEW YEAR 2027", 471, "ACTIVE", "2026-12-31", null),
+    { ...reg("online-garage-425", "ONLINE GARAGE", 425, "PERIOD_UNCONFIRMED", null, null), operationType: "EVERGREEN" }];
+  const merry = loadPromotion("?promotion=merry-samplas&since=2026-12-17&until=2026-12-28", () => summary, { registry: registryOk(both) });
+  await merry.renderPromotionSummaryView();
+  assert.deepEqual(merry.calls, ["/api/promotion/471/summary?since=2026-12-17&until=2026-12-28&promotionId=merry-samplas-471"], "the old MERRY link opens MERRY, no chooser");
+  assert.equal(merry.nodes["#promotionSummaryName"].textContent, "MERRY SAMPLAS");
+  const list = merry.nodes["#promotionSelectorList"].innerHTML;
+  assert.match(list, /data-promotion-id="merry-samplas-471"[\s\S]*data-promotion-id="new-year-2027-471"/);
+  assert.equal((list.match(/MERRY SAMPLAS/g) || []).length, 1);
+  const year = loadPromotion("?promotion=new-year-2027-471", () => summary, { registry: registryOk(both) });
+  await year.renderPromotionSummaryView();
+  assert.ok(year.calls.every((c) => c.includes("promotionId=new-year-2027-471")), "NEW YEAR is read by its own id, never as MERRY");
+  assert.equal(year.nodes["#promotionSummaryName"].textContent, "NEW YEAR 2027");
+  for (const [search, registry] of [["?promotion=no-such-promotion", NO_STORE], ["?promotion=no-such-promotion", registryOk(both)], ["?promotion=merry-samplas-999", () => ({ ok: true, data: { promotions: [] } })]]) {
+    const ui = loadPromotion(search, () => summary, { registry });
+    await ui.renderPromotionSummaryView();
+    assert.deepEqual(ui.calls, [], search);
+    assert.equal(ui.url.search, search, "URL unchanged, not moved to ONLINE GARAGE");
+    assert.equal(ui.nodes["#promotionSummaryName"].textContent, "기획전을 찾을 수 없습니다");
+    assert.match(ui.nodes["#promotionSummaryStatusBanner"].innerHTML, /찾을 수 없습니다[\s\S]*다른 기획전으로 바꾸어 표시하지 않습니다/);
+    assert.doesNotMatch(ui.nodes["#promotionSelectorList"].innerHTML, /class="active"/);
+  }
+  const irun = loadPromotion("?promotion=irun-ssb", () => summary, { registry: registryOk(both) });
+  await irun.renderPromotionSummaryView();
+  assert.deepEqual(irun.calls, []);
+  assert.equal(irun.nodes["#promotionSummaryName"].textContent, "이런 ㅅㅂ", "not ONLINE GARAGE");
 });
-
 test("STEP 02-B: a registered promotion shows the history basis, each basis amount, unverified sales apart, reuse and the clipped period", async () => {
   const history = { ...summary, categoryNo: 471, promotionId: "merry-samplas-471",
     period: { requested: { since: "2026-12-15", until: "2026-12-28" }, promotion: { startDate: "2026-12-17", endDate: "2026-12-28" }, effective: { since: "2026-12-17", until: "2026-12-28" } },
