@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   initRegistryStore, openRegistryStore, openRegistryStoreReadOnly, registryStorePath, registerPromotion, recordMembershipObservation, membershipSegments,
-  promotionMembershipTimeline, importMembershipEvidence, getPromotion, startCollectionRun, finishCollectionRun, latestMembershipEvidence, membershipHistory, promotionDetail, RegistryError, SCHEMA_VERSION
+  promotionMembershipTimeline, importMembershipEvidence, getPromotion, startCollectionRun, finishCollectionRun, latestMembershipEvidence, membershipHistory, promotionDetail, RegistryError, SCHEMA_VERSION,
+  setPromotionRelation
 } from "../scripts/promotion-registry.mjs";
 import { pickJob } from "../scripts/promotion-registry-scheduler.mjs";
 import { runImport } from "../scripts/promotion-registry-import-evidence.mjs";
@@ -81,7 +82,9 @@ test("sales: orders before the start and after the end are left out; the same pr
 
 test("category reuse: later observations of the reused category never enter the earlier promotion; its history and sales stay the same", () => {
   const { db } = fresh();
-  registerPromotion(db, { promotionId: "merry-samplas-471", name: "MERRY SAMPLAS", rootCategoryNo: 471, startDate: "2026-12-17", periodSource: "TEST" }, who); // end not confirmed
+  // STEP 02-F-R-5-R: an exact start, so the two reads on 12-17 give MERRY a confirmed span (a date-only start day is
+  // BOUNDARY_UNCONFIRMED as a whole and would leave nothing to check). End not confirmed.
+  registerPromotion(db, { promotionId: "merry-samplas-471", name: "MERRY SAMPLAS", rootCategoryNo: 471, startDate: "2026-12-17", startAt: "2026-12-17T00:00:00+09:00", periodSource: "TEST" }, who);
   registerPromotion(db, { promotionId: "new-year-2027-471", name: "NEW YEAR 2027", rootCategoryNo: 471, startDate: "2027-01-01", periodSource: "TEST" }, who);
   for (const at of ["2026-12-17T00:00:00Z", "2026-12-17T03:00:00Z"]) observe(db, "merry-samplas-471", at, [1, 2]);
   const orders = [order("m", "2026-12-17T10:00:00", 20000, [item(1, 20000)]), order("n", "2027-01-01T10:00:00", 50000, [item(3, 50000)])];
@@ -94,8 +97,11 @@ test("category reuse: later observations of the reused category never enter the 
   assert.equal(after.ignoredObservations, 2);
   assert.deepEqual(after.segments.map(sets), before.segments.map(sets), "membership before the reuse is unchanged");
   assert.deepEqual(sales(orders, after.segments), salesBefore);
-  // STEP 02-F-R-4-R: both reads fall in the date-only start day, so MERRY has no confirmed span: products are null, not [].
-  assert.ok(!(sales(orders, after.segments).products || []).some((p) => p.productNo === "3"), "a NEW YEAR product never counts for MERRY");
+  const merry = sales(orders, after.segments);
+  assert.equal(merry.productSales.status, "COMPLETE");
+  assert.deepEqual(merry.products.map((p) => [p.productNo, p.productSalesAmount]), [["1", 20000]], "the 12-17 sale between the two reads is MERRY's");
+  assert.equal(merry.productSales.byBasis.OBSERVED_HISTORY.amount, 20000);
+  assert.ok(!merry.products.some((p) => p.productNo === "3"), "a NEW YEAR product never counts for MERRY");
   assert.equal(after.successor.promotionId, "new-year-2027-471");
   // Scheduler: MERRY (ACTIVE, no end date) is no longer picked once NEW YEAR has started; NEW YEAR is.
   const jan2 = Date.parse("2027-01-02T03:00:00Z");
@@ -105,6 +111,19 @@ test("category reuse: later observations of the reused category never enter the 
   assert.deepEqual(pickJob(db, Date.parse("2026-12-30T03:00:00Z")), { kind: "MEMBERSHIP", promotionId: "merry-samplas-471" }, "before the NEW YEAR start MERRY is read");
   assert.equal(promotionDetail(db, "merry-samplas-471", Date.parse("2027-01-02T03:00:00Z")).states.categoryReusedBy.promotionId, "new-year-2027-471");
   assert.equal(promotionDetail(db, "merry-samplas-471", Date.parse("2026-12-30T03:00:00Z")).states.categoryReusedBy, null, "before the NEW YEAR start");
+  // Attribution cap: without a confirmed reuse a later MERRY product sale is unverified for MERRY; with REUSED it is
+  // past the cap (the NEW YEAR start day, date only) and not MERRY's at all. The confirmed figure stays 20,000.
+  const late = order("late", "2027-01-02T10:00:00", 7000, [item(1, 7000)]);
+  const uncapped = sales([...orders, late], after.segments);
+  assert.deepEqual(uncapped.productSales.byBasis.UNVERIFIED.byReason, { MEMBERSHIP_AFTER_LAST_OBSERVATION: { amount: 7000, quantity: 1, orderCount: 1 } });
+  setPromotionRelation(db, "merry-samplas-471", { relatedId: "new-year-2027-471", relation: "REUSED", successorId: "new-year-2027-471", source: "test" },
+    { ...who, expectedRevision: getPromotion(db, "merry-samplas-471").revision, relatedExpectedRevision: getPromotion(db, "new-year-2027-471").revision });
+  const capped = promotionMembershipTimeline(db, "merry-samplas-471");
+  assert.equal(capped.attributionCap.at, "2026-12-31T15:00:00.000Z");
+  const merryCapped = sales([...orders, late], capped.segments);
+  assert.equal(merryCapped.productSales.confirmedSubtotal, 20000);
+  assert.equal(merryCapped.productSales.byBasis.UNVERIFIED.amount, 0, "the 01-02 sale is after the cap: not MERRY's, not even unverified");
+  assert.equal(capped.ignoredObservations, 2);
 });
 
 test("sales: unverified membership is reported apart and never in the confirmed figures; restored evidence is its own basis", () => {

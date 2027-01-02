@@ -475,6 +475,12 @@ export function successorPromotion(promotions, promotion, relations = []) {
     .sort((a, b) => startBand(a.q)[0] - startBand(b.q)[0]);
   return later[0] ? { ...later[0].q, relation: later[0].r ? "REUSED" : "UNVERIFIED" } : null;
 }
+// STEP 02-F-R-5-R: the promotion this one handed its category to by a confirmed REUSED relation (at most one). The
+// attribution cap comes from it alone: an UNVERIFIED or INDEPENDENT promotion starting in between never removes it.
+const reuseSuccessor = (promotions, promotion, relations) => {
+  const r = relations.find((x) => x.relation === "REUSED" && x.predecessorId === promotion.promotionId);
+  return r ? promotions.find((q) => q.promotionId === r.successorId) ?? null : null;
+};
 // From the successor's start the category may show its products: this promotion is not observed any more.
 export const categoryReusedBy = (promotions, promotion, nowMs, relations = []) => {
   const next = successorPromotion(promotions, promotion, relations);
@@ -560,10 +566,13 @@ export function promotionMembershipTimeline(db, promotionId) {
       byConfidence: evidence.byConfidence, byEvidence: evidence.byEvidence } };
   if (!promotion.startDate) return { ...view, successor: null, fromMs: null, toMs: null, cutoffMs: null, confirmedFromMs: null, confirmedToMs: null, attributionCap: null,
     lastCompleteAt: null, segments: null, ignoredObservations: 0 };
+  // Two separate limits: the observation cutoff (the first later promotion that may show its products in the category,
+  // REUSED or UNVERIFIED) and the attribution cap (the confirmed reuse successor's start only).
   const next = successorPromotion(promotions, promotion, relations);
+  const reuse = reuseSuccessor(promotions, promotion, relations);
   const [fromMs, confirmedFromMs] = startBand(promotion);
-  const cap = next?.relation === "REUSED" ? startBand(next) : null;
-  const cutoffMs = next ? startBand(next)[0] : Infinity;
+  const cap = reuse ? startBand(reuse) : null;
+  const cutoffMs = Math.min(next ? startBand(next)[0] : Infinity, cap ? cap[0] : Infinity);
   const kept = observations.filter((o) => Date.parse(o.observedAt) < cutoffMs);
   const lastCompleteMs = kept.length ? Date.parse(kept.at(-1).observedAt) : null;
   const eb = endBand(promotion);
@@ -582,8 +591,8 @@ export function promotionMembershipTimeline(db, promotionId) {
       .map((s) => (s.to <= confirmedFromMs ? demote(s, "BOUNDARY_UNCONFIRMED") : s.from >= confirmedToMs ? demote(s, afterReason) : s));
     for (const q of promotions.filter((x) => sharesRoot(promotion, x) && !relationOf(relations, promotionId, x.promotionId))) {
       // q may run from its start to its end, or to its own confirmed reuse successor's start (it cannot run past it).
-      const qNext = successorPromotion(promotions, q, relations);
-      const qFrom = startBand(q)[0], qTo = Math.min(endBand(q)?.[1] ?? Infinity, qNext?.relation === "REUSED" ? startBand(qNext)[1] : Infinity);
+      const qReuse = reuseSuccessor(promotions, q, relations);
+      const qFrom = startBand(q)[0], qTo = Math.min(endBand(q)?.[1] ?? Infinity, qReuse ? startBand(qReuse)[1] : Infinity);
       const qProducts = new Set([...membersOf(q.promotionId).flatMap((o) => [...o.members]),
         ...(latestMembershipEvidence(db, q.promotionId)?.members || []).map((m) => String(m.productNo))]);
       segments = cut(cut(segments, qFrom), qTo).map((s) => (s.from >= qFrom && s.to <= qTo ? demote(s, "RELATION_UNVERIFIED", qProducts) : s));
@@ -591,7 +600,7 @@ export function promotionMembershipTimeline(db, promotionId) {
   }
   return { ...view, successor: next ? { promotionId: next.promotionId, name: next.name, startDate: next.startDate, startAt: next.startAt, relation: next.relation } : null,
     fromMs, toMs, cutoffMs, confirmedFromMs, confirmedToMs,
-    attributionCap: cap ? { at: isoOrNull(cap[0]), precision: next.startAt ? "TIME" : "DAY", basis: "REUSED_SUCCESSOR_START", successorId: next.promotionId } : null,
+    attributionCap: cap ? { at: isoOrNull(cap[0]), precision: reuse.startAt ? "TIME" : "DAY", basis: "REUSED_SUCCESSOR_START", successorId: reuse.promotionId } : null,
     lastCompleteAt: isoOrNull(lastCompleteMs), segments, ignoredObservations: ignored };
 }
 

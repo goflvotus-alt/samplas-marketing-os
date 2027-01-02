@@ -274,6 +274,108 @@ test("third reuse, carried-over product: MERRY (capped by its confirmed reuse) d
   assert.deepEqual(productAmounts(spring), { 113: 4000, 300: 3000 });
 });
 
+// STEP 02-F-R-5-R: A -> B REUSED with other same-category promotions starting in between. A (exact start 01-01 10:00,
+// open, no end) has evidence 777 CONFIRMED / 888 UNCERTAIN and reads of 777 before C starts (one more, of 555, after).
+// C starts 01-05 10:00 (reads of 555), B 01-10 10:00 (reads of 777, the first exactly at its start).
+const A = "a-2027-471", B = "b-2027-471", C = "c-2027-471", C2 = "c2-2027-471", D = "d-2027-471";
+function reuseWithMiddle({ middle = "UNVERIFIED", second = false, bObserved = true, order: regOrder = [A, C, B] } = {}) {
+  const s = fresh();
+  const reg = { [A]: ["2027-01-01", "10"], [B]: ["2027-01-10", "10"], [C]: ["2027-01-05", "10"], [C2]: ["2027-01-07", "10"] };
+  for (const id of second ? [...regOrder, C2] : regOrder) registerPromotion(s.db, { promotionId: id, name: id, rootCategoryNo: 471, startDate: reg[id][0], startAt: `${reg[id][0]}T${reg[id][1]}:00:00+09:00`, periodSource: "T" }, who);
+  evidence(s.db, A, [777], [888]);
+  observe(s.db, A, "2027-01-02T03:00:00Z", [777]); observe(s.db, A, "2027-01-03T03:00:00Z", [777]); observe(s.db, A, "2027-01-06T03:00:00Z", [555]);
+  observe(s.db, C, "2027-01-05T03:00:00Z", [555]); observe(s.db, C, "2027-01-06T03:00:00Z", [555]);
+  if (second) observe(s.db, C2, "2027-01-07T03:00:00Z", [556]);
+  if (bObserved) { observe(s.db, B, "2027-01-10T01:00:00Z", [777]); observe(s.db, B, "2027-01-12T03:00:00Z", [777]); }
+  relate(s.db, A, B, "REUSED", B);
+  if (middle === "INDEPENDENT") relate(s.db, A, C, "INDEPENDENT");
+  return s;
+}
+const MIDDLE_ORDERS = [
+  order("obs", "2027-01-02T15:00:00", 1000, [item(777, 1000)]),
+  order("mixed", "2027-01-08T12:00:00", 2500, [item(777, 2000), item(888, 500)]),
+  order("before-b", "2027-01-10T09:59:59", 3000, [item(777, 3000)]),
+  order("at-b", "2027-01-10T10:00:00", 4000, [item(777, 4000)]),
+  order("after-b", "2027-01-10T10:00:01", 5000, [item(777, 5000)])
+];
+const MIDDLE_NOS = [555, 556, 777, 888];
+// For every order: each "promotion:product" that confirms one of its items. REUSED never lets an item count twice.
+const confirmedBy = (db, ids, orders = MIDDLE_ORDERS) => Object.fromEntries(orders.map((o) => [o.order_id,
+  ids.filter((id) => getPromotion(db, id)).flatMap((id) => (sales([o], promotionMembershipTimeline(db, id).segments, MIDDLE_NOS).products || []).map((p) => `${id}:${p.productNo}`))]));
+const EXPECTED_MIDDLE = { obs: [`${A}:777`], mixed: [`${A}:777`], "before-b": [`${A}:777`], "at-b": [`${B}:777`], "after-b": [`${B}:777`] };
+
+test("REUSED cap with a promotion in between: UNVERIFIED, INDEPENDENT, two of them or any registration order never drop it; no item confirmed twice", () => {
+  for (const opts of [{}, { middle: "INDEPENDENT" }, { second: true }, { order: [B, C, A] }, { order: [C, B, A] }]) {
+    const { db } = reuseWithMiddle(opts);
+    const label = JSON.stringify(opts);
+    const t = promotionMembershipTimeline(db, A);
+    assert.deepEqual(t.attributionCap, { at: "2027-01-10T01:00:00.000Z", precision: "TIME", basis: "REUSED_SUCCESSOR_START", successorId: B }, label);
+    assert.deepEqual(confirmedBy(db, [A, B, C, C2]), EXPECTED_MIDDLE, label);
+    // Observation cutoff is its own rule: C's start (UNVERIFIED) stops A's reads, INDEPENDENT does not.
+    assert.equal(t.ignoredObservations, opts.middle === "INDEPENDENT" ? 0 : 1, label);
+    assert.equal(t.successor.promotionId, opts.middle === "INDEPENDENT" ? B : C, label);
+    const a = sales(MIDDLE_ORDERS, t.segments, MIDDLE_NOS);
+    assert.deepEqual(productAmounts(a), { 777: 1000 + 2000 + 3000 }, label);
+    assert.deepEqual([a.productSales.byBasis.OBSERVED_HISTORY.amount, a.productSales.byBasis.RESTORED_EVIDENCE.amount], [1000, 5000], `${label}: the cap holds for observed and restored alike`);
+    assert.deepEqual(a.productSales.byBasis.UNVERIFIED.byReason, { MEMBERSHIP_AFTER_LAST_OBSERVATION: { amount: 500, quantity: 1, orderCount: 1 } }, `${label}: 888 (UNCERTAIN) of the mixed order only`);
+  }
+  // The fix alone: before it, C (UNVERIFIED, first later start) hid the cap and 777 of "after-b" counted for A and B.
+  const { db } = reuseWithMiddle();
+  assert.equal(promotionMembershipTimeline(db, A).cutoffMs, kst("2027-01-05T10:00:00"));
+});
+
+test("REUSED cap with a promotion in between: B still needs its own membership; a date-only B start; chain A -> B -> D", () => {
+  // No B reads and no B evidence: the orders after the cap are nobody's (A is capped, B has no membership).
+  let { db } = reuseWithMiddle({ bObserved: false });
+  assert.deepEqual(confirmedBy(db, [A, B, C]), { ...EXPECTED_MIDDLE, "at-b": [], "after-b": [] });
+  assert.equal(sales(MIDDLE_ORDERS, promotionMembershipTimeline(db, B).segments, MIDDLE_NOS).productSales.status, "UNAVAILABLE");
+  // B start known by date only: 01-10 is BOUNDARY_UNCONFIRMED for both; A stops at 01-10 00:00 KST.
+  ({ db } = fresh());
+  registerPromotion(db, { promotionId: A, name: A, rootCategoryNo: 471, startDate: "2027-01-01", startAt: "2027-01-01T10:00:00+09:00", periodSource: "T" }, who);
+  registerPromotion(db, { promotionId: C, name: C, rootCategoryNo: 471, startDate: "2027-01-05", startAt: "2027-01-05T10:00:00+09:00", periodSource: "T" }, who);
+  registerPromotion(db, { promotionId: B, name: B, rootCategoryNo: 471, startDate: "2027-01-10", periodSource: "T" }, who);
+  evidence(db, A, [777], [888]);
+  observe(db, B, "2027-01-11T03:00:00Z", [777]); observe(db, B, "2027-01-12T03:00:00Z", [777]);
+  relate(db, A, B, "REUSED", B);
+  assert.deepEqual(promotionMembershipTimeline(db, A).attributionCap, { at: "2027-01-09T15:00:00.000Z", precision: "DAY", basis: "REUSED_SUCCESSOR_START", successorId: B });
+  const late = order("b-own", "2027-01-11T15:00:00", 6000, [item(777, 6000)]);
+  assert.deepEqual(confirmedBy(db, [A, B, C], [...MIDDLE_ORDERS, late]), { ...EXPECTED_MIDDLE, "before-b": [], "at-b": [], "after-b": [], "b-own": [`${B}:777`] });
+  const aBefore = sales([MIDDLE_ORDERS[2]], promotionMembershipTimeline(db, A).segments, MIDDLE_NOS);
+  assert.deepEqual(aBefore.productSales.byBasis.UNVERIFIED.byReason, { BOUNDARY_UNCONFIRMED: { amount: 3000, quantity: 1, orderCount: 1 } });
+  // Chain: B -> D REUSED (D 01-20 10:00), C still in between for A: each cap is its own successor's start.
+  ({ db } = reuseWithMiddle());
+  registerPromotion(db, { promotionId: D, name: D, rootCategoryNo: 471, startDate: "2027-01-20", startAt: "2027-01-20T10:00:00+09:00", periodSource: "T" }, who);
+  observe(db, B, "2027-01-21T03:00:00Z", [999]);
+  observe(db, D, "2027-01-20T01:00:00Z", [777]); observe(db, D, "2027-01-23T03:00:00Z", [777]);
+  relate(db, B, D, "REUSED", D);
+  assert.equal(promotionMembershipTimeline(db, A).attributionCap.at, "2027-01-10T01:00:00.000Z");
+  assert.equal(promotionMembershipTimeline(db, B).attributionCap.at, "2027-01-20T01:00:00.000Z");
+  assert.equal(promotionMembershipTimeline(db, B).ignoredObservations, 1, "B's read after the D start is not B's");
+  const d = order("d-own", "2027-01-22T12:00:00", 7000, [item(777, 7000)]);
+  assert.deepEqual(confirmedBy(db, [A, B, C, D], [...MIDDLE_ORDERS, d]), { ...EXPECTED_MIDDLE, "d-own": [`${D}:777`] });
+});
+
+test("REUSED cap with a promotion in between: a relation or period change recomputes it; the scheduler stops A at the first later start", () => {
+  const { db } = reuseWithMiddle();
+  // Back to UNVERIFIED: no cap; 777 after the B start is now RELATION_UNVERIFIED for both, still never confirmed twice.
+  relate(db, A, B, "UNVERIFIED");
+  assert.equal(promotionMembershipTimeline(db, A).attributionCap, null);
+  assert.deepEqual(confirmedBy(db, [A, B, C]), { ...EXPECTED_MIDDLE, "at-b": [], "after-b": [] });
+  // REUSED again, then B moved one day earlier: the cap follows; "before-b" is no longer A's (B has not read it yet).
+  relate(db, A, B, "REUSED", B);
+  updatePromotionPeriod(db, B, { startDate: "2027-01-09", startAt: "2027-01-09T10:00:00+09:00", periodSource: "T" }, { ...who, expectedRevision: rev(db, B) });
+  assert.equal(promotionMembershipTimeline(db, A).attributionCap.at, "2027-01-09T01:00:00.000Z");
+  assert.deepEqual(confirmedBy(db, [A, B, C]), { ...EXPECTED_MIDDLE, "before-b": [] });
+  const b = sales([MIDDLE_ORDERS[2]], promotionMembershipTimeline(db, B).segments, MIDDLE_NOS);
+  assert.deepEqual(b.productSales.byBasis.UNVERIFIED.byReason, { MEMBERSHIP_BEFORE_FIRST_OBSERVATION: { amount: 3000, quantity: 1, orderCount: 1 } });
+  // Scheduler: A is read until the first later start that may show other products (C, UNVERIFIED), not until B.
+  assert.equal(promotionDetail(db, A, kst("2027-01-04T12:00:00")).states.categoryReusedBy, null);
+  assert.deepEqual([promotionDetail(db, A, kst("2027-01-06T12:00:00")).states.categoryReusedBy.promotionId, promotionDetail(db, A, kst("2027-01-06T12:00:00")).states.categoryReusedBy.relation], [C, "UNVERIFIED"]);
+  relate(db, A, C, "INDEPENDENT");
+  assert.equal(promotionDetail(db, A, kst("2027-01-06T12:00:00")).states.categoryReusedBy, null, "INDEPENDENT C does not stop A");
+  assert.deepEqual([promotionDetail(db, A, kst("2027-01-09T12:00:00")).states.categoryReusedBy.promotionId, promotionDetail(db, A, kst("2027-01-09T12:00:00")).states.categoryReusedBy.relation], [B, "REUSED"]);
+});
+
 test("relation rules: self, other category, EVERGREEN, missing start, same-day date-only order, reversed order, end after handover, duplicate links, cycle, stale revision, no source", () => {
   const { db } = merryAndNewYear();
   registerPromotion(db, { promotionId: "garage-425", name: "GARAGE", rootCategoryNo: 425, operationType: "EVERGREEN" }, who);
