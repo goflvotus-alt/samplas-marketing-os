@@ -39,6 +39,6 @@ test("BONNAE, CARNET and LIFE IS HELL use rows from the trusted cutoff response,
 
 test("Daily Sales and Online Garage implementations remain present and outside the Monthly comparison change", () => {
   assert.match(js, /<h4>월간 일별 매출 캘린더<\/h4>/);
-  assert.match(js, /\{ id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425" \}/);
+  assert.match(js, /\{ id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425"(, registryId: "online-garage-425")? \}/);
   assert.match(monthly, /<a href="#todaySalesCalendar">01 Daily Sales<\/a>/);
 });

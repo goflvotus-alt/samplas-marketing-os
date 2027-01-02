@@ -1691,10 +1691,16 @@ async function renderCrmIntelligenceView() {
 // ?promotion=irun-ssb link still opens its figures, but it is no longer offered in the selector.
 // STEP 03-C: MERRY SAMPLAS (471) confirmed in the Cafe24 category API on 2026-12-28; its products sit in the
 // child categories 472-476, which the server includes. NEW YEAR 2027 had no category yet, so it is not listed.
+// STEP 02-F-R-2: each built-in entry names the registry id it becomes once registered (registryId, the id the
+// registry derives from the same name and category). An old link follows that id only, never the category number:
+// 471 is reused by NEW YEAR 2027 (open 2026-12-31 13:00 KST, DIRECTOR), so the category cannot tell MERRY from NEW YEAR.
+// `blocked` built-ins make no summary request: 471's current products are NEW YEAR's, not MERRY's, and 437 is gone.
 const PROMOTION_CATALOG = [
-  { id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425" },
-  { id: "merry-samplas", name: "MERRY SAMPLAS", categoryNo: "471" },
-  { id: "irun-ssb", name: "이런 ㅅㅂ", categoryNo: "437", ended: true }
+  { id: "online-garage", name: "ONLINE GARAGE", categoryNo: "425", registryId: "online-garage-425" },
+  { id: "merry-samplas", name: "MERRY SAMPLAS", categoryNo: "471", registryId: "merry-samplas-471",
+    blocked: "카테고리 471은 2026-12-31부터 NEW YEAR 2027 기획전이 사용하고 있어, 현재 카테고리 상품으로 MERRY SAMPLAS 실적을 집계하지 않습니다. MERRY 운영 기간(종료 시각)과 상품 소속 이력이 확정되면 기획전 원장 기준으로 표시합니다." },
+  { id: "irun-ssb", name: "이런 ㅅㅂ", categoryNo: "437", registryId: "irun-ssb-437", ended: true,
+    blocked: "Cafe24 카테고리 437이 삭제되어 상품과 판매 원천을 조회할 수 없습니다. 다른 카테고리의 수치로 대신하지 않습니다." }
 ];
 const PROMOTION_SELECTABLE = PROMOTION_CATALOG.filter((entry) => !entry.ended);
 
@@ -1732,33 +1738,33 @@ async function ensurePromotionRegistry(force = false) {
   return promotionRegistry;
 }
 
+// STEP 02-F-R-2: registered promotions, then every built-in entry whose registryId is not registered yet (no store,
+// an empty store or a partial one alike). A built-in entry never carries `registry`, so it is never shown as registered.
 function promotionEntries() {
-  if (promotionRegistry.status === "ok") return promotionRegistry.promotions.map((p) => ({ id: p.promotionId, name: p.name, categoryNo: String(p.rootCategoryNo), registry: p }));
-  return promotionRegistry.status === "fallback" ? PROMOTION_CATALOG : [];
+  if (promotionRegistry.status !== "ok" && promotionRegistry.status !== "fallback") return [];
+  const registered = promotionRegistry.status === "ok" ? promotionRegistry.promotions.map((p) => ({ id: p.promotionId, name: p.name, categoryNo: String(p.rootCategoryNo), registry: p })) : [];
+  const ids = new Set(registered.map((entry) => entry.id));
+  return [...registered, ...PROMOTION_CATALOG.filter((entry) => !ids.has(entry.registryId))];
 }
 
 function promotionSelectable() {
-  return promotionRegistry.status === "fallback" ? PROMOTION_SELECTABLE : promotionEntries();
+  return promotionEntries().filter((entry) => !entry.ended);
 }
 
-// Old ?promotion=online-garage / merry-samplas links keep working: with the registry they open the registered
-// promotion on the same root category.
-// Registry entries on the root category of an old built-in id (?promotion=online-garage), [] otherwise.
+// Old ?promotion=online-garage / merry-samplas / irun-ssb links: the registered promotion with the entry's registryId,
+// otherwise the built-in entry itself. [] for any other id (no match by category number).
 function promotionLegacyMatches(id) {
-  const legacy = promotionRegistry.status === "ok" ? PROMOTION_CATALOG.find((entry) => entry.id === id) : null;
-  return legacy ? promotionEntries().filter((entry) => entry.categoryNo === legacy.categoryNo) : [];
+  const legacy = PROMOTION_CATALOG.find((entry) => entry.id === id);
+  return legacy ? promotionEntries().filter((entry) => entry.id === legacy.registryId || entry.id === legacy.id) : [];
 }
 
 function promotionCatalogEntry(id) {
-  const found = promotionEntries().find((entry) => entry.id === id);
-  if (found || promotionRegistry.status !== "ok") return found || null;
-  const matches = promotionLegacyMatches(id);
-  return matches.length === 1 ? matches[0] : null; // two or more: the user picks one (never the first by order)
+  return promotionEntries().find((entry) => entry.id === id) || promotionLegacyMatches(id)[0] || null;
 }
 
+// The raw ?promotion= value: an id that matches nothing stays, so the page says it was not found (never another promotion).
 function promotionIdentifierFromQuery() {
-  const raw = (new URLSearchParams(window.location.search).get("promotion") || "").trim();
-  return promotionCatalogEntry(raw) || promotionLegacyMatches(raw).length > 1 ? raw : ""; // an ambiguous old id stays, so the user is asked
+  return (new URLSearchParams(window.location.search).get("promotion") || "").trim();
 }
 
 // PART G: URL state. hash(#promotion-summary)는 그대로 두고 쿼리(?promotion=<id>)만
@@ -2150,7 +2156,8 @@ function renderPromotionRegistryMeta(entry, detail) {
   if (!entry?.registry) {
     target.setAttribute("hidden", "");
     setPromotionRegistryNotice(promotionRegistry.status === "fallback"
-      ? `<span class="status-dot"></span><strong>기획전 원장 미생성</strong><span class="note">기존 기획전 목록으로 표시합니다. 기간·소속 이력·수집 상태는 원장 생성 후 표시됩니다.</span>` : null);
+      ? `<span class="status-dot"></span><strong>기획전 원장 미생성</strong><span class="note">기존 기획전 목록으로 표시합니다. 기간·소속 이력·수집 상태는 원장 생성 후 표시됩니다.</span>`
+      : entry ? `<span class="status-dot"></span><strong>기획전 원장 미등록</strong><span class="note">기존 기획전 목록 항목입니다. 기간·소속 이력·수집 상태는 원장에 등록된 뒤 표시됩니다.</span>` : null);
     return;
   }
   const p = entry.registry;
@@ -2278,7 +2285,7 @@ function renderPromotionRegistryPanel(entry, detail, detailError = null) {
     target.innerHTML = `<p class="hint-text">기획전 원장을 불러오지 못했습니다 (${esc(promotionRegistry.error)}). 등록·수정을 할 수 없습니다.</p>`;
     return;
   }
-  const detailHtml = !entry ? "" : detail ? promotionRegistryDetailHtml(detail)
+  const detailHtml = !entry?.registry ? "" : detail ? promotionRegistryDetailHtml(detail)
     : `<p class="hint-text">${detailError ? `상세를 불러오지 못했습니다 (${esc(detailError)})` : "상세를 불러오는 중입니다."}</p>`;
   target.innerHTML = `${detailHtml}${promotionRegistryFormsHtml(entry)}`;
 }
@@ -2414,6 +2421,17 @@ async function renderPromotionSummaryView() {
     bannerTarget.innerHTML = `<span class="status-dot"></span><strong>기획전 목록을 불러오지 못했습니다.</strong><span class="note">${esc(promotionRegistry.error)} · 원장이 없는 상태가 아니므로 기존 목록으로 대체하지 않습니다.</span>`;
     return;
   }
+  // STEP 02-F-R-2: an id that matches no promotion is reported, never replaced by another promotion.
+  if (!entry && identifier) {
+    nameTarget.textContent = "기획전을 찾을 수 없습니다";
+    if (statusBadge) statusBadge.className = "brand-hero-status-badge";
+    if (statusBadgeText) statusBadgeText.textContent = "찾을 수 없음";
+    hideDetailBlocks();
+    bannerTarget.removeAttribute("hidden");
+    bannerTarget.className = "ad-status-banner error";
+    bannerTarget.innerHTML = `<span class="status-dot"></span><strong>주소의 기획전(${esc(identifier)})을 찾을 수 없습니다.</strong><span class="note">다른 기획전으로 바꾸어 표시하지 않습니다. 상단 선택 메뉴에서 기획전을 선택하세요.</span>`;
+    return;
+  }
   if (!entry && promotionRegistry.status === "ok" && !promotionRegistry.promotions.length) {
     nameTarget.textContent = "등록된 기획전이 없습니다";
     if (statusBadgeText) statusBadgeText.textContent = "원장 비어 있음";
@@ -2449,6 +2467,15 @@ async function renderPromotionSummaryView() {
 
   nameTarget.textContent = entry.name;
   hideDetailBlocks();
+  if (entry.blocked && !entry.registry) {
+    if (statusBadge) statusBadge.className = "brand-hero-status-badge";
+    if (statusBadgeText) statusBadgeText.textContent = entry.ended ? "종료 · 조회 불가" : "미집계";
+    renderPromotionRegistryMeta(entry, null);
+    bannerTarget.removeAttribute("hidden");
+    bannerTarget.className = "ad-status-banner";
+    bannerTarget.innerHTML = `<span class="status-dot"></span><strong>${esc(entry.name)} 판매액은 미집계입니다.</strong><span class="note">${esc(entry.blocked)}</span>`;
+    return;
+  }
   const periodProblem = promotionPeriodProblem(period);
   if (periodProblem) {
     bannerTarget.removeAttribute("hidden");
