@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   finishCollectionRun, observationPolicy, openRegistryStore, promotionList, recentCollectionRuns, recordBannerSighting, recordMembershipObservation,
-  registryStorePath, startCollectionRun, getPromotion, categoryReusedBy, kstDay, listPromotions
+  registryStorePath, startCollectionRun, getPromotion, categoryReusedBy, listPromotions, listRelations
 } from "./promotion-registry.mjs";
 
 export const SCHEDULER_TAG = "[PROMOTION_REGISTRY_SCHEDULER]";
@@ -143,13 +143,14 @@ export function nextDueMs(runs, everyMs) {
 }
 
 export function pickJob(db, nowMs) {
-  const all = listPromotions(db);
+  const all = listPromotions(db), relations = listRelations(db);
   for (const p of promotionList(db, nowMs)) {
     const { everyMs } = observationPolicy(p, nowMs, null);
-    if (everyMs === null) continue; // ENDED: no scheduled observation
-    // STEP 02-B: once a later promotion on the same root category has started, the category shows its products;
-    // reading it for this promotion would write another promotion's products into this one's history.
-    if (categoryReusedBy(all, p, kstDay(nowMs))) continue;
+    if (everyMs === null) continue; // ENDED (also ENDED_TIME_UNCONFIRMED): no scheduled observation
+    // STEP 02-B / 02-F-R-4: once a later promotion on the same root category has started and the two are REUSED or
+    // not confirmed (UNVERIFIED), the category may show its products; reading it for this promotion could write another
+    // promotion's products into this one's history. INDEPENDENT promotions keep being read.
+    if (categoryReusedBy(all, p, nowMs, relations)) continue;
     if (nowMs >= nextDueMs(recentCollectionRuns(db, "MEMBERSHIP", p.promotionId, MAX_RETRIES), everyMs)) return { kind: "MEMBERSHIP", promotionId: p.promotionId };
   }
   if (nowMs >= nextDueMs(recentCollectionRuns(db, "BANNERS", null, MAX_RETRIES), BANNER_EVERY_MS)) return { kind: "BANNERS" };

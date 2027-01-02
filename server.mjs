@@ -5701,6 +5701,9 @@ export function buildHistoricalPromotionSales({ orders = [], segments = null, ca
   if (ordersBasis === "NONE") return none(["ORDERS_UNAVAILABLE"]);
   const common = { catalog, brandMaster, productBrandMap, identityResolverContext, ordersBasis, orderLimitReached };
   const confirmedRuns = [], unverifiedRuns = [], basisRuns = { OBSERVED_HISTORY: [], RESTORED_EVIDENCE: [] };
+  // STEP 02-F-R-4: unverified runs by reason. A segment's reason sets are disjoint and an order falls in one segment,
+  // so every unverified item is in exactly one reason. Membership doubt is split by where it arises.
+  const reasonRuns = {};
   const confirmedMembers = new Set(), unverifiedMembers = new Set();
   // Segments are half-open [from, to) and contiguous, so an exact order time falls in exactly one segment. An order
   // without an exact time goes to the unverified group when its possible span meets the period: every product that
@@ -5727,7 +5730,15 @@ export function buildHistoricalPromotionSales({ orders = [], segments = null, ca
       basisRuns[basis].push(run); confirmedRuns.push(run);
     }
     for (const p of segment.unverified) unverifiedMembers.add(p);
-    if (segment.unverified.size && segOrders.length) unverifiedRuns.push(buildPromotionSales({ ...common, orders: segOrders, productNos: segment.unverified }));
+    if (!segOrders.length) continue;
+    for (const [reason, set] of Object.entries(segment.unverifiedBy ?? { MEMBERSHIP_UNVERIFIED: segment.unverified })) {
+      if (!set.size) continue;
+      const run = buildPromotionSales({ ...common, orders: segOrders, productNos: set });
+      const key = reason === "MEMBERSHIP_UNVERIFIED" ? `MEMBERSHIP_${segment.kind}` : reason;
+      (reasonRuns[key] ||= []).push(run);
+      unverifiedRuns.push(run);
+      run.reason = reason;
+    }
   }
   const timeUnknownRun = timeUnknown.length && timeUnknownMembers.size ? buildPromotionSales({ ...common, orders: timeUnknown, productNos: timeUnknownMembers }) : null;
   if (timeUnknownRun) unverifiedRuns.push(timeUnknownRun);
@@ -5743,7 +5754,10 @@ export function buildHistoricalPromotionSales({ orders = [], segments = null, ca
   if (ordersBasis === "CACHE") flags.add("ORDERS_FROM_CACHE");
   if (ordersBasis === "LIVE" && orderLimitReached) flags.add("ORDER_LIMIT_REACHED");
   if (timeUnknownRun && timeUnknownRun.products.length) flags.add("ORDER_TIME_UNVERIFIED");
-  if (unverifiedRuns.some((r) => r !== timeUnknownRun && r.products.length)) flags.add("MEMBERSHIP_UNVERIFIED_ITEMS");
+  for (const r of unverifiedRuns) {
+    if (r === timeUnknownRun || !r.products.length) continue;
+    flags.add(r.reason === "MEMBERSHIP_UNVERIFIED" || !r.reason ? "MEMBERSHIP_UNVERIFIED_ITEMS" : r.reason);
+  }
   const unverified = [...flags];
   const confirmed = subtotal(confirmedRuns);
   // A segment has one confirmed basis (observed between reads, restored outside them) and segments never share an
@@ -5751,6 +5765,21 @@ export function buildHistoricalPromotionSales({ orders = [], segments = null, ca
   const orderCount = sum(confirmedRuns, "orderCount");
   const revenue = sum(confirmedRuns, "revenue");
   const basisView = (runs) => ({ amount: subtotal(runs), quantity: sum(runs, "quantity"), orderCount: sum(runs, "orderCount") });
+  // STEP 02-F-R-4-R: no segment where membership is known (observed or restored) means no confirmed figure can exist.
+  // A 0 there would read as "no sales": confirmed figures are null, the unverified breakdown stays.
+  if (!segments.some((s) => s.to > s.from && (s.observed.size || s.restored.size))) {
+    const blank = { amount: null, quantity: null, orderCount: null };
+    return {
+      productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: [...unverified, "NO_CONFIRMED_MEMBERSHIP_SPAN"], ordersWithoutItems,
+        exchangeOrders: unverifiedRuns.reduce((total, r) => total + Number(r.productSales.exchangeOrders || 0), 0),
+        byBasis: { OBSERVED_HISTORY: { ...blank, rule: "IN_BOTH_CONSECUTIVE_COMPLETE_OBSERVATIONS" }, RESTORED_EVIDENCE: { ...blank, rule: "CONFIRMED_IN_RESTORED_EVIDENCE_OUTSIDE_OBSERVED_TIME" },
+          UNVERIFIED: { amount: subtotal(unverifiedRuns), quantity: sum(unverifiedRuns, "quantity"), productNos: unverifiedProducts.map((p) => p.productNo),
+            orderTimeUnverified: timeUnknownRun ? { orders: timeUnknown.length, amount: timeUnknownRun.productSales.confirmedSubtotal, quantity: timeUnknownRun.quantity } : null,
+            byReason: Object.fromEntries(Object.entries(reasonRuns).map(([key, runs]) => [key, basisView(runs)])) } } },
+      revenue: null, orderCount: null, quantity: null, averageOrderValue: null, brands: null, products: null,
+      memberCounts: { confirmed: null, unverifiedOnly: unverifiedMembers.size }
+    };
+  }
   return {
     productSales: {
       status: unverified.length ? "PARTIAL" : "COMPLETE", amount: unverified.length ? null : confirmed, confirmedSubtotal: confirmed, unverified, ordersWithoutItems,
@@ -5762,7 +5791,9 @@ export function buildHistoricalPromotionSales({ orders = [], segments = null, ca
         RESTORED_EVIDENCE: { ...basisView(basisRuns.RESTORED_EVIDENCE), rule: "CONFIRMED_IN_RESTORED_EVIDENCE_OUTSIDE_OBSERVED_TIME" },
         // Not in any figure above: products sold while their membership was not known.
         UNVERIFIED: { amount: subtotal(unverifiedRuns), quantity: sum(unverifiedRuns, "quantity"), productNos: unverifiedProducts.map((p) => p.productNo),
-          orderTimeUnverified: timeUnknownRun ? { orders: timeUnknown.length, amount: timeUnknownRun.productSales.confirmedSubtotal, quantity: timeUnknownRun.quantity } : null }
+          orderTimeUnverified: timeUnknownRun ? { orders: timeUnknown.length, amount: timeUnknownRun.productSales.confirmedSubtotal, quantity: timeUnknownRun.quantity } : null,
+          // Each unverified item once, under one reason (ORDER_TIME_UNVERIFIED above is the orders without an exact time).
+          byReason: Object.fromEntries(Object.entries(reasonRuns).map(([key, runs]) => [key, basisView(runs)])) }
       }
     },
     revenue, orderCount, quantity: sum(confirmedRuns, "quantity"), averageOrderValue: orderCount ? revenue / orderCount : 0,
@@ -5792,25 +5823,38 @@ async function buildRegisteredPromotionSummary(promotionId, categoryNo, since, u
       attribution: { PROMOTION_INFLOW: { status: "NOT_CONNECTED", amount: null }, INSTAGRAM: { status: "NOT_CONNECTED", amount: null } } };
   }
   const today = todayKey();
-  const { status } = registry.promotionStatus(promotion, today);
+  const nowMs = Date.now();
+  const { status } = registry.promotionStatus(promotion, today, nowMs);
+  // STEP 02-F-R-4: the query days are clipped to the days the attribution window can touch (start day .. the day the
+  // window ends: end day, or the successor's start day for a confirmed reuse). Inside them the segments decide.
+  const lastWindowDay = Number.isFinite(timeline.toMs) ? registry.kstDay(timeline.toMs - 1) : null;
   const effective = promotion.startDate ? {
     since: since > promotion.startDate ? since : promotion.startDate,
-    until: promotion.endDate && promotion.endDate < until ? promotion.endDate : until
+    until: lastWindowDay && lastWindowDay < until ? lastWindowDay : until
   } : null;
   const inPeriod = Boolean(effective && effective.since <= effective.until && effective.since <= today);
+  const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
   const base = {
-    categoryNo: Number(categoryNo), promotionId, promotionName: promotion.name, operationType: "FIXED_PERIOD", status, since, until,
-    period: { requested: { since, until }, promotion: { startDate: promotion.startDate, endDate: promotion.endDate, periodSource: promotion.periodSource },
+    categoryNo: Number(categoryNo), promotionId, promotionName: promotion.name, operationType: "FIXED_PERIOD", status,
+    operationState: registry.promotionEndState(promotion, status), since, until,
+    period: { requested: { since, until },
+      promotion: { startDate: promotion.startDate, endDate: promotion.endDate, startAt: promotion.startAt, endAt: promotion.endAt, endState: promotion.endState,
+        startPrecision: promotion.startPrecision, endPrecision: promotion.endPrecision, periodSource: promotion.periodSource },
+      // The attribution cap is not the end: a confirmed reuse stops attribution at the successor's start, the end stays as entered.
+      attributionCap: timeline.attributionCap, confirmedFrom: iso(timeline.confirmedFromMs), confirmedUntil: iso(timeline.confirmedToMs),
       effective: inPeriod ? effective : null },
+    relations: timeline.relations,
+    claimBasis: "ORDER_STATUS_AT_QUERY_TIME",
     attribution: { PROMOTION_INFLOW: { status: "NOT_CONNECTED", amount: null }, INSTAGRAM: { status: "NOT_CONNECTED", amount: null } }
   };
   const membershipView = (segments) => ({
     basis: "REGISTERED_HISTORY", source: "promotion_registry", historyPreserved: true, successor: timeline.successor, ignoredObservations: timeline.ignoredObservations,
-    observationCount: timeline.observationCount, evidence: timeline.evidence,
-    segments: (segments || []).map((s) => ({ kind: s.kind, from: Number.isFinite(s.from) ? new Date(s.from).toISOString() : null, to: Number.isFinite(s.to) ? new Date(s.to).toISOString() : null,
-      observed: s.observed.size, restored: s.restored.size, unverified: s.unverified.size }))
+    observationCount: timeline.observationCount, lastCompleteAt: timeline.lastCompleteAt, evidence: timeline.evidence,
+    segments: (segments || []).map((s) => ({ kind: s.kind, from: iso(s.from), to: iso(s.to),
+      observed: s.observed.size, restored: s.restored.size, unverified: s.unverified.size,
+      unverifiedBy: Object.fromEntries(Object.entries(s.unverifiedBy || {}).map(([r, set]) => [r, set.size])) }))
   });
-  const empty = (code, segments = null) => ({ ...base, ordersSource: null, ordersBasis: "NONE", membership: membershipView(segments), productCount: null, soldProductCount: null, brandCount: null,
+  const empty = (code, segments = null) => ({ ...base, ordersSource: null, ordersBasis: "NONE", ordersReadAt: null, membership: membershipView(segments), productCount: null, soldProductCount: null, brandCount: null,
     productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: [code], ordersWithoutItems: 0, exchangeOrders: 0, byBasis: null },
     revenue: null, orderCount: null, quantity: null, averageOrderValue: null, topBrands: null, topProducts: null });
   if (!promotion.startDate) return empty("PROMOTION_PERIOD_UNCONFIRMED");
@@ -5834,6 +5878,9 @@ async function buildRegisteredPromotionSummary(promotionId, categoryNo, since, u
     ordersBasis, orderLimitReached: orders.length >= PROMOTION_ORDER_LIMIT });
   return {
     ...base, ordersSource, ordersBasis, membership: membershipView(segments),
+    // LIVE: read in this request. CACHE: the saved files carry no read time, so it is not known (never shown as now).
+    ordersReadAt: ordersBasis === "LIVE" ? new Date(nowMs).toISOString() : null,
+    ordersReadAtUnavailable: ordersBasis === "CACHE" ? "CACHE_READ_TIME_UNKNOWN" : null,
     productCount: sales.memberCounts ? sales.memberCounts.confirmed : null,
     unverifiedMemberCount: sales.memberCounts ? sales.memberCounts.unverifiedOnly : null,
     soldProductCount: sales.products ? sales.products.length : null,

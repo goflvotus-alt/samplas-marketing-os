@@ -121,7 +121,7 @@ test("detail: banners join through the category tree; results keep revisions and
   registerPromotion(db, { promotionId: "online-garage-sale", name: "ONLINE GARAGE SALE", rootCategoryNo: 425 }, who);
   const now = Date.parse("2026-12-28T06:00:00Z");
   let d = promotionDetail(db, "merry-samplas", now);
-  assert.deepEqual(d.states, { period: "END_UNCONFIRMED", membership: "NOT_OBSERVED", membershipHistoryFrom: null, collection: "NONE", categoryReusedBy: null });
+  assert.deepEqual(d.states, { period: "END_UNCONFIRMED", startPrecision: "DAY", endPrecision: null, membership: "NOT_OBSERVED", membershipHistoryFrom: null, collection: "NONE", categoryReusedBy: null });
   assert.deepEqual([d.promotion.status, d.promotion.endOpen, d.defaultPeriod.since], ["ACTIVE", true, "2026-12-17"]);
   assert.deepEqual(promotionDetail(db, "online-garage-sale", now).states.period, "UNCONFIRMED");
 
