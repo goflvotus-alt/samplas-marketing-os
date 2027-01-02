@@ -1881,8 +1881,15 @@ const PROMOTION_SALES_REASON = {
   ORDER_LIMIT_REACHED: "주문이 조회 상한(500건)에 닿아 일부 주문이 빠졌을 수 있습니다",
   ORDER_ITEMS_MISSING: "품목 정보가 없는 주문이 있어 기획전 상품 포함 여부를 확인할 수 없습니다",
   ORDERS_FROM_CACHE: "저장된 주문 기준이라 주문 누락·최신 상태를 확인할 수 없습니다",
-  EXCHANGE_UNVERIFIED: "교환 주문은 상품별 금액을 확정할 수 없어 부분합에서 제외했습니다"
+  EXCHANGE_UNVERIFIED: "교환 주문은 상품별 금액을 확정할 수 없어 부분합에서 제외했습니다",
+  // STEP 02-B: registered promotions, counted by membership history
+  PROMOTION_PERIOD_UNCONFIRMED: "기획전 운영 기간이 확정되지 않아 집계하지 않았습니다(현재 카테고리로 대체하지 않음)",
+  OUTSIDE_PROMOTION_PERIOD: "조회 기간이 기획전 운영 기간과 겹치지 않습니다",
+  MEMBERSHIP_HISTORY_UNAVAILABLE: "기획전 상품 소속 이력(관측·복원 근거)이 없어 집계하지 않았습니다(현재 카테고리로 대체하지 않음)",
+  MEMBERSHIP_UNVERIFIED_ITEMS: "소속 여부를 확인할 수 없는 시점의 판매가 있어 확정 실적에서 제외했습니다",
+  ORDER_TIME_UNVERIFIED: "주문 시각이 정확하지 않아 소속 시점을 판정할 수 없는 판매가 있어 확정 실적에서 제외했습니다"
 };
+const PROMOTION_SEGMENT_KIND = { BETWEEN_OBSERVATIONS: "관측 사이", BEFORE_FIRST_OBSERVATION: "첫 관측 전", AFTER_LAST_OBSERVATION: "마지막 관측 후", NO_OBSERVATION: "관측 없음" };
 
 // Promotion-product sales as the server states it: a total only when COMPLETE, never 0 for unknown.
 function promotionSalesValue(productSales) {
@@ -1894,6 +1901,27 @@ function promotionSalesValue(productSales) {
     return { html: `<span class="promotion-unaggregated">부분 확인</span> <small class="hint-text">확인된 부분합 ${won(productSales.confirmedSubtotal)}</small>`, total: null, note: reasons };
   }
   return { html: `<span class="promotion-unaggregated">미집계</span>`, total: null, note: reasons || "판매액 정보를 받지 못했습니다" };
+}
+
+// STEP 02-B: how a registered promotion was counted. Each basis is named; UNVERIFIED sales are shown apart and never added.
+function promotionHistoryBasisText(data) {
+  const m = data.membership || {};
+  const b = data.productSales?.byBasis;
+  const parts = ["집계 기준: 기획전 상품 소속 이력(주문 시점 소속). 현재 카테고리로 대체하지 않습니다."];
+  const requested = data.period?.requested, effective = data.period?.effective;
+  if (requested && effective && (requested.since !== effective.since || requested.until !== effective.until)) parts.push(`조회 기간 중 기획전 운영 기간(${effective.since} ~ ${effective.until}) 밖의 주문은 제외했습니다.`);
+  if (b) {
+    parts.push(`관측 이력 ${won(b.OBSERVED_HISTORY.amount)} · 복원 근거 ${won(b.RESTORED_EVIDENCE.amount)}`);
+    parts.push("관측 이력은 연속된 두 관측에 모두 있던 상품을 그 사이에도 소속으로 본 추론값입니다(실제 확인은 관측 시각에만).");
+    if (b.UNVERIFIED.quantity > 0) parts.push(`소속 미확인 판매 ${won(b.UNVERIFIED.amount)}(${apiNum(b.UNVERIFIED.quantity)}개, 확정 실적 제외)`);
+    if (b.UNVERIFIED.orderTimeUnverified) parts.push(`주문 시각이 정확하지 않은 주문 ${apiNum(b.UNVERIFIED.orderTimeUnverified.orders)}건은 소속 시점을 판정할 수 없어 확정 실적에서 제외했습니다.`);
+  }
+  if (m.evidence) parts.push(`복원 근거: ${m.evidence.sourceName} (${apiNum(m.evidence.memberCount)}개, 가져온 시각 ${promotionWhen(m.evidence.importedAt)})`);
+  if (m.successor) parts.push(`카테고리 재사용: ${m.successor.name}(${m.successor.startDate} 시작) 이후 이 기획전의 소속 수집을 멈췄습니다${m.ignoredObservations ? `, 그 이후 관측 ${apiNum(m.ignoredObservations)}건 제외` : ""}.`);
+  const kinds = [...new Set((m.segments || []).filter((s) => s.kind !== "BETWEEN_OBSERVATIONS").map((s) => PROMOTION_SEGMENT_KIND[s.kind] || s.kind))];
+  if (kinds.length) parts.push(`관측되지 않은 구간(${kinds.join(", ")})은 복원 근거가 있을 때만 집계합니다.`);
+  parts.push("취소·반품은 조회 시점 상태를 반영합니다.");
+  return parts.join(" ");
 }
 
 // A figure the server could not aggregate arrives as null: show 미집계, never 0.
@@ -2131,7 +2159,7 @@ function renderPromotionRegistryMeta(entry, detail) {
   const badges = [
     `기획전 기간 ${promotionPeriodText(p)}`,
     `기간 출처 ${detail?.promotion?.periodSource || (p.startDate ? "미기재" : "없음")}`,
-    "소속 기준 조회 시점 Cafe24 카테고리",
+    (p.operationType || detail?.promotion?.operationType) === "EVERGREEN" ? "상시 운영형 · 소속 기준 조회 시점 Cafe24 카테고리(과거 소속 미보존)" : "기간 한정형 · 소속 기준 기획전 소속 이력(주문 시점)",
     `마지막 수집 ${lastComplete ? promotionWhen(lastComplete) : "없음"}`,
     PROMOTION_COLLECTION_STATE[states.collection] || "수집 상태 미확인",
     PROMOTION_MEMBERSHIP_STATE[states.membership] || "소속 이력 미확인"
@@ -2142,11 +2170,15 @@ function renderPromotionRegistryMeta(entry, detail) {
   if (p.status === "ENDED") {
     const stored = (detail?.results || []).filter((r) => r.metricBasis === "PROMOTION_PRODUCT_SALES");
     notes.push(stored.length
-      ? "종료된 기획전입니다. 저장된 확정 성과는 관리 상세의 저장 성과에서 확인하세요. 아래 수치는 조회 시점의 현재 집계값입니다."
-      : "종료된 기획전이지만 저장된 확정 성과(CLOSE / D+7 / D+14)가 없습니다. 아래 수치는 조회 시점의 현재 집계값이며 확정 성과가 아닙니다.");
+      ? "종료된 기획전입니다. 저장된 확정 성과는 관리 상세의 저장 성과에서 확인하세요. 아래 수치는 기획전 소속 이력 기준이며 취소·반품은 조회 시점 상태입니다."
+      : "종료된 기획전이지만 저장된 확정 성과(CLOSE / D+7 / D+14)가 없습니다. 아래 수치는 기획전 소속 이력 기준의 조회 시점 집계값이며 확정 성과가 아닙니다.");
   }
   if (p.status === "UPCOMING") notes.push(`시작 전 기획전입니다(시작일 ${p.startDate}). 조회 기간은 직접 선택한 기간입니다.`);
-  if (p.status === "PERIOD_UNCONFIRMED") notes.push("기획전 기간이 등록되지 않았습니다. 조회 기간은 기본값(이번 달)이며 기획전 기간이 아닙니다.");
+  const evergreen = (p.operationType || detail?.promotion?.operationType) === "EVERGREEN";
+  if (p.status === "PERIOD_UNCONFIRMED") notes.push(evergreen
+    ? "상시 운영형입니다. 조회 기간은 기본값(이번 달)이며, 판매액은 조회 시점 카테고리 소속 기준입니다(과거 소속 이력은 보존되지 않습니다)."
+    : "기획전 운영 기간이 확정되지 않아 판매액을 집계하지 않습니다. 기간 확정 후 표시됩니다.");
+  if (states.categoryReusedBy) notes.push(`같은 카테고리를 ${states.categoryReusedBy.name}(${states.categoryReusedBy.startDate} 시작)이 사용 중이라 이 기획전의 상품 소속 수집을 멈췄습니다. 저장된 소속 이력은 그대로 보존됩니다.`);
   if (states.collection === "INCOMPLETE" || states.collection === "STALE") notes.push(`상품 소속 수집 상태: ${PROMOTION_COLLECTION_STATE[states.collection]}. 소속 이력이 최신이 아닐 수 있습니다.`);
   setPromotionRegistryNotice(notes.length ? `<span class="status-dot"></span><strong>기획전 원장 안내</strong><span class="note">${notes.map(esc).join(" ")}</span>` : null);
 }
@@ -2164,13 +2196,20 @@ function promotionWarningsHtml(warnings = []) {
     <label class="pa-field"><span><input type="checkbox" id="prAcknowledge"> 위 경고를 확인했습니다</span></label>`;
 }
 
+// STEP 02-B-R-2: operation type chosen at registration (default FIXED_PERIOD); it cannot be changed afterwards.
+const PROMOTION_OPERATION_TYPE_LABEL = { FIXED_PERIOD: "기간 한정형 (FIXED_PERIOD)", EVERGREEN: "상시 운영형 (EVERGREEN)" };
+const PROMOTION_OPERATION_TYPE_HINT = {
+  FIXED_PERIOD: "기간 한정형: 운영 기간 안의 주문을 주문 시점의 상품 소속 이력으로 집계합니다. 현재 카테고리로 대체하지 않습니다.",
+  EVERGREEN: "상시 운영형: 조회 시점 Cafe24 카테고리 소속으로 집계하며, 과거 상품 소속은 보존하지 않습니다."
+};
+
 function promotionPreviewHtml(kind, body) {
   const d = body.data || {};
   const p = d.promotion || {};
   const rows = kind === "register"
     ? [["기획전 ID", esc(p.promotionId)], ["명칭", esc(p.name)], ["Cafe24 상위 카테고리", `${esc(d.cafe24Category?.root?.name || "-")} (${esc(p.rootCategoryNo)})`],
       ["하위 카테고리", esc((d.cafe24Category?.children || []).map((c) => `${c.name || "-"}(${c.categoryNo})`).join(", ") || "없음")],
-      ["기간", esc(promotionPeriodText(p))], ["상태", esc(PROMOTION_STATUS_LABEL[p.status] || p.status)], ["기본 조회 기간", esc(d.defaultPeriod?.since ? `${d.defaultPeriod.since} ~ ${d.defaultPeriod.until}` : "시작 전")], ["메모", esc(p.note || "-")]]
+      ["기간", esc(promotionPeriodText(p))], ["운영 유형", `${esc(PROMOTION_OPERATION_TYPE_LABEL[p.operationType] || p.operationType || "-")}<br><small class="hint-text">${esc(PROMOTION_OPERATION_TYPE_HINT[p.operationType] || "")}</small>`], ["상태", esc(PROMOTION_STATUS_LABEL[p.status] || p.status)], ["기본 조회 기간", esc(d.defaultPeriod?.since ? `${d.defaultPeriod.since} ~ ${d.defaultPeriod.until}` : "시작 전")], ["메모", esc(p.note || "-")]]
     : [["변경 전 기간", esc(promotionPeriodText(d.before))], ["변경 후 기간", esc(promotionPeriodText(p))], ["변경 후 상태", esc(PROMOTION_STATUS_LABEL[p.status] || p.status)], ["리비전", `${esc(d.before?.revision)} → ${esc(p.revision)}`]];
   return `<div class="pa-card promotion-registry-preview"><div class="pa-card-head"><h4>미리보기 · 아직 저장되지 않았습니다</h4></div>${promotionTable(["항목", "값"], rows, "")}${promotionWarningsHtml(d.warnings)}
     <button type="button" class="segment" data-registry-action="confirm-${kind}">${kind === "register" ? "위 내용으로 등록" : "위 기간으로 수정"}</button></div>`;
@@ -2192,8 +2231,9 @@ function promotionRegistryFormsHtml(entry) {
         <label>시작일 <input type="date" id="prRegStart"></label>
         <label>종료일 <input type="date" id="prRegEnd"></label>
         <label>메모 <input type="text" id="prRegNote" maxlength="500"></label>
+        <label>운영 유형 <select id="prRegType"><option value="FIXED_PERIOD" selected>기간 한정형 (FIXED_PERIOD)</option><option value="EVERGREEN">상시 운영형 (EVERGREEN)</option></select></label>
         <button type="button" class="segment" data-registry-action="preview-register">미리보기</button>
-      </form><p class="hint-text">카테고리 번호는 미리보기에서 Cafe24 카테고리 조회로 확인합니다. 기간을 모르면 비워 두세요(기간 미확인으로 등록). 삭제 기능은 없습니다.</p>
+      </form><p class="hint-text">${esc(PROMOTION_OPERATION_TYPE_HINT.FIXED_PERIOD)} ${esc(PROMOTION_OPERATION_TYPE_HINT.EVERGREEN)} 운영 유형은 등록 후 바꿀 수 없습니다.</p><p class="hint-text">카테고리 번호는 미리보기에서 Cafe24 카테고리 조회로 확인합니다. 기간을 모르면 비워 두세요(기간 미확인으로 등록). 삭제 기능은 없습니다.</p>
       ${pending?.kind === "register" ? pending.html : ""}</div>`;
   return `<div class="section-title compact"><div><p class="eyebrow">DIRECTOR</p><h3>기획전 등록·기간 수정</h3></div></div>
     ${promotionRegistry.message ? `<p class="hint-text"><strong>${esc(promotionRegistry.message)}</strong></p>` : ""}<div class="pa-card-grid">${period}${register}</div>`;
@@ -2251,7 +2291,7 @@ async function promotionRegistryAction(action) {
   const path = register ? "/api/promotion-registry/promotions" : `/api/promotion-registry/promotions/${encodeURIComponent(entry?.id || "")}/period`;
   const confirm = action.startsWith("confirm-");
   const payload = confirm ? { ...promotionRegistry.pending?.payload, previewToken: promotionRegistry.pending?.token, confirm: true, ...($("#prAcknowledge")?.checked ? { acknowledgeWarnings: true } : {}) }
-    : register ? { name: value("prRegName"), rootCategoryNo: Number(value("prRegCategory")), startDate: value("prRegStart"), endDate: value("prRegEnd"), note: value("prRegNote") }
+    : register ? { name: value("prRegName"), rootCategoryNo: Number(value("prRegCategory")), startDate: value("prRegStart"), endDate: value("prRegEnd"), note: value("prRegNote"), operationType: value("prRegType") || "FIXED_PERIOD" }
       : { startDate: value("prPerStart"), endDate: value("prPerEnd"), expectedRevision: promotionRegistry.detailFor === entry?.id ? promotionRegistry.detail?.promotion?.revision : undefined };
   if (confirm && promotionRegistry.pending?.kind !== (register ? "register" : "period")) return;
   promotionRegistry.busy = true;
@@ -2263,7 +2303,7 @@ async function promotionRegistryAction(action) {
       promotionRegistry.pending = problem ? null : { kind: register ? "register" : "period", entryId: entry?.id, payload, token: body.data?.previewToken, html: promotionPreviewHtml(register ? "register" : "period", body) };
       promotionRegistry.message = problem;
       renderPromotionRegistryPanel(entry, promotionRegistry.detailFor === entry?.id ? promotionRegistry.detail : null);
-      if (!problem && register) for (const [id, v] of Object.entries({ prRegName: payload.name, prRegCategory: payload.rootCategoryNo, prRegStart: payload.startDate, prRegEnd: payload.endDate, prRegNote: payload.note })) { const el = $(`#${id}`); if (el) el.value = v ?? ""; }
+      if (!problem && register) for (const [id, v] of Object.entries({ prRegName: payload.name, prRegCategory: payload.rootCategoryNo, prRegStart: payload.startDate, prRegEnd: payload.endDate, prRegNote: payload.note, prRegType: payload.operationType })) { const el = $(`#${id}`); if (el) el.value = v ?? ""; }
       if (!problem && !register) { const s0 = $("#prPerStart"), e0 = $("#prPerEnd"); if (s0) s0.value = payload.startDate; if (e0) e0.value = payload.endDate; }
       return;
     }
@@ -2425,7 +2465,8 @@ async function renderPromotionSummaryView() {
   topProductsTarget.innerHTML = "";
 
   const [data, detailBody] = await Promise.all([
-    getJson(`/api/promotion/${encodeURIComponent(entry.categoryNo)}/summary?since=${encodeURIComponent(period.since)}&until=${encodeURIComponent(period.until)}`, 30000),
+    // STEP 02-B: a registered promotion is counted by its own membership history, not by the current category.
+    getJson(`/api/promotion/${encodeURIComponent(entry.categoryNo)}/summary?since=${encodeURIComponent(period.since)}&until=${encodeURIComponent(period.until)}${entry.registry ? `&promotionId=${encodeURIComponent(entry.id)}` : ""}`, 30000),
     entry.registry ? getJson(`/api/promotion-registry/promotions/${encodeURIComponent(entry.id)}`, 15000) : null
   ]);
   if (renderSeq !== promotionSummaryRenderSeq) return;
@@ -2452,7 +2493,8 @@ async function renderPromotionSummaryView() {
   if (statusBadge) statusBadge.className = `brand-hero-status-badge ${promotionStatusBadgeClass(registryStatus || data.status)}`.trim();
   if (statusBadgeText) statusBadgeText.textContent = statusLabel;
   metaTarget?.removeAttribute("hidden");
-  if (periodBadge) periodBadge.textContent = data.since && data.until ? `${data.since} ~ ${data.until}` : "기간 확인 중";
+  const effectivePeriod = data.period ? data.period.effective : { since: data.since, until: data.until };
+  if (periodBadge) periodBadge.textContent = effectivePeriod?.since && effectivePeriod?.until ? `집계 ${effectivePeriod.since} ~ ${effectivePeriod.until}` : data.period ? "집계 기간 없음" : "기간 확인 중";
   if (productBadge) productBadge.textContent = data.productCount === null || data.productCount === undefined ? "상품 수 미확인" : `상품 ${apiNum(data.productCount)}개`;
   if (brandBadge) brandBadge.textContent = hasApiValue(data.brandCount) ? `브랜드 ${apiNum(data.brandCount)}개` : "브랜드 미집계";
 
@@ -2470,7 +2512,7 @@ async function renderPromotionSummaryView() {
   if (basisNote) {
     const membership = data.membership || {};
     const children = (membership.categories || []).slice(1).map((category) => `${category.name || "-"}(${category.categoryNo})`).join(", ");
-    basisNote.textContent = membership.source === "cafe24_admin_api"
+    basisNote.textContent = membership.basis === "REGISTERED_HISTORY" ? promotionHistoryBasisText(data) : membership.source === "cafe24_admin_api"
       ? `집계 기준: 조회 시점의 Cafe24 카테고리 소속 상품(${membership.fetchedAt ? `${String(membership.fetchedAt).slice(0, 16).replace("T", " ")} UTC 확인` : "확인 시각 미상"})${children ? ` · 하위 카테고리 포함: ${children}` : ""}. 기간 중 소속이 바뀐 상품은 현재 소속으로 집계됩니다. 주문일 기준이며 취소·반품은 조회 시점 상태입니다.`
       : "집계 기준: Cafe24 카테고리 소속을 확인하지 못해 기획전 상품 판매액을 집계하지 않았습니다.";
   }

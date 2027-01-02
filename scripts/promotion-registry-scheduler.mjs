@@ -6,7 +6,7 @@
 //
 // Jobs, at most one per tick:
 //  - membership: per registered promotion, ACTIVE every 3 h, UPCOMING / period unconfirmed once a day, ENDED never
-//    (observationPolicy). Read through the server's fetchCafe24PromotionMembership (validated pages + /count, 10-minute
+//    (observationPolicy), and never once a later promotion on the same root category has started (category reuse). Read through the server's fetchCafe24PromotionMembership (validated pages + /count, 10-minute
 //    cache); a failed read becomes an INCOMPLETE observation, which changes no member set (registry rule).
 //  - banners: the public PC and mobile home pages once a day; slides are identified with the live GA4 banner rule
 //    (<pc|mobile>:<cate_no>:<file>). A page that cannot be read or parsed writes nothing; banners are never deleted.
@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   finishCollectionRun, observationPolicy, openRegistryStore, promotionList, recentCollectionRuns, recordBannerSighting, recordMembershipObservation,
-  registryStorePath, startCollectionRun, getPromotion
+  registryStorePath, startCollectionRun, getPromotion, categoryReusedBy, kstDay, listPromotions
 } from "./promotion-registry.mjs";
 
 export const SCHEDULER_TAG = "[PROMOTION_REGISTRY_SCHEDULER]";
@@ -143,9 +143,13 @@ export function nextDueMs(runs, everyMs) {
 }
 
 export function pickJob(db, nowMs) {
+  const all = listPromotions(db);
   for (const p of promotionList(db, nowMs)) {
     const { everyMs } = observationPolicy(p, nowMs, null);
     if (everyMs === null) continue; // ENDED: no scheduled observation
+    // STEP 02-B: once a later promotion on the same root category has started, the category shows its products;
+    // reading it for this promotion would write another promotion's products into this one's history.
+    if (categoryReusedBy(all, p, kstDay(nowMs))) continue;
     if (nowMs >= nextDueMs(recentCollectionRuns(db, "MEMBERSHIP", p.promotionId, MAX_RETRIES), everyMs)) return { kind: "MEMBERSHIP", promotionId: p.promotionId };
   }
   if (nowMs >= nextDueMs(recentCollectionRuns(db, "BANNERS", null, MAX_RETRIES), BANNER_EVERY_MS)) return { kind: "BANNERS" };

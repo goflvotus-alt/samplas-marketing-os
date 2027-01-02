@@ -16,9 +16,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2; // 2: membership_evidence (STEP 02-B)
 export const STORE_TABLES = ["promotions", "promotion_events", "promotion_categories", "membership_sets", "membership_observations", "product_facts",
-  "banners", "results", "collection_runs"];
+  "banners", "results", "collection_runs", "membership_evidence"];
 // Observation policy (STEP 03-D-B): ACTIVE every 3 hours, UPCOMING and an unconfirmed period once a day, ENDED never.
 export const OBSERVE_EVERY_MS = { ACTIVE: 3 * 3_600_000, UPCOMING: 86_400_000, PERIOD_UNCONFIRMED: 86_400_000, ENDED: null };
 export const RESULT_POINTS = [["CLOSE", 1], ["D+7", 7], ["D+14", 14]];
@@ -56,6 +56,7 @@ export function openRegistryStore(path, { create = false } = {}) {
     CREATE TABLE IF NOT EXISTS promotions (
       promotion_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_category_no INTEGER NOT NULL,
       start_date TEXT, end_date TEXT, period_source TEXT, note TEXT,
+      operation_type TEXT NOT NULL DEFAULT 'FIXED_PERIOD',
       revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS promotion_events (
@@ -87,8 +88,17 @@ export function openRegistryStore(path, { create = false } = {}) {
     CREATE TABLE IF NOT EXISTS collection_runs (
       kind TEXT NOT NULL, promotion_id TEXT, started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL, cafe24_calls INTEGER, error_code TEXT
     );
+    CREATE TABLE IF NOT EXISTS membership_evidence (
+      promotion_id TEXT NOT NULL, imported_at TEXT NOT NULL, actor TEXT NOT NULL, source_name TEXT NOT NULL, source_sha256 TEXT NOT NULL,
+      note TEXT, member_count INTEGER NOT NULL, members TEXT NOT NULL, PRIMARY KEY (promotion_id, imported_at)
+    );
   `);
-  if (version === 0) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  // Schema 1 -> 2 adds membership_evidence (created above) and promotions.operation_type. Existing rows become
+  // FIXED_PERIOD (membership by history, no current-category fallback); EVERGREEN is only ever set explicitly.
+  if (!db.prepare("PRAGMA table_info(promotions)").all().some((c) => c.name === "operation_type")) {
+    db.exec("ALTER TABLE promotions ADD COLUMN operation_type TEXT NOT NULL DEFAULT 'FIXED_PERIOD'");
+  }
+  if (version < SCHEMA_VERSION) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   return db;
 }
 export const initRegistryStore = (path) => openRegistryStore(path, { create: true });
@@ -143,14 +153,20 @@ export const resultSchedule = (promotion) => promotion.endDate ? RESULT_POINTS.m
 // ---- registration (for the coming DIRECTOR UI; no route writes yet) ------------------------------------------------
 
 const promotionRow = (r) => r && ({ promotionId: r.promotion_id, name: r.name, rootCategoryNo: r.root_category_no, startDate: r.start_date,
-  endDate: r.end_date, periodSource: r.period_source, note: r.note, revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, updatedBy: r.updated_by });
+  endDate: r.end_date, periodSource: r.period_source, note: r.note, operationType: r.operation_type, revision: r.revision, createdAt: r.created_at, updatedAt: r.updated_at, updatedBy: r.updated_by });
 
 function audit(db, promotionId, at, actor, action, before, after) {
   db.prepare("INSERT INTO promotion_events (promotion_id, at, actor, action, before, after) VALUES (?, ?, ?, ?, ?, ?)")
     .run(promotionId, at, actor, action, before ? JSON.stringify(before) : null, JSON.stringify(after));
 }
 
-export function registerPromotion(db, { promotionId, name, rootCategoryNo, startDate = null, endDate = null, periodSource = null, note = null }, { actor, now = Date.now }) {
+// STEP 02-B-R: FIXED_PERIOD (default) counts sales by the membership history of its own period and never falls back to
+// the current category. EVERGREEN (an always-on category such as ONLINE GARAGE) keeps the current-category count;
+// it has to be chosen explicitly and its past membership is not preserved.
+export const OPERATION_TYPES = ["FIXED_PERIOD", "EVERGREEN"];
+
+export function registerPromotion(db, { promotionId, name, rootCategoryNo, startDate = null, endDate = null, periodSource = null, note = null, operationType = "FIXED_PERIOD" }, { actor, now = Date.now }) {
+  if (!OPERATION_TYPES.includes(operationType)) fail("INVALID_OPERATION_TYPE", "operationType must be FIXED_PERIOD or EVERGREEN");
   if (!ID.test(String(promotionId))) fail("INVALID_ID", "promotionId: lowercase letters, digits and hyphens, 3-64");
   if (typeof name !== "string" || !name.trim()) fail("INVALID_NAME", "name is required");
   if (!Number.isInteger(rootCategoryNo) || rootCategoryNo <= 0) fail("INVALID_CATEGORY", "rootCategoryNo must be a positive integer");
@@ -159,8 +175,8 @@ export function registerPromotion(db, { promotionId, name, rootCategoryNo, start
   if ((startDate || endDate) && !periodSource) fail("PERIOD_SOURCE_REQUIRED", "a period needs its source");
   const at = new Date(now()).toISOString();
   if (getPromotion(db, promotionId)) fail("CONFLICT", "promotion already registered");
-  db.prepare(`INSERT INTO promotions (promotion_id, name, root_category_no, start_date, end_date, period_source, note, revision, created_at, updated_at, updated_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(promotionId, name.trim(), rootCategoryNo, startDate, endDate, periodSource, note, at, at, actor);
+  db.prepare(`INSERT INTO promotions (promotion_id, name, root_category_no, start_date, end_date, period_source, note, operation_type, revision, created_at, updated_at, updated_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`).run(promotionId, name.trim(), rootCategoryNo, startDate, endDate, periodSource, note, operationType, at, at, actor);
   const after = getPromotion(db, promotionId);
   audit(db, promotionId, at, actor, "REGISTER", null, after);
   return after;
@@ -245,6 +261,134 @@ export function membershipHistory(db, promotionId) {
   };
 }
 
+// ---- restored membership evidence (STEP 02-B) ----------------------------------------------------------------------
+
+// A member list rebuilt from records (selection sheets, screenshots, a product URL the DIRECTOR sent) for a time this
+// store did not observe. It is kept apart from observations: it never becomes a member set, never confirms a change,
+// and sales it supports are reported as RESTORED_EVIDENCE, not OBSERVED_HISTORY. Imports are append-only; the latest
+// one is used. confidence UNCERTAIN members only ever count as UNVERIFIED.
+export const EVIDENCE_CONFIDENCE = ["CONFIRMED", "UNCERTAIN"];
+const EVIDENCE_KIND = /^[A-Z][A-Z0-9_]{1,63}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+
+export function validateMembershipEvidence({ sourceName, sourceSha256, note = null, members }) {
+  if (typeof sourceName !== "string" || !sourceName.trim() || sourceName.length > 200) fail("INVALID_EVIDENCE", "sourceName is required (200 characters at most)");
+  if (!SHA256.test(String(sourceSha256))) fail("INVALID_EVIDENCE", "sourceSha256 must be a sha256 hex digest");
+  if (note !== null && (typeof note !== "string" || note.length > 2000)) fail("INVALID_EVIDENCE", "note must be text (2000 characters at most)");
+  if (!Array.isArray(members) || !members.length || members.length > 5000) fail("INVALID_EVIDENCE", "members must be a list of 1-5000 products");
+  const seen = new Set();
+  const rows = members.map((m, i) => {
+    const productNo = String(m?.productNo ?? "");
+    if (!/^\d{1,10}$/.test(productNo)) fail("INVALID_EVIDENCE", `members[${i}].productNo must be a Cafe24 product number`);
+    if (seen.has(productNo)) fail("INVALID_EVIDENCE", `members[${i}].productNo ${productNo} is listed twice`);
+    seen.add(productNo);
+    if (!Number.isInteger(m.categoryNo) || m.categoryNo <= 0) fail("INVALID_EVIDENCE", `members[${i}].categoryNo must be a positive integer`);
+    if (!EVIDENCE_CONFIDENCE.includes(m.confidence)) fail("INVALID_EVIDENCE", `members[${i}].confidence must be CONFIRMED or UNCERTAIN`);
+    if (!EVIDENCE_KIND.test(String(m.evidence))) fail("INVALID_EVIDENCE", `members[${i}].evidence must be an upper-case code`);
+    return { productNo, categoryNo: m.categoryNo, confidence: m.confidence, evidence: m.evidence };
+  }).sort((a, b) => a.productNo.localeCompare(b.productNo));
+  return { sourceName: sourceName.trim(), sourceSha256: String(sourceSha256), note: note?.trim() || null, members: rows };
+}
+
+export function importMembershipEvidence(db, promotionId, input, { actor, now = Date.now }) {
+  if (!actor) fail("ACTOR_REQUIRED", "actor is required");
+  if (!getPromotion(db, promotionId)) fail("NOT_FOUND", "promotion not registered");
+  const e = validateMembershipEvidence(input);
+  const same = db.prepare("SELECT imported_at FROM membership_evidence WHERE promotion_id = ? AND source_sha256 = ?").get(promotionId, e.sourceSha256);
+  if (same) return { imported: false, importedAt: same.imported_at, ...evidenceCounts(e.members) };
+  const at = new Date(now()).toISOString();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`INSERT INTO membership_evidence (promotion_id, imported_at, actor, source_name, source_sha256, note, member_count, members) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(promotionId, at, actor, e.sourceName, e.sourceSha256, e.note, e.members.length, JSON.stringify(e.members));
+    audit(db, promotionId, at, actor, "EVIDENCE_IMPORTED", null, { sourceName: e.sourceName, sourceSha256: e.sourceSha256, ...evidenceCounts(e.members) });
+    db.exec("COMMIT");
+  } catch (err) { db.exec("ROLLBACK"); throw err; }
+  return { imported: true, importedAt: at, ...evidenceCounts(e.members) };
+}
+
+function evidenceCounts(members) {
+  const byConfidence = {}, byEvidence = {};
+  for (const m of members) { byConfidence[m.confidence] = (byConfidence[m.confidence] || 0) + 1; byEvidence[m.evidence] = (byEvidence[m.evidence] || 0) + 1; }
+  return { memberCount: members.length, byConfidence, byEvidence };
+}
+
+export function latestMembershipEvidence(db, promotionId) {
+  const r = db.prepare("SELECT * FROM membership_evidence WHERE promotion_id = ? ORDER BY imported_at DESC LIMIT 1").get(promotionId);
+  if (!r) return null;
+  const members = JSON.parse(r.members);
+  return { importedAt: r.imported_at, actor: r.actor, sourceName: r.source_name, sourceSha256: r.source_sha256, note: r.note, members, ...evidenceCounts(members) };
+}
+
+// ---- membership over time (STEP 02-B) ------------------------------------------------------------------------------
+
+const kstStartMs = (day) => Date.parse(`${day}T00:00:00+09:00`);
+
+// The next registered promotion on the same root category with a later start: from its start the category holds its
+// products, so this promotion's category is no longer its own (category reuse).
+export function successorPromotion(promotions, promotion) {
+  if (!promotion?.startDate) return null;
+  return promotions.filter((p) => p.promotionId !== promotion.promotionId && p.rootCategoryNo === promotion.rootCategoryNo && p.startDate && p.startDate > promotion.startDate)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate))[0] || null;
+}
+export const categoryReusedBy = (promotions, promotion, today) => {
+  const next = successorPromotion(promotions, promotion);
+  return next && today >= next.startDate ? next : null;
+};
+
+// Pure. Splits time at complete observations into segments whose membership is constant:
+//   between two complete reads   in both = OBSERVED_HISTORY; in one only = UNVERIFIED (it changed somewhere in the gap)
+//   before the first / after the last read, or with no read at all: the restored evidence if there is one
+//     (CONFIRMED = RESTORED_EVIDENCE, UNCERTAIN = UNVERIFIED) and every product of the nearest read it does not cover
+//     is UNVERIFIED; with no evidence the nearest read's products are UNVERIFIED (never assumed for that time).
+// Observations at or after cutoffMs (the successor's start) are ignored: they show another promotion's products.
+// Segments are clipped to [fromMs, toMs). Returns null when there is neither an observation nor evidence.
+export function membershipSegments({ observations = [], evidence = null, fromMs, toMs, cutoffMs = Infinity }) {
+  const kept = observations.filter((o) => Date.parse(o.observedAt) < cutoffMs).sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt));
+  const ignored = observations.length - kept.length;
+  if (!kept.length && !evidence) return { segments: null, ignored };
+  const confirmed = new Set((evidence?.members || []).filter((m) => m.confidence === "CONFIRMED").map((m) => String(m.productNo)));
+  const listed = new Set((evidence?.members || []).map((m) => String(m.productNo)));
+  const outside = (kind, from, to, nearest) => {
+    const near = nearest ? [...nearest] : [];
+    return evidence
+      ? { kind, from, to, observed: new Set(), restored: confirmed, unverified: new Set([...listed].filter((p) => !confirmed.has(p)).concat(near.filter((p) => !listed.has(p)))) }
+      : { kind, from, to, observed: new Set(), restored: new Set(), unverified: new Set(near) };
+  };
+  const raw = [];
+  if (!kept.length) raw.push(outside("NO_OBSERVATION", -Infinity, Infinity, null));
+  else {
+    const at = kept.map((o) => Date.parse(o.observedAt));
+    raw.push(outside("BEFORE_FIRST_OBSERVATION", -Infinity, at[0], kept[0].members));
+    for (let i = 1; i < kept.length; i += 1) {
+      const a = kept[i - 1].members, b = kept[i].members;
+      raw.push({ kind: "BETWEEN_OBSERVATIONS", from: at[i - 1], to: at[i], observed: new Set([...a].filter((p) => b.has(p))), restored: new Set(),
+        unverified: new Set([...a].filter((p) => !b.has(p)).concat([...b].filter((p) => !a.has(p)))) });
+    }
+    raw.push(outside("AFTER_LAST_OBSERVATION", at.at(-1), Infinity, kept.at(-1).members));
+  }
+  const segments = raw.map((s) => ({ ...s, from: Math.max(s.from, fromMs), to: Math.min(s.to, toMs) })).filter((s) => s.from < s.to);
+  return { segments, ignored };
+}
+
+// Membership segments of a registered promotion over its own period ([start 00:00 KST, day after end 00:00 KST)).
+export function promotionMembershipTimeline(db, promotionId) {
+  const promotion = getPromotion(db, promotionId);
+  if (!promotion) return null;
+  const next = successorPromotion(listPromotions(db), promotion);
+  const observations = db.prepare("SELECT observed_at, set_hash FROM membership_observations WHERE promotion_id = ? AND completeness = 'COMPLETE' ORDER BY observed_at")
+    .all(promotionId).map((o) => ({ observedAt: o.observed_at, members: new Set(setMembers(db, o.set_hash).keys()) }));
+  const evidence = latestMembershipEvidence(db, promotionId);
+  const fromMs = promotion.startDate ? kstStartMs(promotion.startDate) : null;
+  const toMs = promotion.endDate ? kstStartMs(addDays(promotion.endDate, 1)) : Infinity;
+  const cutoffMs = next ? kstStartMs(next.startDate) : Infinity;
+  const { segments, ignored } = fromMs === null ? { segments: null, ignored: 0 } : membershipSegments({ observations, evidence, fromMs, toMs, cutoffMs });
+  return { promotion, successor: next ? { promotionId: next.promotionId, name: next.name, startDate: next.startDate } : null, fromMs, toMs, cutoffMs,
+    segments, ignoredObservations: ignored, observationCount: observations.length,
+    evidence: evidence && { importedAt: evidence.importedAt, sourceName: evidence.sourceName, sourceSha256: evidence.sourceSha256, memberCount: evidence.memberCount,
+      byConfidence: evidence.byConfidence, byEvidence: evidence.byEvidence } };
+}
+
 // ---- banners and results -----------------------------------------------------------------------------------------
 
 // banner_id is the GA4 banner key: <pc|mobile>:<cate_no>:<file>. Linked to a promotion through its category tree.
@@ -288,6 +432,8 @@ export function promotionDetail(db, promotionId, nowMs) {
     .map((r) => ({ point: r.point, metricBasis: r.metric_basis, calcVersion: r.calc_version, revision: r.revision, asOf: r.as_of, periodSince: r.period_since,
       periodUntil: r.period_until, completeness: r.completeness, unverified: JSON.parse(r.unverified), payload: JSON.parse(r.payload) }));
   const policy = observationPolicy(promotion, nowMs, history.lastObservation?.at ?? null);
+  const reusedBy = categoryReusedBy(listPromotions(db), promotion, today);
+  const evidence = latestMembershipEvidence(db, promotionId);
   const membershipState = !history.firstCompleteAt ? "NOT_OBSERVED"
     : promotion.startDate && kstDay(Date.parse(history.firstCompleteAt)) > promotion.startDate ? "HISTORY_MISSING_BEFORE_FIRST_OBSERVATION" : "OBSERVED";
   const collectionState = !history.lastObservation ? "NONE"
@@ -300,8 +446,12 @@ export function promotionDetail(db, promotionId, nowMs) {
       period: promotion.startDate ? (promotion.endDate ? "CONFIRMED" : "END_UNCONFIRMED") : "UNCONFIRMED",
       membership: membershipState,
       membershipHistoryFrom: history.firstCompleteAt,
-      collection: collectionState
+      collection: collectionState,
+      // STEP 02-B: a later promotion on the same root has started, so this one is no longer observed.
+      categoryReusedBy: reusedBy ? { promotionId: reusedBy.promotionId, name: reusedBy.name, startDate: reusedBy.startDate } : null
     },
+    evidence: evidence && { importedAt: evidence.importedAt, sourceName: evidence.sourceName, sourceSha256: evidence.sourceSha256, note: evidence.note,
+      memberCount: evidence.memberCount, byConfidence: evidence.byConfidence, byEvidence: evidence.byEvidence },
     observation: { policy, ...history },
     categories, banners,
     resultSchedule: resultSchedule(promotion),
@@ -314,7 +464,7 @@ export function promotionList(db, nowMs) {
   const order = { ACTIVE: 0, UPCOMING: 1, PERIOD_UNCONFIRMED: 2, ENDED: 3 };
   return listPromotions(db).map((p) => {
     const d = promotionDetail(db, p.promotionId, nowMs);
-    return { promotionId: p.promotionId, name: p.name, rootCategoryNo: p.rootCategoryNo, startDate: p.startDate, endDate: p.endDate,
+    return { promotionId: p.promotionId, name: p.name, rootCategoryNo: p.rootCategoryNo, startDate: p.startDate, endDate: p.endDate, operationType: p.operationType,
       status: d.promotion.status, endOpen: d.promotion.endOpen, defaultPeriod: d.defaultPeriod, states: d.states };
   }).sort((a, b) => order[a.status] - order[b.status] || String(b.startDate ?? "").localeCompare(String(a.startDate ?? "")));
 }

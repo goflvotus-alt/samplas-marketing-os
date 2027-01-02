@@ -272,3 +272,36 @@ test("preview token: period edits bind the revision and the kind; a write that l
   assert.ok(raced.body.data.warnings.some((w) => w.promotionId === "merry-intruder-471"));
   assert.equal(rows(path).events.filter((e) => e.endsWith(":REGISTER")).length, 3, "seed, GARAGE A, intruder: MERRY RACE was not written");
 });
+
+test("STEP 02-B-R-2 operation type: default FIXED_PERIOD, EVERGREEN only when sent, unknown refused, preview token binds it, period edit never changes it", async () => {
+  const { path } = fresh();
+  const h = api(path);
+  const register = async (body) => {
+    const preview = await call(h, "POST", P, body);
+    if (preview.status !== 200) return preview;
+    return call(h, "POST", P, { ...body, confirm: true, acknowledgeWarnings: true, previewToken: preview.body.data.previewToken });
+  };
+  const plain = await register({ name: "SPRING SALE", rootCategoryNo: 471 });
+  assert.deepEqual([plain.status, plain.body.data.promotion.operationType], [200, "FIXED_PERIOD"]);
+  const garage = await register({ name: "ONLINE GARAGE SALE", rootCategoryNo: 425, operationType: "EVERGREEN" });
+  assert.deepEqual([garage.status, garage.body.data.promotion.operationType], [200, "EVERGREEN"]);
+  const bad = await call(h, "POST", P, { name: "BAD TYPE", rootCategoryNo: 425, operationType: "ALWAYS" });
+  assert.deepEqual([bad.status, bad.body.error], [400, "INVALID_OPERATION_TYPE"]);
+  // A token from a FIXED_PERIOD preview does not confirm an EVERGREEN registration.
+  const token = await tokenOf(h, P, { name: "SWAP TEST", rootCategoryNo: 425 });
+  const swapped = await call(h, "POST", P, { name: "SWAP TEST", rootCategoryNo: 425, operationType: "EVERGREEN", confirm: true, previewToken: token });
+  assert.equal(swapped.status, 409);
+  // The seeded MERRY row (registered before operation types) stays FIXED_PERIOD; a period edit carrying operationType ignores it.
+  const periodPath = `${P}/merry-samplas-471/period`;
+  const edit = { startDate: "2026-12-17", endDate: "2026-12-28", expectedRevision: 1, operationType: "EVERGREEN" };
+  const ptoken = await tokenOf(h, periodPath, edit);
+  const edited = await call(h, "POST", periodPath, { ...edit, confirm: true, acknowledgeWarnings: true, previewToken: ptoken });
+  assert.equal(edited.status, 200);
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
+  const types = Object.fromEntries(db.prepare("SELECT promotion_id, operation_type FROM promotions").all().map((r) => [r.promotion_id, r.operation_type]));
+  db.close();
+  assert.deepEqual(types, { "merry-samplas-471": "FIXED_PERIOD", "spring-sale-471": "FIXED_PERIOD", "online-garage-sale-425": "EVERGREEN" });
+  const again = await call(h, "POST", P, { name: "ONLINE GARAGE SALE", rootCategoryNo: 425, operationType: "FIXED_PERIOD" });
+  assert.equal(again.status, 409, "re-registering the same promotion (to change its type) is refused");
+});

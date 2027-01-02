@@ -50,7 +50,7 @@ const PI_IDS = ["promotionSummaryName", "promotionSummaryStatusBadge", "promotio
   "promotionSummaryTopBrandsList", "promotionSummaryProductsBlock", "promotionSummaryTopProductsList", "promotionSelectorTriggerLabel", "promotionSelectorList",
   "promotionSelectorDropdown", "promotionSelectorTrigger", "promotionSinceInput", "promotionUntilInput", "promotionSummaryBasisNote",
   "promotionRegistryMeta", "promotionRegistryNotice", "promotionRegistryAdminBody",
-  "prRegName", "prRegCategory", "prRegStart", "prRegEnd", "prRegNote", "prPerStart", "prPerEnd", "prAcknowledge"];
+  "prRegName", "prRegCategory", "prRegStart", "prRegEnd", "prRegNote", "prRegType", "prPerStart", "prPerEnd", "prAcknowledge"];
 // STEP 03-D-E: registry reads go to `registry` (default: no store yet, as in production today), writes to `post`.
 const NO_STORE = () => ({ ok: false, error: "STORE_UNAVAILABLE", data: null });
 function loadPromotion(search, respond, { registry = NO_STORE, post = async () => ({ error: "no post" }) } = {}) {
@@ -131,8 +131,8 @@ test("promotion view: promotion-product sales lead, the whole-order total is a r
   assert.match(ui.nodes["#promotionSummaryInsightText"].textContent, /1위 브랜드는 BRAND ONE\(기획전 상품 판매액의 75\.0%\)/);
   assert.match(ui.nodes["#promotionSummaryBasisNote"].textContent, /조회 시점의 Cafe24 카테고리 소속 상품[\s\S]*현재 소속으로 집계/);
   assert.match(html, /<strong class="promotion-unaggregated">미연결<\/strong>/);
-  assert.equal((html.match(/class="promotion-unaggregated">미연결/g) || []).length, 5, "GA4 banner, click, CTR, inflow and GA4-attributed revenue (STEP 03-D-E): 미연결, never 0");
-  assert.match(html, /유입 귀속 매출도 연결 후 별도 지표/);
+  assert.equal((html.match(/class="promotion-unaggregated">미연결/g) || []).length, 6, "GA4 banner, click, CTR, inflow, promotion-inflow revenue and Instagram revenue (STEP 02-B): 미연결, never 0");
+  assert.match(html, /Instagram 귀속 매출도 연결 후 각각 별도 지표/);
 });
 
 test("PARTIAL or unavailable promotion-product sales are never a total or 0, and brand shares are not computed", async () => {
@@ -342,23 +342,23 @@ test("registry: selector in registry order with status labels; a registered star
   assert.deepEqual([...order].sort((a, b) => a - b), order, "ACTIVE, UPCOMING, PERIOD_UNCONFIRMED, ENDED");
   assert.match(list, /MERRY SAMPLAS <span class="muted">진행 중[\s\S]*시작 전[\s\S]*기간 미확인[\s\S]*종료/);
   assert.doesNotMatch(list, /ONLINE GARAGE<\/li>|이런/, "no built-in catalog names");
-  assert.deepEqual(ui.calls, ["/api/promotion/471/summary?since=2026-12-17&until=2026-12-28"], "default: the promotion's own start date");
+  assert.deepEqual(ui.calls, ["/api/promotion/471/summary?since=2026-12-17&until=2026-12-28&promotionId=merry-samplas-471"], "default: the promotion's own start date");
   assert.equal(ui.url.search, "?promotion=merry-samplas-471");
   assert.equal(ui.nodes["#promotionSummaryStatusBadgeText"].textContent, "진행 중");
   const meta = ui.nodes["#promotionRegistryMeta"].innerHTML;
-  for (const text of ["기획전 기간 2026-12-17 ~ 종료일 미정", "기간 출처 DIRECTOR (Marketing OS)", "소속 기준 조회 시점 Cafe24 카테고리", "마지막 수집 2026-12-28 03:00 UTC", "최근 수집 완료"]) assert.ok(meta.includes(text), text);
+  for (const text of ["기획전 기간 2026-12-17 ~ 종료일 미정", "기간 출처 DIRECTOR (Marketing OS)", "소속 기준 기획전 소속 이력(주문 시점)", "마지막 수집 2026-12-28 03:00 UTC", "최근 수집 완료"]) assert.ok(meta.includes(text), text);
   const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
   for (const text of ["PC 배너", "pc:471:MS1216W.png", "MOBILE 배너", "mobile:471:MS1216M.jpg", "15001", "확인 대기", "COUNT_MISMATCH", "저장된 확정 성과 없음", "THE DINNER PARTY(472)", "신규 기획전 등록", "기간 수정 · MERRY SAMPLAS", "현재 상품 120개 (연속 확인 전)"]) assert.ok(panel.includes(text), text);
   assert.match(html, /<details id="promotionRegistryAdmin" class="section-block director-more">/, "collapsed by default (no open attribute)");
-  assert.match(html, /GA4 기획전 유입 귀속 매출<\/span><strong class="promotion-unaggregated">미연결/);
+  assert.match(html, /기획전 유입 귀속 매출<\/span><strong class="promotion-unaggregated">미연결/);
 });
 
 test("registry states: ENDED without stored results is never shown as a confirmed result; UPCOMING, unconfirmed period and incomplete collection are spelled out", async () => {
   const cases = [
-    ["old-sale-300", {}, /저장된 확정 성과\(CLOSE \/ D\+7 \/ D\+14\)가 없습니다[\s\S]*확정 성과가 아닙니다/, "/api/promotion/300/summary?since=2026-11-01&until=2026-11-30"],
+    ["old-sale-300", {}, /저장된 확정 성과\(CLOSE \/ D\+7 \/ D\+14\)가 없습니다[\s\S]*확정 성과가 아닙니다/, "/api/promotion/300/summary?since=2026-11-01&until=2026-11-30&promotionId=old-sale-300"],
     ["old-sale-300", { "old-sale-300": { results: [{ point: "CLOSE", metricBasis: "PROMOTION_PRODUCT_SALES", calcVersion: "v1", revision: 1, asOf: "2026-12-01T00:00:00Z", periodSince: "2026-11-01", periodUntil: "2026-11-30", completeness: "COMPLETE", unverified: [], payload: {} }] } }, /저장된 확정 성과는 관리 상세/, null],
-    ["new-year-2027-480", {}, /시작 전 기획전입니다\(시작일 2027-01-01\)/, "/api/promotion/480/summary?since=2026-12-01&until=2026-12-28"],
-    ["online-garage-sale-425", {}, /기간이 등록되지 않았습니다[\s\S]*기획전 기간이 아닙니다/, "/api/promotion/425/summary?since=2026-12-01&until=2026-12-28"]
+    ["new-year-2027-480", {}, /시작 전 기획전입니다\(시작일 2027-01-01\)/, "/api/promotion/480/summary?since=2026-12-01&until=2026-12-28&promotionId=new-year-2027-480"],
+    ["online-garage-sale-425", {}, /운영 기간이 확정되지 않아 판매액을 집계하지 않습니다/, "/api/promotion/425/summary?since=2026-12-01&until=2026-12-28&promotionId=online-garage-sale-425"]
   ];
   for (const [id, over, notice, call] of cases) {
     const ui = loadPromotion(`?promotion=${id}`, () => summary, { registry: registryOk(LIST, over) });
@@ -402,13 +402,13 @@ test("registry: only STORE_UNAVAILABLE falls back to the built-in list; an empty
 test("registry: old ?promotion= links open the promotion on the same root category and keep the URL and the date filter", async () => {
   const ui = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk() });
   await ui.renderPromotionSummaryView();
-  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20"]);
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20&promotionId=online-garage-sale-425"]);
   assert.equal(ui.url.search, "?promotion=online-garage&since=2026-12-05&until=2026-12-20", "URL unchanged");
   assert.equal(ui.nodes["#promotionSummaryName"].textContent, "ONLINE GARAGE SALE");
   assert.match(ui.nodes["#promotionSelectorList"].innerHTML, /class="active" data-promotion-id="online-garage-sale-425"/);
   const own = loadPromotion("?promotion=merry-samplas-471&since=2026-12-20&until=2026-12-25", () => summary, { registry: registryOk() });
   await own.renderPromotionSummaryView();
-  assert.deepEqual(own.calls, ["/api/promotion/471/summary?since=2026-12-20&until=2026-12-25"], "a date filter in the URL wins over the registered period");
+  assert.deepEqual(own.calls, ["/api/promotion/471/summary?since=2026-12-20&until=2026-12-25&promotionId=merry-samplas-471"], "a date filter in the URL wins over the registered period");
 });
 
 test("DIRECTOR writes: preview first, then an explicit confirm of the previewed payload; warnings need the checkbox; one request at a time", async () => {
@@ -425,13 +425,13 @@ test("DIRECTOR writes: preview first, then an explicit confirm of the previewed 
   await ui.promotionRegistryAction("confirm-register");
   assert.equal(ui.posts.length, 0, "no confirm without a preview");
   await ui.promotionRegistryAction("preview-register");
-  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions", { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "" }]);
+  assert.deepEqual(ui.posts[0], ["/api/promotion-registry/promotions", { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD" }]);
   const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
   assert.match(panel, /미리보기 · 아직 저장되지 않았습니다[\s\S]*merry-two-471[\s\S]*같은 카테고리·기간 중첩[\s\S]*id="prAcknowledge"[\s\S]*위 내용으로 등록/);
   // Confirm without the checkbox: the server refuses; the preview stays for a second try.
   answers.push(() => ({ ok: false, error: "WARNINGS_NOT_ACKNOWLEDGED", preview: true, data: previewData }));
   await ui.promotionRegistryAction("confirm-register");
-  assert.deepEqual(ui.posts[1][1], { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", previewToken: "t1", confirm: true });
+  assert.deepEqual(ui.posts[1][1], { name: "MERRY TWO", rootCategoryNo: 471, startDate: "2026-12-20", endDate: "2026-12-31", note: "", operationType: "FIXED_PERIOD", previewToken: "t1", confirm: true });
   assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /경고 확인란을 선택한 뒤 다시 확정하세요/);
   ui.nodes["#prAcknowledge"].checked = true;
   let release;
@@ -517,7 +517,7 @@ test("old links: one promotion on the category opens it; two or more ask the use
   // The registry id picked from the list (or the link) opens that promotion with the same dates.
   const picked = loadPromotion("?promotion=garage-winter-425&since=2026-12-05&until=2026-12-20", () => summary, { registry: registryOk(two) });
   await picked.renderPromotionSummaryView();
-  assert.deepEqual(picked.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20"]);
+  assert.deepEqual(picked.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20&promotionId=garage-winter-425"]);
   assert.equal(picked.nodes["#promotionSummaryName"].textContent, "GARAGE WINTER");
   // Status changes do not make an old link silently switch: still two candidates when one has ended.
   const ended = two.map((p) => (p.promotionId === "garage-winter-425" ? { ...p, status: "ENDED" } : p));
@@ -529,4 +529,50 @@ test("old links: one promotion on the category opens it; two or more ask the use
   const fallback = loadPromotion("?promotion=online-garage&since=2026-12-05&until=2026-12-20", () => summary);
   await fallback.renderPromotionSummaryView();
   assert.deepEqual(fallback.calls, ["/api/promotion/425/summary?since=2026-12-05&until=2026-12-20"]);
+});
+
+test("STEP 02-B: a registered promotion shows the history basis, each basis amount, unverified sales apart, reuse and the clipped period", async () => {
+  const history = { ...summary, categoryNo: 471, promotionId: "merry-samplas-471",
+    period: { requested: { since: "2026-12-15", until: "2026-12-28" }, promotion: { startDate: "2026-12-17", endDate: "2026-12-28" }, effective: { since: "2026-12-17", until: "2026-12-28" } },
+    productSales: { status: "PARTIAL", amount: null, confirmedSubtotal: 400000, unverified: ["MEMBERSHIP_UNVERIFIED_ITEMS"],
+      byBasis: { OBSERVED_HISTORY: { amount: 300000, quantity: 3, orderCount: 2 }, RESTORED_EVIDENCE: { amount: 100000, quantity: 1, orderCount: 1 }, UNVERIFIED: { amount: 50000, quantity: 1, productNos: ["9"] } } },
+    membership: { basis: "REGISTERED_HISTORY", source: "promotion_registry", successor: { promotionId: "new-year-2027-471", name: "NEW YEAR 2027", startDate: "2027-01-01" }, ignoredObservations: 2,
+      evidence: { sourceName: "selection sheet", memberCount: 120, importedAt: "2027-01-02T00:00:00.000Z" }, segments: [{ kind: "BEFORE_FIRST_OBSERVATION" }, { kind: "BETWEEN_OBSERVATIONS" }] } };
+  const ui = loadPromotion("?promotion=merry-samplas-471&since=2026-12-15&until=2026-12-28", () => history, { registry: registryOk() });
+  await ui.renderPromotionSummaryView();
+  const note = ui.nodes["#promotionSummaryBasisNote"].textContent;
+  for (const text of ["기획전 상품 소속 이력(주문 시점 소속)", "현재 카테고리로 대체하지 않습니다", "운영 기간(2026-12-17 ~ 2026-12-28) 밖의 주문은 제외", "관측 이력 300,000원 · 복원 근거 100,000원",
+    "소속 미확인 판매 50,000원(1개, 확정 실적 제외)", "복원 근거: selection sheet (120개", "NEW YEAR 2027(2027-01-01 시작)", "관측 2건 제외", "첫 관측 전", "취소·반품은 조회 시점 상태"]) assert.ok(note.includes(text), text);
+  assert.equal(ui.nodes["#promotionSummaryPeriodBadge"].textContent, "집계 2026-12-17 ~ 2026-12-28");
+});
+
+test("STEP 02-B-R: an EVERGREEN promotion keeps the current-category view and says its past membership is not preserved", async () => {
+  const garage = { ...reg("online-garage-sale-425", "ONLINE GARAGE SALE", 425, "PERIOD_UNCONFIRMED", null, null), operationType: "EVERGREEN" };
+  const ui = loadPromotion("?promotion=online-garage-sale-425", () => summary, { registry: registryOk([garage]) });
+  await ui.renderPromotionSummaryView();
+  assert.deepEqual(ui.calls, ["/api/promotion/425/summary?since=2026-12-01&until=2026-12-28&promotionId=online-garage-sale-425"]);
+  assert.ok(ui.nodes["#promotionRegistryMeta"].innerHTML.includes("상시 운영형 · 소속 기준 조회 시점 Cafe24 카테고리(과거 소속 미보존)"));
+  assert.doesNotMatch(ui.nodes["#promotionRegistryMeta"].innerHTML, /기획전 소속 이력/);
+  assert.match(ui.nodes["#promotionRegistryNotice"].innerHTML + ui.nodes["#promotionRegistryNotice"].textContent, /상시 운영형입니다[\s\S]*과거 소속 이력은 보존되지 않습니다/);
+  assert.doesNotMatch(ui.nodes["#promotionRegistryNotice"].innerHTML + ui.nodes["#promotionRegistryNotice"].textContent, /집계하지 않습니다/);
+  assert.match(ui.nodes["#promotionSummaryBasisNote"].textContent, /조회 시점의 Cafe24 카테고리 소속 상품/, "the existing current-category basis text, unchanged");
+  assert.match(ui.nodes["#promotionSummaryTierOne"].innerHTML, /400,000원/, "same sales figure as before");
+});
+
+test("STEP 02-B-R-2: the registration form offers the operation type (FIXED_PERIOD by default) with each basis explained; EVERGREEN is sent and shown in the preview", async () => {
+  assert.match(js, /<select id="prRegType"><option value="FIXED_PERIOD" selected>기간 한정형 \(FIXED_PERIOD\)<\/option><option value="EVERGREEN">상시 운영형 \(EVERGREEN\)<\/option><\/select>/);
+  const posts = [];
+  const garage = { ...detailOf({ ...LIST[2], promotionId: "garage-two-425", name: "GARAGE TWO" }), cafe24Category: { root: { categoryNo: 425, name: "ONLINE GARAGE" }, children: [] }, warnings: [], previewToken: "t1" };
+  garage.promotion.operationType = "EVERGREEN";
+  const ui = loadPromotion("?promotion=merry-samplas-471", () => summary, { registry: registryOk(), post: async (path, payload) => { posts.push(payload); return { ok: true, preview: true, data: garage }; } });
+  await ui.renderPromotionSummaryView();
+  const panel = ui.nodes["#promotionRegistryAdminBody"].innerHTML;
+  for (const text of ["운영 유형", "기간 한정형: 운영 기간 안의 주문을 주문 시점의 상품 소속 이력으로 집계합니다", "상시 운영형: 조회 시점 Cafe24 카테고리 소속으로 집계하며, 과거 상품 소속은 보존하지 않습니다", "운영 유형은 등록 후 바꿀 수 없습니다"]) assert.ok(panel.includes(text), text);
+  for (const [id, v] of Object.entries({ prRegName: "GARAGE TWO", prRegCategory: "425", prRegStart: "", prRegEnd: "", prRegNote: "", prRegType: "EVERGREEN" })) ui.nodes[`#${id}`].value = v;
+  await ui.promotionRegistryAction("preview-register");
+  assert.equal(posts[0].operationType, "EVERGREEN");
+  assert.match(ui.nodes["#promotionRegistryAdminBody"].innerHTML, /운영 유형<\/td><td>상시 운영형 \(EVERGREEN\)[\s\S]*과거 상품 소속은 보존하지 않습니다/);
+  ui.nodes["#prRegType"].value = "";
+  await ui.promotionRegistryAction("preview-register");
+  assert.equal(posts[1].operationType, "FIXED_PERIOD", "no choice sends the default");
 });

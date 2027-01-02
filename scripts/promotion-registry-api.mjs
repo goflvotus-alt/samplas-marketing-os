@@ -123,7 +123,7 @@ export function createPromotionRegistryApi({ authorized, authorizedWrite = () =>
     state(db, body, { rootCategoryNo }) {
       const warnings = periodWarnings(listPromotions(db), { rootCategoryNo, startDate: day(body.startDate), endDate: day(body.endDate) });
       const input = { name: typeof body.name === "string" ? body.name.trim() : body.name, rootCategoryNo, startDate: day(body.startDate), endDate: day(body.endDate),
-        note: typeof body.note === "string" ? body.note.trim() || null : body.note ?? null };
+        note: typeof body.note === "string" ? body.note.trim() || null : body.note ?? null, operationType: body.operationType ?? "FIXED_PERIOD" };
       return { extra: { warnings }, view: { input, revision: null, warnings: warningView(warnings) } };
     },
     apply(db, body, who, { rootCategoryNo }) {
@@ -131,7 +131,7 @@ export function createPromotionRegistryApi({ authorized, authorizedWrite = () =>
       if (!name) throw new RegistryError("INVALID_NAME", "name is required");
       const startDate = day(body.startDate), endDate = day(body.endDate);
       return registerPromotion(db, { promotionId: promotionIdFor(name, rootCategoryNo), name, rootCategoryNo, startDate, endDate,
-        periodSource: startDate || endDate ? PERIOD_SOURCE : null, note: text(body.note, 500) }, who).promotionId;
+        periodSource: startDate || endDate ? PERIOD_SOURCE : null, note: text(body.note, 500), operationType: body.operationType ?? "FIXED_PERIOD" }, who).promotionId;
     }
   };
   const period = (id) => ({

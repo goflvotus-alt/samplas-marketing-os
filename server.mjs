@@ -1845,8 +1845,11 @@ const server = isMainModule ? createServer(async (req, res) => {
       const until = url.searchParams.get("until") || todayKey();
       const periodError = promotionPeriodError(since, until, todayKey());
       if (periodError) return json(res, { ok: false, error: periodError }, 400);
+      // STEP 02-B: ?promotionId= reads a registered promotion by its membership history, never the current category.
+      const promotionId = url.searchParams.get("promotionId");
+      if (promotionId !== null && !/^[a-z0-9][a-z0-9-]{2,63}$/.test(promotionId)) return json(res, { ok: false, error: "Invalid promotionId" }, 400);
       try {
-        const data = await buildPromotionSummary(categoryNo, since, until);
+        const data = promotionId ? await buildRegisteredPromotionSummary(promotionId, categoryNo, since, until) : await buildPromotionSummary(categoryNo, since, until);
         return json(res, { ok: true, ...data });
       } catch (error) {
         return json(res, { ok: false, error: safeErrorMessage(error) }, error.status && Number(error.status) >= 400 ? Number(error.status) : 500);
@@ -5635,6 +5638,201 @@ export function buildPromotionSales({ orders: allOrders = [], catalog = [], prod
       soldProductCount: brand.soldProductCount
     })).sort((left, right) => right.productSalesAmount - left.productSalesAmount),
     products: soldProducts
+  };
+}
+
+// STEP 02-B-R: order time for membership. Cafe24 admin orders (live and cached) carry a full time with offset
+// ("YYYY-MM-DDTHH:MM:SS+09:00"). Only such a time places an order in one membership segment. A bare date, or no
+// parseable time, is never read as 00:00 KST: it gives the span it could be in (the whole KST day, or unknown).
+const ORDER_TIME_EXACT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+export function promotionOrderTime(order = {}) {
+  const raw = String(order.order_date || order.orderDate || "");
+  if (ORDER_TIME_EXACT.test(raw)) return { exact: true, from: Date.parse(raw), to: Date.parse(raw) + 1 };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && Number.isFinite(Date.parse(`${raw}T00:00:00+09:00`))) {
+    const from = Date.parse(`${raw}T00:00:00+09:00`);
+    return { exact: false, from, to: from + 86_400_000 };
+  }
+  return { exact: false, from: -Infinity, to: Infinity };
+}
+
+const mergeSoldProducts = (groups) => {
+  const byNo = new Map();
+  for (const rows of groups) for (const row of rows || []) {
+    const cur = byNo.get(row.productNo);
+    if (!cur) { byNo.set(row.productNo, { ...row, sales: { ...row.sales } }); continue; }
+    for (const k of ["quantitySold", "salesAmount", "productSalesAmount", "orderCount"]) cur[k] += row[k];
+    cur.sales = canonicalSalesObject(cur.sales.grossAmount + row.sales.grossAmount, cur.sales.paidAmount + row.sales.paidAmount, 0);
+  }
+  return [...byNo.values()].sort((left, right) => right.productSalesAmount - left.productSalesAmount);
+};
+const mergeBrands = (groups, products) => {
+  const byCode = new Map();
+  for (const rows of groups) for (const row of rows || []) {
+    const cur = byCode.get(row.brand_code);
+    if (!cur) { byCode.set(row.brand_code, { ...row }); continue; }
+    for (const k of ["salesAmount", "productSalesAmount", "quantitySold", "orderCount"]) cur[k] += row[k];
+  }
+  // Sold products per brand counted once over all segments (a product sold in two segments is one product).
+  for (const brand of byCode.values()) brand.soldProductCount = products.filter((p) => p.brand_code === brand.brand_code).length;
+  return [...byCode.values()].sort((left, right) => right.productSalesAmount - left.productSalesAmount);
+};
+
+// STEP 02-B: promotion-product sales of a registered promotion, by the membership each order had when it was placed.
+// Orders are split over the membership segments (see promotion-registry membershipSegments); in each segment the
+// shared allocation (buildPromotionSales, unchanged) runs once per basis, and allocation is per order, so the segment
+// results add up exactly. OBSERVED_HISTORY + RESTORED_EVIDENCE make the confirmed figures; UNVERIFIED items (membership
+// changed in an unobserved gap, before the first or after the last read, uncertain evidence) are reported apart and
+// never counted. Orders outside every segment (before the start, after the end) are left out. Cancels and returns come
+// in through the order status at query time, like every other sales figure.
+export function buildHistoricalPromotionSales({ orders = [], segments = null, catalog = [], brandMaster = {}, productBrandMap = {}, identityResolverContext = null,
+  ordersBasis = "LIVE", orderLimitReached = false }) {
+  const none = (unverified) => ({
+    productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified, ordersWithoutItems: 0, exchangeOrders: 0, byBasis: null },
+    revenue: null, orderCount: null, quantity: null, averageOrderValue: null, brands: null, products: null, memberCounts: null
+  });
+  if (!segments) return none(["MEMBERSHIP_HISTORY_UNAVAILABLE"]);
+  if (ordersBasis === "NONE") return none(["ORDERS_UNAVAILABLE"]);
+  const common = { catalog, brandMaster, productBrandMap, identityResolverContext, ordersBasis, orderLimitReached };
+  const confirmedRuns = [], unverifiedRuns = [], basisRuns = { OBSERVED_HISTORY: [], RESTORED_EVIDENCE: [] };
+  const confirmedMembers = new Set(), unverifiedMembers = new Set();
+  // Segments are half-open [from, to) and contiguous, so an exact order time falls in exactly one segment. An order
+  // without an exact time goes to the unverified group when its possible span meets the period: every product that
+  // belonged in any segment it may fall in is UNVERIFIED for it (membership at its time cannot be told).
+  const bySegment = segments.map(() => []);
+  const timeUnknown = [];
+  const timeUnknownMembers = new Set();
+  for (const order of orders) {
+    const t = promotionOrderTime(order);
+    if (t.exact) { const i = segments.findIndex((s) => t.from >= s.from && t.from < s.to); if (i >= 0) bySegment[i].push(order); continue; }
+    const met = segments.filter((s) => t.from < s.to && t.to > s.from);
+    if (!met.length) continue;
+    timeUnknown.push(order);
+    for (const s of met) for (const set of [s.observed, s.restored, s.unverified]) for (const p of set) timeUnknownMembers.add(p);
+  }
+  let inPeriodOrders = [...timeUnknown];
+  for (const [index, segment] of segments.entries()) {
+    const segOrders = bySegment[index];
+    inPeriodOrders = inPeriodOrders.concat(segOrders);
+    for (const [basis, set] of [["OBSERVED_HISTORY", segment.observed], ["RESTORED_EVIDENCE", segment.restored]]) {
+      for (const p of set) confirmedMembers.add(p);
+      if (!set.size || !segOrders.length) continue;
+      const run = buildPromotionSales({ ...common, orders: segOrders, productNos: set });
+      basisRuns[basis].push(run); confirmedRuns.push(run);
+    }
+    for (const p of segment.unverified) unverifiedMembers.add(p);
+    if (segment.unverified.size && segOrders.length) unverifiedRuns.push(buildPromotionSales({ ...common, orders: segOrders, productNos: segment.unverified }));
+  }
+  const timeUnknownRun = timeUnknown.length && timeUnknownMembers.size ? buildPromotionSales({ ...common, orders: timeUnknown, productNos: timeUnknownMembers }) : null;
+  if (timeUnknownRun) unverifiedRuns.push(timeUnknownRun);
+  const products = mergeSoldProducts(confirmedRuns.map((r) => r.products));
+  const brands = mergeBrands(confirmedRuns.map((r) => r.brands), products);
+  const sum = (runs, key) => runs.reduce((total, r) => total + Number(r[key] || 0), 0);
+  const subtotal = (runs) => runs.reduce((total, r) => total + Number(r.productSales.confirmedSubtotal || 0), 0);
+  const unverifiedProducts = mergeSoldProducts(unverifiedRuns.map((r) => r.products));
+  const flags = new Set(confirmedRuns.concat(unverifiedRuns).flatMap((r) => r.productSales.unverified));
+  // Orders whose items cannot be checked, counted once over the promotion period (not once per basis run).
+  const ordersWithoutItems = inPeriodOrders.filter((order) => !isCafe24CanceledOrRefunded(order) && !cafe24OrderItems(order).length).length;
+  if (ordersWithoutItems) flags.add("ORDER_ITEMS_MISSING");
+  if (ordersBasis === "CACHE") flags.add("ORDERS_FROM_CACHE");
+  if (ordersBasis === "LIVE" && orderLimitReached) flags.add("ORDER_LIMIT_REACHED");
+  if (timeUnknownRun && timeUnknownRun.products.length) flags.add("ORDER_TIME_UNVERIFIED");
+  if (unverifiedRuns.some((r) => r !== timeUnknownRun && r.products.length)) flags.add("MEMBERSHIP_UNVERIFIED_ITEMS");
+  const unverified = [...flags];
+  const confirmed = subtotal(confirmedRuns);
+  // A segment has one confirmed basis (observed between reads, restored outside them) and segments never share an
+  // order, so order counts and whole-order totals add up without counting an order twice.
+  const orderCount = sum(confirmedRuns, "orderCount");
+  const revenue = sum(confirmedRuns, "revenue");
+  const basisView = (runs) => ({ amount: subtotal(runs), quantity: sum(runs, "quantity"), orderCount: sum(runs, "orderCount") });
+  return {
+    productSales: {
+      status: unverified.length ? "PARTIAL" : "COMPLETE", amount: unverified.length ? null : confirmed, confirmedSubtotal: confirmed, unverified, ordersWithoutItems,
+      exchangeOrders: confirmedRuns.concat(unverifiedRuns).reduce((total, r) => total + Number(r.productSales.exchangeOrders || 0), 0),
+      byBasis: {
+        // Inferred, not observed: a product in two consecutive complete reads is taken to have stayed in between;
+        // the store only saw it at the read times.
+        OBSERVED_HISTORY: { ...basisView(basisRuns.OBSERVED_HISTORY), rule: "IN_BOTH_CONSECUTIVE_COMPLETE_OBSERVATIONS" },
+        RESTORED_EVIDENCE: { ...basisView(basisRuns.RESTORED_EVIDENCE), rule: "CONFIRMED_IN_RESTORED_EVIDENCE_OUTSIDE_OBSERVED_TIME" },
+        // Not in any figure above: products sold while their membership was not known.
+        UNVERIFIED: { amount: subtotal(unverifiedRuns), quantity: sum(unverifiedRuns, "quantity"), productNos: unverifiedProducts.map((p) => p.productNo),
+          orderTimeUnverified: timeUnknownRun ? { orders: timeUnknown.length, amount: timeUnknownRun.productSales.confirmedSubtotal, quantity: timeUnknownRun.quantity } : null }
+      }
+    },
+    revenue, orderCount, quantity: sum(confirmedRuns, "quantity"), averageOrderValue: orderCount ? revenue / orderCount : 0,
+    brands, products, memberCounts: { confirmed: confirmedMembers.size, unverifiedOnly: [...unverifiedMembers].filter((p) => !confirmedMembers.has(p)).length }
+  };
+}
+
+// STEP 02-B: summary of a registered promotion. Membership comes only from the registry (observed history and restored
+// evidence); a registered promotion never falls back to the current category, which may already belong to another
+// promotion. The query period is clipped to the promotion's own period; no confirmed start date, no figures.
+async function buildRegisteredPromotionSummary(promotionId, categoryNo, since, until) {
+  const registry = await import("./scripts/promotion-registry.mjs");
+  let db;
+  try { db = registry.openRegistryStoreReadOnly(registry.registryStorePath(workDir)); }
+  catch (error) { throw Object.assign(new Error(error?.code === "NOT_FOUND" ? "STORE_UNAVAILABLE" : "STORE_SCHEMA_MISMATCH"), { status: 503 }); }
+  let timeline;
+  try { timeline = registry.promotionMembershipTimeline(db, promotionId); } finally { db.close(); }
+  if (!timeline) throw Object.assign(new Error("PROMOTION_NOT_FOUND"), { status: 404 });
+  const { promotion } = timeline;
+  if (String(promotion.rootCategoryNo) !== String(categoryNo)) throw Object.assign(new Error("CATEGORY_MISMATCH"), { status: 400 });
+  // STEP 02-B-R: EVERGREEN (chosen explicitly at registration) keeps the existing current-category count unchanged.
+  // Its past membership is not preserved, and the response says so; it is never shown as history.
+  if (promotion.operationType === "EVERGREEN") {
+    const data = await buildPromotionSummary(categoryNo, since, until);
+    return { ...data, promotionId, promotionName: promotion.name, operationType: "EVERGREEN",
+      membership: { ...data.membership, historyPreserved: false },
+      attribution: { PROMOTION_INFLOW: { status: "NOT_CONNECTED", amount: null }, INSTAGRAM: { status: "NOT_CONNECTED", amount: null } } };
+  }
+  const today = todayKey();
+  const { status } = registry.promotionStatus(promotion, today);
+  const effective = promotion.startDate ? {
+    since: since > promotion.startDate ? since : promotion.startDate,
+    until: promotion.endDate && promotion.endDate < until ? promotion.endDate : until
+  } : null;
+  const inPeriod = Boolean(effective && effective.since <= effective.until && effective.since <= today);
+  const base = {
+    categoryNo: Number(categoryNo), promotionId, promotionName: promotion.name, operationType: "FIXED_PERIOD", status, since, until,
+    period: { requested: { since, until }, promotion: { startDate: promotion.startDate, endDate: promotion.endDate, periodSource: promotion.periodSource },
+      effective: inPeriod ? effective : null },
+    attribution: { PROMOTION_INFLOW: { status: "NOT_CONNECTED", amount: null }, INSTAGRAM: { status: "NOT_CONNECTED", amount: null } }
+  };
+  const membershipView = (segments) => ({
+    basis: "REGISTERED_HISTORY", source: "promotion_registry", historyPreserved: true, successor: timeline.successor, ignoredObservations: timeline.ignoredObservations,
+    observationCount: timeline.observationCount, evidence: timeline.evidence,
+    segments: (segments || []).map((s) => ({ kind: s.kind, from: Number.isFinite(s.from) ? new Date(s.from).toISOString() : null, to: Number.isFinite(s.to) ? new Date(s.to).toISOString() : null,
+      observed: s.observed.size, restored: s.restored.size, unverified: s.unverified.size }))
+  });
+  const empty = (code, segments = null) => ({ ...base, ordersSource: null, ordersBasis: "NONE", membership: membershipView(segments), productCount: null, soldProductCount: null, brandCount: null,
+    productSales: { status: "UNAVAILABLE", amount: null, confirmedSubtotal: null, unverified: [code], ordersWithoutItems: 0, exchangeOrders: 0, byBasis: null },
+    revenue: null, orderCount: null, quantity: null, averageOrderValue: null, topBrands: null, topProducts: null });
+  if (!promotion.startDate) return empty("PROMOTION_PERIOD_UNCONFIRMED");
+  if (!inPeriod) return empty("OUTSIDE_PROMOTION_PERIOD");
+  const fromMs = Math.max(timeline.fromMs, Date.parse(`${effective.since}T00:00:00+09:00`));
+  const toMs = Math.min(timeline.toMs, Date.parse(`${effective.until}T00:00:00+09:00`) + 86_400_000);
+  const segments = timeline.segments && timeline.segments.map((s) => ({ ...s, from: Math.max(s.from, fromMs), to: Math.min(s.to, toMs) })).filter((s) => s.from < s.to);
+  if (!segments) return empty("MEMBERSHIP_HISTORY_UNAVAILABLE");
+
+  const [dashboard, ordersResult, brandMaster] = await Promise.all([
+    buildProductDashboardWithCache(effective.since, effective.until, {}).catch((error) => ({ error: error.message, products: [] })),
+    fetchCafe24Orders(effective.since, effective.until, { limit: PROMOTION_ORDER_LIMIT }).catch((error) => ({ error: error.message, orders: [], totals: {} })),
+    readBrandMasterWithSeed()
+  ]);
+  const identityResolverContext = await loadResolverContext({ workDir });
+  identityResolverContext.brandCodePeriod = { since: effective.since, until: effective.until };
+  const catalog = dashboard.products || [];
+  const { orders, ordersSource, ordersBasis } = await resolvePromotionOrders(ordersResult, () => readCachedCafe24Orders(effective.since, effective.until));
+  const { productBrandMap } = await backfillProductBrandMap(orders, catalog);
+  const sales = buildHistoricalPromotionSales({ orders, segments, catalog, brandMaster, productBrandMap, identityResolverContext,
+    ordersBasis, orderLimitReached: orders.length >= PROMOTION_ORDER_LIMIT });
+  return {
+    ...base, ordersSource, ordersBasis, membership: membershipView(segments),
+    productCount: sales.memberCounts ? sales.memberCounts.confirmed : null,
+    unverifiedMemberCount: sales.memberCounts ? sales.memberCounts.unverifiedOnly : null,
+    soldProductCount: sales.products ? sales.products.length : null,
+    brandCount: sales.brands ? sales.brands.length : null,
+    productSales: sales.productSales, revenue: sales.revenue, orderCount: sales.orderCount, quantity: sales.quantity, averageOrderValue: sales.averageOrderValue,
+    topBrands: sales.brands ? sales.brands.slice(0, 10) : null, topProducts: sales.products ? sales.products.slice(0, 10) : null
   };
 }
 
